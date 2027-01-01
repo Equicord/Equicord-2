@@ -11426,7 +11426,7 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     assert_eq!(
         rig.storage(plugin)["restore"],
         json!({
-            "channelId": channel.to_string(), "messageId": id.to_string(), "position": 9.5, "playing": false
+            "channelId": channel.to_string(), "messageId": id.to_string(), "position": 9.5, "playing": false, "rate": 0.5
         })
     );
     assert!(panel().is_some());
@@ -11449,6 +11449,7 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     assert_eq!(rig.storage(plugin)["position"], 9.75);
     assert_eq!(rig.storage(plugin)["paused"], false);
     rig.after("equicord:channel-select", &back);
+    assert!(rig.storage(plugin)["restore"].get("rate").is_none());
     click(&mut rig, "stop", "");
     assert!(rig.storage(plugin)["restore"].is_null());
     assert!(panel().is_none());

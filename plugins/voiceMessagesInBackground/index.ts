@@ -19,6 +19,7 @@ interface Playback {
     paused: boolean;
     attached: boolean;
     restoreUntil?: number;
+    changedRate?: number;
     player: Equicord.AudioPlayer;
 }
 
@@ -90,7 +91,9 @@ function changeChannel(channelId?: string | null) {
     if (!active || !channelId) return;
     if (channelId === active.channelId) {
         if (active.attached || (active.restoreUntil ?? 0) > Date.now()) return;
-        if (!restoreVoicePlayback?.({ channelId, messageId: active.messageId, position: active.position, playing: !active.paused })) {
+        if (!restoreVoicePlayback?.({
+            channelId, messageId: active.messageId, position: active.position, playing: !active.paused, rate: active.changedRate,
+        })) {
             return stopPlayback();
         }
         active.restoreUntil = Date.now() + 2000;
@@ -125,6 +128,7 @@ definePlugin({
                     else active.player.play();
                 } else if (action === "speed") {
                     speed = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
+                    active.changedRate = speed;
                     active.player.speed = speed;
                 } else if (action === "seek" && Number.isFinite(Number(value))) {
                     active.position = Math.max(0, Math.min(active.duration || Number(value), Number(value)));
@@ -145,6 +149,7 @@ definePlugin({
                 if (!active?.restoreUntil || active.messageId !== messageId || active.channelId !== channelId) return;
                 active.restoreUntil = undefined;
                 active.attached = true;
+                active.changedRate = undefined;
                 active.player.mute();
                 active.player.pause();
                 updateHeaderBarButton(id, { visible: false, node: null });

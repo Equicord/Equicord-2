@@ -1,3 +1,5 @@
+mod rate;
+
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +35,7 @@ struct Restore {
     channel: u64,
     message: u64,
     position: f64,
+    rate: Option<f32>,
     playing: bool,
     requested: Instant,
 }
@@ -54,6 +57,10 @@ impl Restore {
             channel: id("channelId")?,
             message: id("messageId")?,
             position,
+            rate: request["rate"]
+                .as_f64()
+                .filter(|r| [0.5, 0.75, 1., 1.25, 1.5, 2.].contains(r))
+                .map(|r| r as f32),
             playing: request["playing"].as_bool()?,
             requested: Instant::now(),
         })
@@ -67,6 +74,9 @@ impl Restore {
         unsafe {
             let seek: extern "C-unwind" fn(*mut u8, f64, usize) = std::mem::transmute(seek);
             let toggle: extern "C-unwind" fn(*mut u8, usize) = std::mem::transmute(toggle);
+            if let (Some(rate), Some(button)) = (self.rate, rate::RATE.get()) {
+                button.apply(player, cx, rate);
+            }
             seek(player, self.position, cx);
             if self.playing {
                 toggle(player, cx);
@@ -495,6 +505,10 @@ pub fn install(image: &Image) -> String {
         return "voice playback: player not found".into();
     };
     let site = layout.site;
+    let speed = layout
+        .rate
+        .zip(layout.controls)
+        .and_then(|((read, _), (toggle, _))| rate::Rate::locate(image, read, toggle));
     match crate::utils::hook::replace_direct_call(image, site, layout.render, render as *const () as usize, || {
         LAYOUT.set(layout).map_err(|_| "voice player already installed")
     }) {
@@ -512,6 +526,17 @@ pub fn install(image: &Image) -> String {
                     }
                     Ok(json!(queued))
                 });
+            }
+            if let Some(speed) = speed
+                && let Err(e) = crate::utils::hook::replace_direct_call(
+                    image,
+                    speed.site,
+                    speed.next,
+                    rate::next as *const () as usize,
+                    || rate::RATE.set(speed).map_err(|_| "voice speed already installed"),
+                )
+            {
+                return format!("voice playback at {site:#x}, speed unavailable: {e}");
             }
             format!("voice playback at {site:#x}")
         }
@@ -542,6 +567,7 @@ fn voice_restore_seeks_before_starting_a_paused_player() {
             message: 2,
             position: 5.5,
             playing: resume,
+            rate: None,
             requested: Instant::now(),
         };
         // SAFETY: these test controls check the opaque player address without dereferencing it.
@@ -562,6 +588,17 @@ fn voice_restore_only_reaches_the_requested_row_once() {
     let request = Restore::take(&mut pending, channel, message).unwrap();
     assert_eq!(request.position, 5.5);
     assert!(request.playing);
+    assert_eq!(request.rate, None);
+    for (rate, expected) in [
+        (0.5, Some(0.5)),
+        (1.25, Some(1.25)),
+        (1.33, None),
+        (0., None),
+        (30., None),
+    ] {
+        data["rate"] = json!(rate);
+        assert_eq!(Restore::parse(&data).unwrap().rate, expected);
+    }
     assert!(Restore::take(&mut pending, channel, message).is_none());
     pending = Restore::parse(&data);
     pending.as_mut().unwrap().requested -= Duration::from_secs(3);
@@ -602,6 +639,12 @@ fn locates_background_voice_player() {
             .unwrap_or_else(|| panic!("{variable}: missing voice controls"));
         pins.address("toggle", toggle);
         pins.address("seek", seek);
+        let speed =
+            rate::Rate::locate(&image, rate, toggle).unwrap_or_else(|| panic!("{variable}: missing rate button"));
+        pins.address("change_rate", speed.change);
+        pins.address("next_site", speed.site);
+        pins.address("next", speed.next);
+        assert!(rate::Rate::locate(&image, seek, toggle).is_none());
         let playing = layout.playing as i64;
         let position = layout.position as i64;
         let context = if arguments::abi(&image).unwrap() == Abi::Win64 {

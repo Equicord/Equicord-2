@@ -6,7 +6,7 @@ import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { showToast, voiceMessageReply } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { DISCORD_EPOCH } from "../shared/snowflake";
 
@@ -230,6 +230,7 @@ definePlugin({
                         preview?.stop();
                         modal.update({ footer: [{ label: "Uploading", action, disabled: true }] });
                         try {
+                            const reply = voiceMessageReply?.(channelId, userId);
                             const reservation = await RestAPI.post({
                                 url: path + "/attachments",
                                 body: { files: [{ id: "0", filename, file_size: bytes.length, original_content_type: "audio/ogg" }] },
@@ -240,12 +241,25 @@ definePlugin({
                             const uploaded = await fetch(slot.upload_url, { method: "PUT", body: bytes });
                             if (!current() || !canSend(channelId)) return;
                             if (!uploaded.ok) throw new Error();
+                            const latest = voiceMessageReply?.(channelId, userId);
+                            if (reply?.messageId !== latest?.messageId || reply?.authorId !== latest?.authorId
+                                || reply?.shouldMention !== latest?.shouldMention || reply?.showMentionToggle !== latest?.showMentionToggle) {
+                                showToast?.("The reply changed. Check it before sending again.", "warning");
+                                return;
+                            }
+                            const guildId = ChannelStore.getChannel(channelId)?.guild_id;
                             const sent = await RestAPI.post({
                                 url: path + "/messages",
                                 body: {
                                     flags, channel_id: channelId, content: "",
                                     nonce: String((BigInt(Date.now()) - DISCORD_EPOCH) << 22n),
-                                    sticker_ids: [], type: 0, message_reference: null,
+                                    sticker_ids: [], type: 0,
+                                    ...(reply ? {
+                                        message_reference: {
+                                            type: 0, channel_id: channelId, message_id: reply.messageId, ...(guildId ? { guild_id: guildId } : {}),
+                                        },
+                                        allowed_mentions: { parse: [], replied_user: reply.shouldMention && reply.authorId !== userId },
+                                    } : { message_reference: null }),
                                     attachments: [{ id: "0", filename, uploaded_filename: slot.upload_filename, duration_secs: duration, waveform }],
                                 },
                             });
@@ -253,6 +267,13 @@ definePlugin({
                             if (!current()) return;
                             if (silent && toggle.autoDisable !== false) toggle.silent = false;
                             modal.close();
+                            if (reply) {
+                                try {
+                                    voiceMessageReply?.(channelId, userId, reply);
+                                } catch {
+                                    showToast?.("Voice message sent. Could not clear the reply.", "warning");
+                                }
+                            }
                         } catch {
                             if (current()) showToast?.("Could not send the voice message.", "danger");
                         } finally {

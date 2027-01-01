@@ -32,7 +32,7 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
   - code nodes support JSON colors only. Text cannot be selected. The markdown node only formats `<t:seconds:style>` tags, in en-US, and leaves the rest as plain text
 
 - Composer
-  - commands can read the reply target at send time. Plugins cannot read, set or clear it while composing
+  - commands can read the reply target at send time. VoiceMessages can read and clear a matching reply in the active pane
   - uploads staged in the chat input are not read
   - insertText and setDraft edit the chat input of the current channel, or the last one drawn, through Phoenix's own replace path, so undo, mentions and the typing indicator behave as when you type. Not on arm64
 

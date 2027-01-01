@@ -11474,6 +11474,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     let mut rig = Rig::new();
     take_ops();
     let plugin = "VoiceMessages";
+    assert!(host::call_native("Other", "voiceMessageReply", "[]").contains("Only VoiceMessages"));
     settings_model::set("plugins.VoiceMessages.enabled", true);
     let (_, code) = BUILTIN
         .iter()
@@ -11482,9 +11483,19 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     rig.load(plugin,&["let tick; ((equicord,fetch,setInterval,clearInterval)=>{\n",code,r#"
     })((()=>{
         const store = equicord.storage;
-        let channel = "44", step = 0, attempts = 0, available = true;
+        let channel = "44", step = 0, attempts = 0, available = true, reply;
         return {...equicord,
-            native:{...equicord.native,readClipboard:()=>"",showToast:message=>store.set("toast",message)},
+            native:{...equicord.native,readClipboard:()=>"",showToast:message=>store.set("toast",message),
+                voiceMessageReply(channelId,userId,clear) {
+                    if (channelId!=="44" || userId!=="10") throw Error();
+                    if (clear) {
+                        if (step===8) throw Error();
+                        store.set("cleared",[...(store.get("cleared")??[]),clear.messageId]);
+                        reply=undefined;
+                    }
+                    return reply && {...reply};
+                },
+            },
             stores:{...equicord.stores,activeChannelId:()=>channel,me:()=>({id:"10"}),channel:()=>available ? {type:1} : null},
             files:{...equicord.files,pickFiles:async options=>{
                 const bytes = new Uint8Array(76);
@@ -11507,7 +11518,9 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             RestAPI:{post:async({url,body})=>{
                 if(url.endsWith("/attachments")){
                     store.set("reserved",step);
-                    if (step===6) available=false;
+                    if (step===6) reply.messageId="999";
+                    if (step===7) reply.shouldMention=true;
+                    if (step===9) available=false;
                     return {ok:true,body:{attachments:[{upload_url:"https://example.org/mock",upload_filename:"uploaded"}]}};
                 }
                 store.set("result",{url,body,step});
@@ -11517,6 +11530,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options){
                 channel="44";
                 step++;
+                reply = step>=4 ? {messageId:String(100+step),authorId:"20",shouldMention:step===4,showMentionToggle:true} : undefined;
                 Promise.resolve().then(async()=>{
                     await options.onAction("choose");
                     if(step===2) channel="45";
@@ -11562,6 +11576,8 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     assert_eq!(data["result"]["url"], "/channels/44/messages");
     let body = &data["result"]["body"];
     assert_eq!(body["flags"], 8192);
+    assert!(body["message_reference"].is_null());
+    assert!(body.get("allowed_mentions").is_none());
     assert_eq!(body["content"], "");
     assert_eq!(body["attachments"][0]["duration_secs"], 1.5);
     assert_eq!(body["attachments"][0]["waveform"], "AAAAAAAAAAAA");
@@ -11588,6 +11604,15 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     assert_eq!(data["view"]["children"][0]["text"], "sample.wav (1.4 / 2.8 s)");
     assert_eq!(data["view"]["children"][1]["children"][2]["action"], "seek:0.5");
     assert_eq!(data["timerStopped"], true);
+    assert_eq!(
+        data["result"]["body"]["message_reference"],
+        json!({"type":0,"channel_id":"44","message_id":"104"})
+    );
+    assert_eq!(
+        data["result"]["body"]["allowed_mentions"],
+        json!({"parse":[],"replied_user":true})
+    );
+    assert_eq!(data["cleared"], json!(["104"]));
     assert_eq!(data["result"]["body"]["flags"], 12288);
     assert_eq!(
         settings_model::value("plugins.SilentMessageToggle.silent"),
@@ -11607,7 +11632,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             Op::Delete
         ]
     );
-    for step in [5, 6] {
+    for step in 5..=9 {
         settings_model::set("plugins.SilentMessageToggle.silent", true);
         rig.click(
             "context_menu",
@@ -11617,11 +11642,16 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
         );
         let data = rig.storage(plugin);
         assert_eq!(data["reserved"], step);
-        assert_eq!(data["result"]["step"], 5);
+        assert_eq!(data["result"]["step"], if step < 8 { 5 } else { 8 });
         assert_eq!(data["result"]["body"]["flags"], 12288);
+        assert_eq!(data["result"]["body"]["allowed_mentions"]["replied_user"], false);
+        assert_eq!(data["cleared"], json!(["104", "105"]));
+        if step == 8 {
+            assert_eq!(data["toast"], "Voice message sent. Could not clear the reply.");
+        }
         assert_eq!(
             settings_model::value("plugins.SilentMessageToggle.silent"),
-            Some(json!(step == 6))
+            Some(json!(!matches!(step, 5 | 8)))
         );
     }
     settings_model::remove("plugins.SilentMessageToggle.enabled");

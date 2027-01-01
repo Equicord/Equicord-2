@@ -862,6 +862,13 @@ declare namespace Equicord {
     }
 
     /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
+    interface VoiceMessageReply {
+        messageId: string;
+        authorId: string;
+        shouldMention: boolean;
+        showMentionToggle: boolean;
+    }
+
     interface Natives {
         replaceLastInDraft?(replacement: string, channelId: string, draft: string, match: string, position?: { start: number; caret: number; }): void;
         setDraft?(text: string): void;
@@ -895,6 +902,7 @@ declare namespace Equicord {
         requestSpeechVoices?(): void;
         voiceModelCache?(action: "size" | "clear"): number;
         hasVoicePlayerButton?(): boolean;
+        voiceMessageReply?(channelId: string, userId: string, clear?: VoiceMessageReply): VoiceMessageReply | undefined;
         restoreVoicePlayback?(request?: { channelId: string; messageId: string; position: number; playing: boolean; rate?: number }): boolean;
         cancelVoiceTranscription?(id: string): boolean;
         transcribeVoiceMessage?(request: {

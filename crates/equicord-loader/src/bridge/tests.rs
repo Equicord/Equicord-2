@@ -15488,6 +15488,92 @@ fn no_profile_themes_leaves_profile_data_intact_and_only_hides_other_users_color
 }
 
 #[test]
+fn timeout_countdown_tracks_locale_seconds_and_expiry() {
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, refresh_decorations, resolve_nodes};
+
+    let mut rig = Rig::new();
+    let name = "ShowTimeoutDuration";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ShowTimeoutDuration\n"))
+        .unwrap();
+    settings_model::set("plugins.ShowTimeoutDuration.enabled", true);
+    settings_model::write_quiet("plugins.ShowTimeoutDuration.displayStyle", None);
+    rig.load(
+        name,
+        &[
+            r#"let now = 0, locale = "ja", reads = 0;
+        equicord.gateway.on("test:time", value => { now = value.now; locale = value.locale; });
+        ((equicord, Date) => {
+        "#,
+            code,
+            r#"
+        })({...equicord, userSettings: {
+            ...equicord.userSettings, getSetting: () => locale,
+            nativeLabels({nav, common}) {
+                equicord.storage.set("reads", ++reads);
+                if (locale !== "ja") return {};
+                return {
+                    [nav[0]]: "$[](countdown) / {username}",
+                    [common[0]]: "{days, number}日", [common[1]]: "{hours, number}時間",
+                    [common[2]]: "{minutes, number}分", [common[3]]: "{seconds, number}秒"
+                };
+            }
+        }}, {now: () => now, parse: Date.parse});
+        "#,
+        ]
+        .concat(),
+    );
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "channel_id":"103","id":"104","guild_id":"2","author":{"id":"200","username":"$&"},
+            "member":{"communication_disabled_until":"1970-01-02T02:03:04.000Z"}
+        })
+        .to_string(),
+    );
+    let render = || resolve_nodes(DECORATION, 103, 104, visible_for_slot(DECORATION));
+    for (now, locale, remaining) in [
+        (0, "ja", "1日 2時間 3分 4秒"),
+        (1000, "ja", "1日 2時間 3分 3秒"),
+        (1000, "vi", "1 ngày 2h 3m 3s"),
+        (1000, "th", "1 วัน 2h 3m 3s"),
+        (-86400000, "vi", "2ngày 2h 3m 4s"),
+        (-86400000, "th", "2วัน 2h 3m 4s"),
+        (86400000, "en-US", "2h 3m 4s"),
+        (93600000, "en-US", "3m 4s"),
+        (93783001, "en-US", "1s"),
+        (93784000, "en-US", ""),
+    ] {
+        rig.after("test:time", &json!({"now":now,"locale":locale}).to_string());
+        refresh_decorations(None);
+        render();
+        rig.pump();
+        let entries = render();
+        let found = entries.iter().find(|e| e.owner == name);
+        if remaining.is_empty() {
+            assert!(found.is_none());
+            continue;
+        }
+        let node = &found.unwrap().meta["node"];
+        assert_eq!(node["text"], format!("{remaining} timeout remaining"));
+        let tooltip = if locale == "ja" {
+            format!("{remaining} / $&")
+        } else {
+            format!("$& has {remaining} remaining in timeout.")
+        };
+        assert_eq!(node["tooltip"], tooltip);
+        if locale == "ja" {
+            assert_eq!(rig.storage(name)["reads"], 1);
+        }
+    }
+    rig.disable(name);
+    crate::api::state::reset();
+}
+
+#[test]
 fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
     let mut rig = Rig::new();
 

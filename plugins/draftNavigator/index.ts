@@ -25,9 +25,11 @@ function getChannelDetails(channel: any, channelId: string) {
     }
 
     if (channel.type === 1 || channel.type === 3) {
-        const recipients = (Array.isArray(channel.recipients) ? channel.recipients : []).map((recipient: any) => {
-            const user = typeof recipient === "string" ? UserStore.getUser(recipient) : recipient;
-            return user?.global_name || user?.username || String(recipient?.id ?? recipient);
+        const members = channel.recipients ?? channel.recipient_ids;
+        const recipients = (Array.isArray(members) ? members : []).map(recipient => {
+            const id = recipient?.id ?? recipient;
+            const user = UserStore.getUser(id) ?? recipient;
+            return user?.global_name || user?.username || String(id);
         }).join(", ");
         return {
             name: channel.name || recipients || "Direct message",

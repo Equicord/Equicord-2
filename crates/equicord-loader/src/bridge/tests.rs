@@ -28020,6 +28020,93 @@ fn random_voice_menu_pages_servers_and_updates_filters_without_joining() {
 }
 
 #[test]
+fn draft_navigator_searches_full_drafts_and_channel_details() {
+    let mut rig = Rig::new();
+    let plugin = "DraftNavigator";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name DraftNavigator\n"))
+        .unwrap();
+    settings_model::set("plugins.DraftNavigator.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let modal;
+        equicord.gateway.on("test:filter", value => modal.onAction("search", value.query));
+        (equicord => {
+        "#,
+            code,
+            r#"
+        })({...equicord,
+            composer: {...equicord.composer, getDrafts: () => [
+                {channelId:"44", draft:"Group note", timestamp:2},
+                {channelId:"33", draft:"Private note", timestamp:2},
+                {channelId:"55", draft:"Unloaded", timestamp:1},
+                {channelId:"12", draft:"x".repeat(510)+"long tail", timestamp:4},
+                {channelId:"99", draft:"  ", timestamp:5},
+            ]},
+            stores: {...equicord.stores, me:()=>({id:"1"}), user:id=>id === "7" ? {id,global_name:"Ada"} : undefined,
+                guild:()=>({name:"Workshop"}),
+                channel:id=>({
+                    "12":{type:0,name:"general",guild_id:"20",parent_id:"21"},
+                    "21":{name:"Planning"},
+                    "33":{type:1,recipient_ids:["7"]},
+                    "44":{type:3,recipients:[{id:"9",username:"Lin"}]},
+                })[id]},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                modal = options;
+                const update = ({body}) => {
+                    const [, count, results] = body.children;
+                    equicord.storage.set("result", [count.text, results.children?.map(card => {
+                        const [info, jump] = card.children[0].children;
+                        return [info.children[0].text, jump.action, jump.disabled];
+                    }) ?? results.text]);
+                };
+                update(options);
+                return { native:true, update, close(){} };
+            }}}
+        });
+        "#,
+        ]
+        .concat(),
+    );
+    rig.ui_action(plugin, "", "open", None);
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["result"],
+        json!([
+            "4 drafts",
+            [
+                ["#general", "jump:12", false],
+                ["Ada", "jump:33", false],
+                ["Lin", "jump:44", false],
+                ["Unknown channel (55)", "jump:55", true],
+            ]
+        ])
+    );
+    for (query, name) in [
+        ("WORKSHOP", "#general"),
+        ("planning", "#general"),
+        (" long tail ", "#general"),
+        ("Ada", "Ada"),
+        ("44", "Lin"),
+    ] {
+        rig.after("test:filter", &json!({"query":query}).to_string());
+        rig.pump();
+        let result = &rig.storage(plugin)["result"];
+        assert_eq!(result[0], "1 of 4 drafts", "{query}: {result}");
+        assert_eq!(result[1][0][0], name);
+    }
+    rig.after("test:filter", r#"{"query":"absent"}"#);
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["result"],
+        json!(["0 of 4 drafts", "No matching drafts."])
+    );
+}
+
+#[test]
 fn draft_navigator_refreshes_channel_names_and_closes_on_account_switch() {
     let mut rig = Rig::new();
     let plugin = "DraftNavigator";

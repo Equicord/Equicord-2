@@ -1262,6 +1262,34 @@ mod tests {
     }
 
     #[test]
+    fn attaching_a_draft_image_needs_a_grant_and_the_original_channel() {
+        let _home = settings_model::tests::Home::new("stardust");
+        assert!(!host::grants_for("Example", true).contains(&"host.attachImage"));
+        assert!(host::grants_for("Quoter", false).contains(&"host.attachImage"));
+
+        let mut engine = Engine::new().unwrap();
+        let mut source = super::super::builtin("Quoter").unwrap();
+        source.enabled = true;
+        source.code = std::borrow::Cow::Borrowed(
+            r#"
+            equicord.definePlugin({
+                start() { equicord.files.attachImage("0", new Uint8Array([1])).catch(() => {}); }
+            });
+        "#,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let previous = super::super::TASKS.lock().unwrap().replace(tx);
+        engine.load(source);
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        *super::super::TASKS.lock().unwrap() = previous;
+        let Task::Settled { json, .. } = result.unwrap() else {
+            panic!("expected an attachment result")
+        };
+        let data: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(data["error"], "Open the original chat or save the image instead.");
+    }
+
+    #[test]
     fn dev_plugin_grants_and_stardust_settings_protection() {
         let _home = settings_model::tests::Home::new("stardust");
         let mut engine = Engine::new().unwrap();

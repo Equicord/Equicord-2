@@ -44,6 +44,7 @@ pub(super) struct Shared {
 
 #[cfg(not(feature = "quickjs"))]
 pub(super) const METHODS: &[&str] = &[
+    "host.attachImage",
     "host.audioNames",
     "host.audioOp",
     "host.audioType",
@@ -121,6 +122,7 @@ const SENSITIVE: &[&str] = &[
     "host.pickFiles",
     "host.saveFile",
     "host.saveBytes",
+    "host.attachImage",
     "host.readUpload",
     "host.takeUploadChunk",
     "host.localSocketOp",
@@ -569,6 +571,27 @@ pub(super) fn save_file(owner: &str, id: u32, default_name: String, content: Str
                 Ok(()) => json!({ "file": true, "saved": true }),
                 Err(err) => json!({ "file": true, "error": err.to_string() }),
             },
+        };
+        super::send(Task::Settled {
+            plugin,
+            id,
+            json: payload.to_string(),
+        });
+    });
+}
+
+pub(super) const ATTACHMENT_LIMIT: usize = 25 << 20;
+
+pub(super) fn attach_image(owner: &str, id: u32, channel: &str, bytes: Option<Vec<u8>>) {
+    let plugin = owner.to_owned();
+    let channel = channel.parse().unwrap_or_default();
+    std::thread::spawn(move || {
+        let result = bytes
+            .ok_or_else(|| "Image exceeds 25 MiB".to_string())
+            .and_then(|bytes| crate::plugin_api::composer::attach_image(channel, &bytes));
+        let payload = match result {
+            Ok(()) => json!({"file":true,"saved":true}),
+            Err(error) => json!({"file":true,"error":error}),
         };
         super::send(Task::Settled {
             plugin,
@@ -1538,6 +1561,14 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.takeUploadChunk" => Value::String(b64_encode(&take_upload_chunk(owner, u32_arg(0)))),
         "host.saveFile" => {
             save_file(owner, u32_arg(0), str_arg(1).to_owned(), str_arg(2).to_owned());
+            Value::Null
+        }
+        "host.attachImage" => {
+            let encoded = str_arg(2);
+            let bytes = (encoded.len() <= ATTACHMENT_LIMIT.div_ceil(3) * 4)
+                .then(|| b64_decode(encoded))
+                .filter(|bytes| bytes.len() <= ATTACHMENT_LIMIT);
+            attach_image(owner, u32_arg(0), str_arg(1), bytes);
             Value::Null
         }
         "host.saveBytes" => {

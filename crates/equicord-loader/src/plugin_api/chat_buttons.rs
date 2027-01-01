@@ -1561,8 +1561,9 @@ mod tests {
             pins.address("action_row", row.site);
             pins.address("append", row.append);
             #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-            if !image.arm64 && matches!(variable, "EQUICORD_TEST_PE" | "EQUICORD_TEST_ELF") {
+            {
                 let counter = crate::patches::character_counter::locate(&image, row.render).unwrap();
+                assert!(crate::patches::character_counter::locate(&image, row.append).is_err());
                 pins.address("counter", counter.render.0);
                 pins.address("counter_measure", counter.measure.0);
             }

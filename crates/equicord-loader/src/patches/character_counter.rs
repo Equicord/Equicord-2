@@ -4,17 +4,55 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Mnemonic, Register};
 
-use super::locate::{functions_referencing, read_u32, x86_body, x86_code, x86_entry, x86_has_immediate};
+use super::locate::{functions_referencing, read_u32, x86_code, x86_has_immediate};
 use crate::components::gpui::{self, Gpui};
 use crate::components::plugin_modal::{MUTED, parse_color};
+use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::replace_direct_call;
 use crate::utils::image::{Callees, Image};
-use crate::utils::ops::Op;
+use crate::utils::ops::{Op, Reg};
 
 pub(crate) struct Sites {
     pub render: (usize, usize),
     pub measure: (usize, usize),
+}
+
+fn arm64_counter_result(image: &Image, caller: usize, site: usize, tag: u64) -> bool {
+    let mut output = None;
+    let mut checked = false;
+    let mut spacing = false;
+    let mut fallback = false;
+    flow::walk::<()>(image, caller, site + 64, |ins, state| {
+        if ins.at == site
+            && let Value::Stack(slot) = state.value(Reg(8))
+        {
+            output = Some(slot);
+        }
+        let Some(slot) = output else {
+            return ControlFlow::Continue(());
+        };
+        if let Some(test) = state.test(ins)
+            && test.lhs
+                == (Value::Loaded {
+                    from: Holder::Stack,
+                    offset: slot,
+                    size: 8,
+                })
+            && test.rhs == Value::Constant(tag)
+        {
+            checked = true;
+        }
+        if checked {
+            match ins.op {
+                Op::Load { mem, size: 4, .. } => spacing |= state.address(mem, 0) == Value::Stack(slot + 32),
+                Op::Immediate { value, .. } => fallback |= value == u64::from(56.0f32.to_bits()),
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    checked && (tag == 2 || (spacing && fallback))
 }
 
 pub(crate) fn locate(image: &Image, composer: usize) -> Result<Sites, String> {
@@ -31,55 +69,65 @@ pub(crate) fn locate(image: &Image, composer: usize) -> Result<Sites, String> {
         .next()
         .filter(|_| renderers.next().is_none())
         .ok_or("composer counter not unique")?;
-    x86_entry(image, render.1, 4)?;
-    let result = x86_code(image, render.0, render.0 + 96);
-    if !result
-        .iter()
-        .any(|i| i.mnemonic() == Mnemonic::Movss && i.memory_displacement64() == 24 && i.memory_base() == Register::RCX)
-        || !result.iter().any(|i| {
+    let args = if image.arm64 { 3 } else { 4 };
+    arguments::forwards(image, render.1, args).map_err(|r| r.describe("character counter"))?;
+    let layout = if image.arm64 {
+        arm64_counter_result(image, composer, render.0, 0)
+    } else {
+        let result = x86_code(image, render.0, render.0 + 96);
+        result.iter().any(|i| {
+            i.mnemonic() == Mnemonic::Movss && i.memory_displacement64() == 24 && i.memory_base() == Register::RCX
+        }) && result.iter().any(|i| {
             i.mnemonic() == Mnemonic::Movss
                 && i.is_ip_rel_memory_operand()
                 && read_u32(image, i.ip_rel_memory_address() as usize) == Some(56.0f32.to_bits())
         })
-    {
+    };
+    if !layout {
         return Err("counter element and spacing unavailable".into());
     }
     let mut measurements = Vec::new();
     for (site, target) in image.branches_of(render.1, Callees::CALLS) {
-        let Some(((start, end), code)) = x86_body(image, target) else {
+        let Some((start, end)) = image.function_bounds(target) else {
             continue;
         };
-        if start != target
-            || !code
-                .iter()
-                .any(|i| i.mnemonic() == Mnemonic::Cmp && x86_has_immediate(i, 2001))
-        {
+        if start != target {
             continue;
         }
+        let mut threshold = false;
         let mut limit = false;
         let mut empty = false;
-        let _: Option<()> = flow::walk(image, start, end, |ins, state| {
+        let _: Option<()> = flow::walk_with_output(image, start, end, |ins, state| {
+            threshold |= state
+                .test(ins)
+                .is_some_and(|test| test.lhs == Value::Argument(2) && test.rhs == Value::Constant(2001));
             if let Op::Store { src, mem, size: 8, .. } = ins.op {
                 let offset = match state.address(mem, 0) {
-                    Value::Argument(0) => 0,
+                    Value::Output => 0,
                     Value::Offset {
-                        from: Holder::Argument(0),
+                        from: Holder::Output,
                         offset,
                     } => offset,
                     _ => return ControlFlow::Continue(()),
                 };
-                limit |= offset > 0 && state.operand(src) == Value::Argument(3);
+                limit |= offset > 0 && state.operand(src) == Value::Argument(2);
                 empty |= offset == 0 && state.operand(src) == Value::Constant(2);
             }
             ControlFlow::Continue(())
         });
-        if limit
-            && empty
-            && x86_code(image, site, site + 32)
+        if !limit || !empty || !threshold {
+            continue;
+        }
+        let tag = if image.arm64 {
+            arm64_counter_result(image, render.1, site, 2)
+        } else {
+            x86_code(image, site, site + 32)
                 .iter()
                 .any(|i| i.mnemonic() == Mnemonic::Cmp && x86_has_immediate(i, 2))
-        {
-            measurements.push((site, x86_entry(image, target, 4)?));
+        };
+        if tag {
+            arguments::forwards(image, target, args).map_err(|r| r.describe("character limit"))?;
+            measurements.push((site, target));
         }
     }
     let [measure] = measurements[..] else {

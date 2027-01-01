@@ -5,6 +5,7 @@ import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { messageMarkdown } from "@utils/inlineMarkdown";
 import { confirmAction, openModal, showAlert } from "@utils/modal";
 import { openExternal, openUserProfile, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -466,7 +467,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     type: "stack", gap: 0, flexGrow: 1, minWidth: 0,
                     children: [
                         { type: "row", gap: 4, align: "center", wrap: true, children: meta },
-                        { type: "text", text: collapsed ? review.comment.slice(0, 200) + "..." : review.comment || "", size: 13 },
+                        messageMarkdown(collapsed ? review.comment.slice(0, 200) + "..." : review.comment || "", undefined, [], 13),
                         ...(collapsed ? [{
                             type: "row" as const, action: `expand:${review.id}`,
                             children: [{ type: "text" as const, text: "Read more", color: "link", size: 13 }],

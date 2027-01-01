@@ -34294,7 +34294,7 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
             }, async () => ({
                 ok: true,
                 json: async () => ({ reviewCount: 2, reviews: [
-                    { id: 2, score: -4, comment: "a".repeat(201), sender: {
+                    { id: 2, score: -4, comment: "a".repeat(201) + "\n**Example**\n`value`\n<:wave:42>", sender: {
                         username: "nobody", discordID: "1", profilePhoto: "https://example.com/photo.png",
                         badges: [
                             {name:"First"}, {name:"Second", redirectURL:"javascript:void(0)"}, {name:"Third"},
@@ -34330,7 +34330,13 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
     assert_eq!(content[1]["text"], "a".repeat(200) + "...");
     assert_eq!(content[2]["action"], "expand:2");
     let updated = &result["updated"]["children"][0]["children"][0]["children"][1]["children"];
-    assert_eq!(updated[1]["text"], "a".repeat(201));
+    let lines = &updated[1]["children"];
+    assert_eq!(lines[0]["text"], "a".repeat(201));
+    assert_eq!(lines[1]["text"], "Example");
+    assert_eq!(lines[1]["weight"], 600);
+    assert_eq!(lines[2]["type"], "code");
+    assert_eq!(lines[2]["text"], "value");
+    assert_eq!(lines[3]["src"], "https://cdn.discordapp.com/emojis/42.png?size=32");
     assert_eq!(rows[0]["children"][2]["text"], "-4");
     assert_eq!(rows[0]["children"][3]["children"][0]["action"], "up:2");
     assert_eq!(body[1]["children"][0]["children"][1]["children"][1]["text"], "mine");

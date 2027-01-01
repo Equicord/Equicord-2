@@ -102,7 +102,6 @@ pub mod never_pause_previews;
 pub mod no_mosaic;
 pub mod no_onboarding_delay;
 pub mod no_pending_count;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod no_reply_mention;
 pub mod no_role_headers;
 pub mod no_rpc;

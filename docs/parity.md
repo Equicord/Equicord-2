@@ -150,7 +150,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | noBlockedMessages | Checks overrides for both the author and the user behind a bot reply or interaction. Reads cached and gateway reply references and clears deleted authors. Thread regrouping, keyword unread behavior and deep history remain open. |
 | noMosaic | Uses the same width limits for single attachments and stacked rows. The inlineVideo option is unused. |
 | noProfileThemes | Windows x64 uses the native default palette for other users in profile popouts and modals. Other platforms still need the native palette hook. |
-| noReplyMention | Windows x64 sets the initial reply ping and DM toggle in the native reply bar. Manual changes are preserved. Other platforms still need the pending reply hook. |
+| noReplyMention | Sets the initial reply ping and DM toggle in the native reply bar on Windows, Linux and macOS. Manual changes are preserved. Shift is only detected on Windows. |
 | noSystemBadge | Suppresses the app and tray unread badge on Windows and Linux x64 and the macOS Dock badge. Windows arm64 and the macOS tray remain uncovered. |
 | notificationTitle | Changes the original message notification title on Windows and Linux x64. Reply text is English only. macOS and Windows arm64 still need the native formatter hook. |
 | onePingPerDM | Windows and Linux x64 throttle only the native notification sound. Desktop alerts and silent messages keep their original behavior. The sound hook is missing on macOS and Windows arm64 |

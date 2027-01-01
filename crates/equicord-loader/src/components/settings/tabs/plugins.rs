@@ -323,37 +323,38 @@ fn change(key: &str, value: impl FnOnce(&Setting) -> Option<Value>) {
     else {
         return;
     };
-    if let Some(value) = value(setting).filter(|value| setting.accepts(value)) {
-        let current = setting.value();
-        let unchanged = match (current.as_f64(), value.as_f64()) {
-            (Some(a), Some(b)) => a == b,
-            _ => current == value,
-        };
-        let error = key
-            .strip_prefix("plugins.")
-            .and_then(|rest| rest.split_once('.'))
-            .filter(|_| !unchanged)
-            .and_then(|(plugin, short)| bridge::setting_error(plugin, short, &value));
-        let rejected = error.is_some();
-        let mut errors = ERRORS.lock().unwrap_or_else(|err| err.into_inner());
-        let redraw = match error.filter(|error| !error.is_empty()) {
-            Some(error) => errors.insert(key.to_owned(), error.clone()) != Some(error),
-            None => errors.remove(key).is_some(),
-        };
-        drop(errors);
-        if redraw && let Err(refusal) = redraw_view() {
-            crate::log(&format!(
-                "plugins: the settings were not redrawn: {}",
-                refusal.describe()
-            ));
-        }
-        if rejected || unchanged {
-            return;
-        }
-        settings_model::put(key, value);
-        if setting.restart_needed {
-            RESTART.store(true, Ordering::Relaxed);
-        }
+    let Some(value) = value(setting).filter(|value| setting.accepts(value)) else {
+        return;
+    };
+    let current = setting.value();
+    let unchanged = match (current.as_f64(), value.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => current == value,
+    };
+    let error = key
+        .strip_prefix("plugins.")
+        .and_then(|rest| rest.split_once('.'))
+        .filter(|_| !unchanged)
+        .and_then(|(plugin, short)| bridge::setting_error(plugin, short, &value));
+    let rejected = error.is_some();
+    let mut errors = ERRORS.lock().unwrap_or_else(|err| err.into_inner());
+    let redraw = match error.filter(|error| !error.is_empty()) {
+        Some(error) => errors.insert(key.to_owned(), error.clone()) != Some(error),
+        None => errors.remove(key).is_some(),
+    };
+    drop(errors);
+    if redraw && let Err(refusal) = redraw_view() {
+        crate::log(&format!(
+            "plugins: the settings were not redrawn: {}",
+            refusal.describe()
+        ));
+    }
+    if rejected || unchanged {
+        return;
+    }
+    settings_model::put(key, value);
+    if setting.restart_needed {
+        RESTART.store(true, Ordering::Relaxed);
     }
 }
 

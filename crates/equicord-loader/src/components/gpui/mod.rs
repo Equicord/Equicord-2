@@ -2809,10 +2809,7 @@ impl Gpui {
         if !(path.starts_with("icons/") && path.ends_with(".svg")) {
             return false;
         }
-        match ICON_SET.get() {
-            Some(set) => set.contains(path),
-            None => true,
-        }
+        ICON_SET.get().is_none_or(|set| set.contains(path))
     }
 
     pub fn icon_id(path: &str) -> Option<u16> {

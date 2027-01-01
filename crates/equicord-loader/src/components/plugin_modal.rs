@@ -278,8 +278,8 @@ pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
 fn parse_variant(raw: Option<&str>) -> u8 {
     match raw {
         Some("primary") => PRIMARY,
-        Some("danger") | Some("critical-primary") => DANGER,
-        Some("danger_secondary") | Some("critical-secondary") => DANGER_SECONDARY,
+        Some("danger" | "critical-primary") => DANGER,
+        Some("danger_secondary" | "critical-secondary") => DANGER_SECONDARY,
         Some("positive") => POSITIVE,
         _ => SECONDARY,
     }

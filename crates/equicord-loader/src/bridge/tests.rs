@@ -40935,6 +40935,63 @@ fn folder_notifications_check_members_and_skip_unchanged_servers() {
 }
 
 #[test]
+
+fn folder_notification_settings_follow_the_server_default_level() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    crate::api::state::reset();
+    crate::plugin_api::user_settings::ingest(
+        "READY",
+        &json!({ "user_settings": { "guild_folders": [{ "id": 42, "guild_ids": ["9001", "9002", "9003"] }] } }),
+    );
+    crate::api::state::ingest(
+        "READY",
+        r#"{"guilds":[
+            {"id":"9001","properties":{"default_message_notifications":0}},
+            {"id":"9002","default_message_notifications":0},
+            {"id":"9003","default_message_notifications":1}
+        ],"user_guild_settings":{"entries":[
+            {"guild_id":"9002","message_notifications":3},
+            {"guild_id":"9003","message_notifications":0}
+        ]}}"#,
+    );
+    rig.builtin("FolderNotificationSettings");
+    let menu = json!({
+        "navId": "guild-context", "navIds": ["guild-context"], "guildId": "9001", "children": [[]]
+    })
+    .to_string();
+    let open = |rig: &mut Rig| match rig.before("equicord:context-menu-patch", &menu) {
+        Some(Verdict::Replace(rows)) => rows,
+        _ => panic!("missing folder menu"),
+    };
+    assert!(open(&mut rig).contains("Folder Notifications (All Messages)"));
+    crate::api::state::ingest("GUILD_UPDATE", r#"{"id":"9001","default_message_notifications":1}"#);
+    rig.after("USER_GUILD_SETTINGS_UPDATE", r#"{"guild_id":"9001","muted":true}"#);
+    assert!(open(&mut rig).contains("Folder Notifications (Mixed)"));
+    rig.click(
+        "context_menu",
+        "FolderNotificationSettings",
+        "vc-folderNotifications-onlyMentions",
+        json!({"target":"guild-context","guildId":"9001"}),
+    );
+    rig.pump();
+    let paths: Vec<_> = rest
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "PATCH")
+        .map(|call| call["path"].clone())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/users/@me/guilds/9002/settings", "/users/@me/guilds/9003/settings"]
+    );
+    assert!(open(&mut rig).contains("Folder Notifications (Only @mentions)"));
+    rig.disable("FolderNotificationSettings");
+    crate::api::state::reset();
+}
+
+#[test]
 fn parity_e_and_f_plugins_run_their_core_paths() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

@@ -700,6 +700,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         "icon": field("icon").cloned().unwrap_or(Value::Null),
         "owner_id": field("owner_id").cloned().unwrap_or(Value::Null),
         "rules_channel_id": field("rules_channel_id"),
+        "default_message_notifications": field("default_message_notifications"),
         "features": field("features").cloned().unwrap_or_else(|| json!([])),
         "premium_tier": field("premium_tier"),
         "roles": array_field("roles"),

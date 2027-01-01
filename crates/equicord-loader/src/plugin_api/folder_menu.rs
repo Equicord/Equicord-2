@@ -4,6 +4,7 @@ use crate::utils::arguments;
 
 static ROWS: AtomicUsize = AtomicUsize::new(0);
 static CLICK: AtomicUsize = AtomicUsize::new(0);
+pub(super) static SUBMENU: AtomicUsize = AtomicUsize::new(0);
 static ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 fn callbacks(image: &Image, start: usize, end: usize) -> HashSet<(usize, usize)> {
@@ -20,7 +21,7 @@ fn callbacks(image: &Image, start: usize, end: usize) -> HashSet<(usize, usize)>
         .collect()
 }
 
-pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, usize), String> {
+pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, usize, Option<usize>), String> {
     let mark = functions_referencing(image, b"SERVER_FOLDER_MARK_AS_READ");
     let settings = functions_referencing(image, b"SERVER_FOLDER_SETTINGS");
     let [rows] = mark.intersection(&settings).copied().collect::<Vec<_>>()[..] else {
@@ -104,7 +105,40 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
     };
     arguments::forwards(image, rows, 6).map_err(|err| err.describe("folder menu"))?;
     arguments::forwards(image, click, 4).map_err(|err| err.describe("folder click"))?;
-    Ok((rows, click, offset))
+    let first = functions_referencing(image, b"MOVE_TO_LIST_FIRST");
+    let last = functions_referencing(image, b"MOVE_TO_LIST_LAST");
+    let mut submenus = HashSet::new();
+    for (_, table) in flow::addresses(image, start, end) {
+        if image.read_uint(table + 8, 8) != Some(16) || image.read_uint(table + 16, 8) != Some(8) {
+            continue;
+        }
+        for offset in [24, 32] {
+            let Some((from, to)) = image
+                .slot(table + offset, Slots::InCode)
+                .and_then(|at| image.function_bounds(at))
+            else {
+                continue;
+            };
+            flow::walk::<()>(image, from, to, |ins, state| {
+                if let Some(target) = callee(ins.op)
+                    && state.argument(0) == Value::Argument(0)
+                    && state.argument(2) == field(1, 8, 8)
+                    && let Value::Returned(Some(text)) = state.argument(3)
+                    && state.argument(4) == Value::SecondReturned(Some(text))
+                    && first.contains(&target)
+                    && last.contains(&target)
+                {
+                    submenus.insert(target);
+                }
+                ControlFlow::Continue(())
+            });
+        }
+    }
+    let submenu = match submenus.into_iter().collect::<Vec<_>>()[..] {
+        [at] if arguments::forwards(image, at, 5).is_ok() => Some(at),
+        _ => None,
+    };
+    Ok((rows, click, offset, submenu))
 }
 
 pub(super) fn details(id: u64) -> MenuDetails {
@@ -121,6 +155,16 @@ extern "C-unwind" fn rows(out: usize, cx: usize, id: u64, a3: usize, a4: usize, 
     let result = original(out, cx, id, a3, a4, collapsed);
     append_leyline_items(out, "folder-context", details(id));
     result
+}
+
+extern "C-unwind" fn submenu(out: usize, closure: usize, folder: u64, id: *const u8, len: usize) -> usize {
+    if leyline_submenu(out, LeylineSubject::Folder(folder), id, len) {
+        return out;
+    }
+    // SAFETY: locate verifies the folder id and string slice passed to the original builder.
+    let original: extern "C-unwind" fn(usize, usize, u64, *const u8, usize) -> usize =
+        unsafe { core::mem::transmute(SUBMENU.load(Ordering::Acquire)) };
+    original(out, closure, folder, id, len)
 }
 
 extern "C-unwind" fn click(closure: *const u8, a1: usize, a2: usize, a3: usize) {
@@ -145,16 +189,17 @@ extern "C-unwind" fn click(closure: *const u8, a1: usize, a2: usize, a3: usize) 
 }
 
 pub(super) fn install(image: &Image, leyline: &Leyline) -> Result<usize, String> {
-    let (builder, handler, offset) = locate(image, leyline)?;
+    let (builder, handler, offset, children) = locate(image, leyline)?;
     ID_OFFSET.store(offset, Ordering::Release);
-    // SAFETY: locate checked both argument lists and the row layout against the server menu.
-    unsafe {
-        Hook::install_all(&[
-            (handler, click as *const () as usize, &CLICK),
-            (builder, rows as *const () as usize, &ROWS),
-        ])
+    let mut hooks = vec![
+        (handler, click as *const () as usize, &CLICK),
+        (builder, rows as *const () as usize, &ROWS),
+    ];
+    if let Some(target) = children.filter(|_| leyline.submenu_flag.is_some()) {
+        hooks.push((target, submenu as *const () as usize, &SUBMENU));
     }
-    .map_err(|(_, err)| err)?;
+    // SAFETY: locate checked the argument lists and the row layout against the server menu.
+    unsafe { Hook::install_all(&hooks) }.map_err(|(_, err)| err)?;
     Ok(builder)
 }
 

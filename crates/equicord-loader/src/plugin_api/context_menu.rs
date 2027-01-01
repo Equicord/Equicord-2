@@ -4253,6 +4253,20 @@ enum LeylineSubject {
     Folder(u64),
 }
 
+impl LeylineSubject {
+    fn record(self) {
+        let context = match self {
+            LeylineSubject::Guild(guild) => {
+                record_guild_menu_id(guild);
+                (extensions::live_context(), MenuDetails::default())
+            }
+            #[cfg(target_arch = "x86_64")]
+            LeylineSubject::Folder(id) => (extensions::LiveUiContext::default(), folder::details(id)),
+        };
+        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
+    }
+}
+
 fn click_leyline_row(id: &str, subject: LeylineSubject) -> bool {
     let Some(index) = id
         .strip_prefix(LEYLINE_ID_PREFIX)
@@ -4269,15 +4283,7 @@ fn click_leyline_row(id: &str, subject: LeylineSubject) -> bool {
         return false;
     };
     if let LeylineAction::Click(action) = action {
-        let context = match subject {
-            LeylineSubject::Guild(guild) => {
-                record_guild_menu_id(guild);
-                (extensions::live_context(), MenuDetails::default())
-            }
-            #[cfg(target_arch = "x86_64")]
-            LeylineSubject::Folder(id) => (extensions::LiveUiContext::default(), folder::details(id)),
-        };
-        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
+        subject.record();
         // SAFETY: action is a leaked RcMenuCallback from callback_for.
         unsafe {
             on_menu_click(
@@ -4393,9 +4399,15 @@ fn append_leyline_items(out: usize, target: &str, details: MenuDetails) {
             if i > 0 && ext.meta["separatorBefore"].as_bool() == Some(true) {
                 push_leyline_row(leyline, out, None);
             }
+            if target == "folder-context"
+                && ext.meta["children"].is_array()
+                && (leyline.submenu_flag.is_none() || folder::SUBMENU.load(Ordering::Acquire) == 0)
+            {
+                continue;
+            }
             let label = entry_label(&ext);
             let target = if ext.target.is_empty() { target } else { &ext.target };
-            let action = if target == "guild-context"
+            let action = if matches!(target, "guild-context" | "folder-context")
                 && leyline.submenu_flag.is_some()
                 && ext.meta["children"].as_array().is_some_and(|c| !c.is_empty())
             {
@@ -4415,13 +4427,7 @@ fn append_leyline_items(out: usize, target: &str, details: MenuDetails) {
 }
 
 #[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn eq_guild_submenu_x86(
-    out: usize,
-    closure: usize,
-    guild_id: u64,
-    id: *const u8,
-    len: usize,
-) -> usize {
+fn leyline_submenu(out: usize, subject: LeylineSubject, id: *const u8, len: usize) -> bool {
     let ours = catch_unwind(AssertUnwindSafe(|| {
         let leyline = LEYLINE.get()?;
         if id.is_null() || len > 64 {
@@ -4442,7 +4448,7 @@ extern "C-unwind" fn eq_guild_submenu_x86(
                 len: 0,
             })
         };
-        record_guild_menu_id(guild_id);
+        subject.record();
         // SAFETY: action is a leaked RcSubmenuCallback from submenu_callback_for.
         let act = unsafe { &(*(action as *const RcSubmenuCallback)).action };
         submenu_rows(act, |row| {
@@ -4469,7 +4475,18 @@ extern "C-unwind" fn eq_guild_submenu_x86(
         });
         Some(())
     }));
-    if let Ok(Some(())) = ours {
+    matches!(ours, Ok(Some(())))
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C-unwind" fn eq_guild_submenu_x86(
+    out: usize,
+    closure: usize,
+    guild_id: u64,
+    id: *const u8,
+    len: usize,
+) -> usize {
+    if leyline_submenu(out, LeylineSubject::Guild(guild_id), id, len) {
         return out;
     }
     // SAFETY: set before the entry is patched.
@@ -5403,10 +5420,11 @@ mod tests {
             let leyline = locate_leyline_x86(&image, guild, entry_size).ok();
             #[cfg(target_arch = "x86_64")]
             {
-                let (rows, click, offset) = folder::locate(&image, &leyline.unwrap()).unwrap();
+                let (rows, click, offset, submenu) = folder::locate(&image, &leyline.unwrap()).unwrap();
                 pins.address("folder.rows", rows);
                 pins.address("folder.click", click);
                 pins.pin("folder.id_offset", Offset(offset));
+                pins.address("folder.submenu", submenu.expect("folder submenu"));
             }
             let guild_click = leyline.and(locate_guild_click_x86(&image).ok());
             let submenu_rows = leyline.and_then(|found| found.submenu_rows);

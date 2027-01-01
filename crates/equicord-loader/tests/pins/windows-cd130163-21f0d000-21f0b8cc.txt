@@ -279,6 +279,7 @@ context_menu.edit_role_callback = 0x1508f430
 context_menu.folder.click = 0x2639e30
 context_menu.folder.id_offset = 0x50
 context_menu.folder.rows = 0x797e6f2
+context_menu.folder.submenu = 0x797ee41
 context_menu.header.click = 0x3cf7080
 context_menu.header.icon_offset = 0x496
 context_menu.header.reserve = 0xdaf390f

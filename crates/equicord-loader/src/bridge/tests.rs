@@ -11353,7 +11353,7 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
             code,
             r#"
         })({...equicord, native:{...equicord.native,openChannel:id=>equicord.storage.set("origin",id)},audio:{...equicord.audio,createAudioPlayer:(src,opts)=>({
-            mute(){equicord.storage.set("muted",true)},unmute(){equicord.storage.set("muted",false)},
+            mute(){equicord.storage.set("muted",true);equicord.storage.set("initialSpeed",opts.speed)},unmute(){equicord.storage.set("muted",false)},
             play(){equicord.storage.set("paused",false)},pause(){equicord.storage.set("paused",true)},
             duration:Promise.resolve(15),time:Promise.resolve(3),
             seek(time){equicord.storage.set("position",time)},
@@ -11368,11 +11368,19 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     let id = 123456789012345678u64;
     let message = json!({"channel_id":channel.to_string(),"id":id.to_string(),"flags":8192,"author":{"id":"100"},"attachments":[{"url":"https://example.org/test.ogg","duration_secs":10}]});
     crate::api::state::ingest("MESSAGE_CREATE", &message.to_string());
-    let playback = json!({"channelId":channel.to_string(),"messageId":id.to_string(),"playing":true,"position":3.5});
+    let mut playback =
+        json!({"channelId":channel.to_string(),"messageId":id.to_string(),"playing":true,"position":3.5,"rate":1.5});
     rig.after("equicord:voice-playback", &playback.to_string());
     rig.pump();
     assert_eq!(rig.storage(plugin)["muted"], true);
     assert_eq!(rig.storage(plugin)["position"], 3.5);
+    assert_eq!(rig.storage(plugin)["initialSpeed"], 1.5);
+    playback["rate"] = json!(2);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    assert_eq!(rig.storage(plugin)["speed"], 2);
+    playback["rate"] = json!(0);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    assert_eq!(rig.storage(plugin)["speed"], 2);
     let panel = || {
         all_entries()
             .into_iter()
@@ -11401,7 +11409,10 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     click(&mut rig, "seek", "9.5");
     assert_eq!(rig.storage(plugin)["position"], 9.5);
     click(&mut rig, "speed", "");
-    assert_eq!(rig.storage(plugin)["speed"], 1.25);
+    assert_eq!(rig.storage(plugin)["speed"], 0.5);
+    playback["rate"] = json!(1.5);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    assert_eq!(rig.storage(plugin)["speed"], 0.5);
     click(&mut rig, "stop", "");
     assert!(panel().is_none());
     assert_eq!(rig.storage(plugin)["deleted"], true);

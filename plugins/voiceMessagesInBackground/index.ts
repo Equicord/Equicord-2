@@ -61,6 +61,13 @@ function refresh() {
     });
 }
 
+function syncSpeed(rate: number) {
+    if (speed === rate || !speeds.includes(rate)) return;
+    speed = rate;
+    if (active) active.player.speed = speed;
+    refresh();
+}
+
 function stopPlayback() {
     if (!active) return;
     const { player } = active;
@@ -118,10 +125,11 @@ definePlugin({
         "equicord:channel-select"({ channelId }) {
             changeChannel(channelId);
         },
-        "equicord:voice-playback"({ channelId, messageId, playing, position }) {
+        "equicord:voice-playback"({ channelId, messageId, playing, position, rate }) {
             if (!Number.isFinite(position) || position < 0) return;
             if (active && active.messageId === messageId) {
                 if (!active.attached) return;
+                syncSpeed(rate);
                 active.position = position;
                 active.paused = !playing;
                 if (!playing && active.duration > 0 && position >= active.duration - 0.1) stopPlayback();
@@ -133,6 +141,7 @@ definePlugin({
             if (!message || !(Number(message.flags) & (1 << 13))) return;
             const attachment = message.attachments?.[0];
             if (!attachment?.url) return;
+            syncSpeed(rate);
             const player = createAudioPlayer(attachment.url, {
                 persistent: true, preload: true, speed,
                 onEnded() { if (active?.player === player) stopPlayback(); },
@@ -163,10 +172,7 @@ definePlugin({
             }, 200);
         },
         MEDIA_PLAYBACK_RATE_UPDATE({ playbackType, rate }) {
-            if (playbackType !== "voice_message" || !speeds.includes(rate)) return;
-            speed = rate;
-            if (active) active.player.speed = speed;
-            refresh();
+            if (playbackType === "voice_message") syncSpeed(rate);
         },
     },
 

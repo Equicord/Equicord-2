@@ -11109,6 +11109,15 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
         &json!({"id":request["id"],"status":"Decoding"}).to_string(),
     );
     assert_eq!(rig.storage(name)["progress"]["text"], "Decoding");
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({
+            "id":request["id"], "partial":"[00:00:00.000 --> 00:00:01.200]  Blue"
+        })
+        .to_string(),
+    );
+    assert_eq!(rig.storage(name)["progress"]["children"][0]["text"], "Blue");
+    assert!(rig.storage(name)["whisperCache"].is_null());
     assert_eq!(request["language"], "haw");
     assert_eq!(request["translate"], true);
     rig.after(
@@ -11211,6 +11220,14 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
     rig.after("equicord:voice-transcript", &progress.to_string());
     let node = rig.message_accessory(plugin, channel, message, data.clone());
     assert_eq!(node["children"][0]["children"][0]["text"], "Processing Audio...");
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id":request["id"],"partial":"First line"}).to_string(),
+    );
+    let node = rig.message_accessory(plugin, channel, message, data.clone());
+    assert_eq!(node["children"][1]["text"], "First line");
+    assert!(!node.to_string().contains("Copy Text"));
+    assert!(rig.storage(plugin)["whisperCache"].is_null());
     let close = json!({
         "slot":"message_accessory","owner":plugin,"id":plugin,"action":"close",
         "messageId":message.to_string(),"channelId":channel.to_string()

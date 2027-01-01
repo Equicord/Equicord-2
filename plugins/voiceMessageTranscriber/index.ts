@@ -27,7 +27,15 @@ let nextRunId = 0;
 const opened = new Set<string>();
 const timed = new Set<string>();
 const timestamp = /^\[00:(\d\d:\d\d)\.\d{3} --> 00:(\d\d:\d\d)\.\d{3}\]\s*/;
-let pending: { id: string; messageId: string; key: string; status: string; options?: Options; progress?: Equicord.CustomModalHandle; } | undefined;
+let pending: {
+    id: string;
+    messageId: string;
+    key: string;
+    status: string;
+    partial?: string;
+    options?: Options;
+    progress?: Equicord.CustomModalHandle;
+} | undefined;
 let failure: { key: string; error: string; } | undefined;
 
 function cancelPending() {
@@ -376,20 +384,20 @@ definePlugin({
             if (!att) return null;
             const text = transcript(message.id, att.url);
             const key = cacheKey(message.id);
-            const status = pending?.key === key ? pending.status : undefined;
+            const job = pending?.key === key ? pending : undefined;
             const error = failure?.key === key ? failure.error : undefined;
-            if (!text && !status && !error) return null;
+            if (!text && !job && !error) return null;
             return {
                 type: "stack", gap: 4, width: settings.store.maintainHorizontal ? 300 : undefined,
                 children: [
                     {
                         type: "row", gap: 4, align: "center", children: [
-                            { type: "text", text: status || (error ? "Transcription Error" : "Transcription"), size: 13 },
+                            { type: "text", text: job?.status || (error ? "Transcription Error" : "Transcription"), size: 13 },
                             ...(text ? [{ type: "button" as const, id: "copy", label: "Copy Text", action: "copy", size: "small" as const }] : []),
                             { type: "button", id: "close", label: "×", tooltip: "Close", action: "close", size: "small" },
                         ],
                     },
-                    { type: "text", text: text ? formatTranscript(text, timed.has(message.id)) : error || "Transcribing in progress...", size: 13 },
+                    { type: "text", text: text ? formatTranscript(text, timed.has(message.id)) : job?.partial || error || "Transcribing in progress...", size: 13 },
                     ...(text && timestamp.test(text) ? [{
                         type: "button" as const, id: "timestamps", label: timed.has(message.id) ? "Hide Timestamps" : "Show Timestamps",
                         action: "timestamps", size: "small" as const,
@@ -423,12 +431,17 @@ definePlugin({
 
     gateway: {
         "equicord:transcribe-voice": handleTranscribeClick,
-        "equicord:voice-transcript"({ id, text, error, status, cancelled }: { id: string; text?: string; error?: string; status?: string; cancelled?: boolean; }) {
+        "equicord:voice-transcript"({ id, text, error, status, partial, cancelled }: {
+            id: string; text?: string; error?: string; status?: string; partial?: string; cancelled?: boolean;
+        }) {
             if (!running || !pending || pending.id !== id) return;
             const { messageId, key, options, progress } = pending;
-            if (status) {
-                pending.status = status;
-                progress?.update({ body: { type: "text", text: status } });
+            if (status || partial) {
+                if (status) pending.status = status;
+                if (partial) pending.partial = formatTranscript(partial, false);
+                progress?.update({ body: pending.partial
+                    ? { type: "scroll", maxHeight: 420, children: [{ type: "text", text: pending.partial }] }
+                    : { type: "text", text: pending.status } });
                 if (opened.has(messageId)) refreshMessageAccessories(messageId);
                 return;
             }

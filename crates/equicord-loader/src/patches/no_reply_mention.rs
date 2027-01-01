@@ -221,6 +221,8 @@ pub fn install(image: &Image) -> String {
 
 #[test]
 fn pending_reply_changes_only_the_two_initial_flags() {
+    use crate::patches::middle_click_tweaks::{MOUSE_RELEASE, MouseRelease};
+
     extern "C-unwind" fn original(_: *const u8, _: *mut u8, _: usize) {}
     ORIGINAL.store(original as *const () as usize, Ordering::Release);
     let handler = gateway::before(gateway::Owner::new(), EVENT, |_, raw| {
@@ -229,6 +231,7 @@ fn pending_reply_changes_only_the_two_initial_flags() {
             || data["messageId"] != "20"
             || data["authorId"] != "30"
             || data["showMentionToggle"] != false
+            || data["shiftKey"] != true
         {
             return Verdict::Pass;
         }
@@ -236,11 +239,16 @@ fn pending_reply_changes_only_the_two_initial_flags() {
     });
     let pane = [1u64, 10];
     let mut reply = [2u64, 0, 0, 0, 20, 30, 1];
+    let previous = MOUSE_RELEASE.replace(Some(MouseRelease {
+        position: [0.0, 0.0],
+        modifiers: [0, 0, 1, 0],
+    }));
     begin(pane.as_ptr().cast(), reply.as_mut_ptr().cast(), 0);
     assert_eq!(reply, [2, 0, 0, 0, 20, 30, 256]);
     reply[0] = u64::MAX;
     reply[6] = 1;
     begin(pane.as_ptr().cast(), reply.as_mut_ptr().cast(), 0);
+    MOUSE_RELEASE.set(previous);
     assert_eq!(reply[6], 1);
     gateway::remove(handler);
     ORIGINAL.store(0, Ordering::Release);

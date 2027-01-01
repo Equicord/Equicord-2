@@ -114,14 +114,22 @@ pub(crate) fn key_held(key: i32) -> bool {
 }
 
 pub fn add_click_modifiers(payload: &mut Value) {
-    #[cfg(windows)]
-    let held = key_held;
-    #[cfg(not(windows))]
-    let held = |_: i32| false;
-    payload["shiftKey"] = json!(held(0x10));
-    payload["ctrlKey"] = json!(held(0x11));
-    payload["altKey"] = json!(held(0x12));
-    payload["metaKey"] = json!(held(0x5B) || held(0x5C));
+    let [ctrl, alt, shift, meta] = match crate::patches::middle_click_tweaks::MOUSE_RELEASE.get() {
+        Some(release) => release.modifiers.map(|key| key != 0),
+        #[cfg(windows)]
+        None => [
+            key_held(0x11),
+            key_held(0x12),
+            key_held(0x10),
+            key_held(0x5B) || key_held(0x5C),
+        ],
+        #[cfg(not(windows))]
+        None => [false; 4],
+    };
+    payload["shiftKey"] = json!(shift);
+    payload["ctrlKey"] = json!(ctrl);
+    payload["altKey"] = json!(alt);
+    payload["metaKey"] = json!(meta);
 }
 
 pub const VALID_SLOTS: &[&str] = &[

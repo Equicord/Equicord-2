@@ -8,6 +8,9 @@ use crate::utils::flow::{self, Value};
 use crate::utils::hook::replace_direct_call;
 use crate::utils::image::{Callees, Image};
 
+#[cfg(test)]
+mod defaults;
+
 const EXPERIMENT: &[u8] = b"2026-10-video-player-playback-speed";
 const STOCK: [f32; 7] = [0.5, 0.75, 1.0, 1.2, 1.5, 2.0, 3.0];
 static SPEEDS: [f32; 14] = [

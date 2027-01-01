@@ -1080,6 +1080,74 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
 }
 
 #[test]
+fn gif_maker_updates_the_preview_after_edits_and_discards_late_frames() {
+    let mut rig = Rig::new();
+    let name = "GifMaker";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GifMaker\n"))
+        .unwrap();
+    settings_model::set("plugins.GifMaker.enabled", true);
+    rig.load(
+        name,
+        &[
+            r#"
+        const timers = new Map(), shown = [];
+        let release, next = 0;
+        function schedule(fn, ms) { timers.set(++next, [fn,ms]); return next; }
+        function flush() {
+            const tasks = [...timers.values()];
+            timers.clear();
+            return Promise.all(tasks.map(([fn])=>fn()));
+        }
+        ((equicord, fetch, setTimeout, clearTimeout) => {
+        "#,
+            code,
+            r#"
+        })({
+            ...equicord,
+            images: {
+                decode: async () => [{width:60,height:40,delay:40}],
+                canvas: async (width,height) => ({width,height}),
+                encodePng: async frame => {
+                    if (frame.width === 80) await new Promise(resolve => { release = resolve; });
+                    return new Uint8Array([frame.width]);
+                }
+            },
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                Promise.resolve().then(async () => {
+                    await flush();
+                    await options.onAction("width", "72");
+                    await options.onAction("width", "80");
+                    equicord.storage.set("timers", [...timers.values()].map(([,ms])=>ms));
+                    const first = flush();
+                    await Promise.resolve();
+                    await options.onAction("width", "96");
+                    release?.();
+                    await first;
+                    await flush();
+                    await options.onAction("width", "100");
+                    options.onClose();
+                    equicord.storage.set("pending",timers.size);
+                    equicord.storage.set("shown",shown);
+                });
+                return {update({body}) {shown.push(body.children[0].width);},close(){}};
+            }}}
+        }, async () => ({ok:true,bytes:()=>new Uint8Array()}), schedule, id=>timers.delete(id));"#,
+        ]
+        .concat(),
+    );
+    rig.before(crate::plugin_api::context_menu::PATCH_EVENT,
+        r#"{"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":{"id":"a","preview":"https://example.org/a.gif"}}"#);
+    rig.click("context_menu", name, "vc-gifmaker", json!({"target":"gif-picker"}));
+    let saved = rig.storage(name);
+    assert_eq!(saved["timers"], json!([300]));
+    assert_eq!(saved["shown"], json!([60, 96]));
+    assert_eq!(saved["pending"], 0);
+    rig.disable(name);
+}
+
+#[test]
 fn gif_maker_searches_google_fonts_and_reuses_the_caption_face() {
     let mut rig = Rig::new();
     let name = "GifMaker";

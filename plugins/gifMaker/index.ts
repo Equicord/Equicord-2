@@ -63,7 +63,7 @@ const settings = definePluginSettings({
     },
 });
 
-async function previewImage(frames: Equicord.ImageFrame[], modal?: Equicord.CustomModalHandle) {
+async function previewImage(frames: Equicord.ImageFrame[], modal?: Equicord.CustomModalHandle, current?: () => boolean) {
     const frame = frames[0];
     const scale = Math.min(1, 320 / frame.width, 180 / frame.height, Math.sqrt(2500000 / (frames.length * frame.width * frame.height)));
     const width = Math.max(1, Math.round(frame.width * scale)), height = Math.max(1, Math.round(frame.height * scale));
@@ -76,7 +76,9 @@ async function previewImage(frames: Equicord.ImageFrame[], modal?: Equicord.Cust
         }
     }
     if (modal && resized.length > 1) {
-        const src = modal.previewGif(await encodeGif(resized));
+        const bytes = await encodeGif(resized);
+        if (!current?.()) return;
+        const src = modal.previewGif(bytes);
         if (src) return { type: "image" as const, src, width, height };
     }
     const png = await encodePng(resized[0]);
@@ -132,7 +134,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                 const bytes = await response.bytes();
                 const frames = video ? await decodeVideo(bytes, settings.store.maxWidth, settings.store.maxHeight) : await decode(bytes);
                 const source = frames[0];
-                let preview = video ? await previewImage([source])
+                let preview = video ? (await previewImage([source]))!
                     : { type: "image" as const, src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) };
                 const scale = Math.min(1, settings.store.maxWidth / source.width, settings.store.maxHeight / source.height);
                 let width = Math.max(1, Math.round(source.width * scale));
@@ -195,18 +197,29 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         ],
                     };
                 }
-                const modal = openModal({
+                let revision = 0;
+                let timer: ReturnType<typeof setTimeout>;
+                function schedulePreview() {
+                    return setTimeout(() => editor.onAction("preview"), 300);
+                }
+                const editor = {
                     title: "Make GIF",
                     body: controls(),
                     footer: [
                         { label: "Preview", action: "preview", variant: "secondary" },
                         { label: "Export", action: "export", variant: "primary" },
                         ...(channel && channel !== "0" && attachImage ? [{ label: "Add to draft", action: "attach", variant: "primary" as const }] : []),
-                    ],
-                    onClose() { closed = true; },
-                    async onAction(action, value) {
-                        if (closed) return;
-                        if (action === "font-query") query = String(value);
+                    ] satisfies Equicord.CustomModalFooterButton[],
+                    onClose() {
+                        closed = true;
+                        clearTimeout(timer);
+                    },
+                    async onAction(action: string, value?: string) {
+                        if (closed || exporting) return;
+                        if (action === "font-query") {
+                            query = String(value);
+                            return;
+                        }
                         if (action === "search-fonts") {
                             const search = query;
                             const fonts = await searchGoogleFonts(search);
@@ -234,14 +247,22 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         if (action === "text") captionText = String(value);
                         if (action === "font") family = String(value);
                         if (action === "size") size = Number(value);
-                        if (exporting || !["export", "preview", "attach"].includes(action)) return;
+                        clearTimeout(timer);
+                        const generation = ++revision;
+                        function current() {
+                            return !closed && generation === revision;
+                        }
+                        if (!["export", "preview", "attach"].includes(action)) {
+                            timer = schedulePreview();
+                            return;
+                        }
                         const caption = mode === "caption";
                         const w = width, h = height;
                         if (![w, h].every(n => Number.isInteger(n) && n > 0 && n <= 4096))
                             return showToast?.("Enter dimensions between 1 and 4096 pixels.", "critical");
                         if (caption && captionText && (w <= 20 || !(size >= 10 && size <= 100)))
                             return showToast?.("Use a width over 20 pixels and a font size from 10 to 100.", "critical");
-                        exporting = true;
+                        exporting = action !== "preview";
                         try {
                             settings.store.lastCaptionMode = mode;
                             settings.store.lastCaptionText = captionText;
@@ -264,7 +285,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                 }
                                 fontData = face.bytes;
                             }
-                            if (closed || selected !== family) return;
+                            if (!current()) return;
                             const strip = caption && captionText ? await text(w, captionText, {
                                 font: selected === "serif" || selected === "monospace" ? selected : "sans-serif", fontData,
                                 size, padding: 10, background: 0xffffffff,
@@ -307,7 +328,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             }
                             const output = [];
                             for (const image of frames) {
-                                if (closed) return;
+                                if (!current()) return;
                                 if (!strip && !bubble && w === image.width && h === image.height) output.push(image);
                                 else {
                                     const layers = [{ image, x: 0, y: top, width: w, height: h }];
@@ -318,10 +339,13 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                     output.push(frame);
                                 }
                             }
-                            if (closed) return;
+                            if (!current()) return;
                             if (action === "preview") {
-                                preview = await previewImage(output, modal);
-                                if (!closed) modal.update({ body: controls() });
+                                const next = await previewImage(output, modal, current);
+                                if (next && current()) {
+                                    preview = next;
+                                    modal.update({ body: controls() });
+                                }
                             } else if (action === "attach") {
                                 const gif = await encodeGif(output);
                                 if (closed) return;
@@ -332,12 +356,14 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                 modal.close();
                             } else if (await saveBytes("export.gif", await encodeGif(output))) modal.close();
                         } catch (error) {
-                            showToast?.(String(error), "critical");
+                            if (current()) showToast?.(String(error), "critical");
                         } finally {
-                            exporting = false;
+                            if (current()) exporting = false;
                         }
                     },
-                });
+                };
+                const modal = openModal(editor);
+                if (!closed) timer = schedulePreview();
             } catch (error) {
                 showToast?.(String(error), "critical");
             }

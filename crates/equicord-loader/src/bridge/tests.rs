@@ -9668,7 +9668,8 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
         r#"{"channelId":"dm1","content":"<@20000000000000000>","nonce":"2","flags":0}"#,
     );
     let plugin = "IRememberYou";
-    let key = "rememberedUsers";
+    let key = "$tab";
+    assert_eq!(crate::components::settings::tab_title(plugin), Some("I Remember You"));
     rig.after("GUILD_UPDATE", r#"{"id":"51","owner_id":"700","name":"Renamed"}"#);
     for (id, name, kind) in [("40", "reply", 0), ("41", "forward", 1)] {
         crate::api::state::ingest(
@@ -9703,6 +9704,7 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
     rig.engine
         .handle(Task::Setting("plugins.IRememberYou.enabled".to_owned()));
     rig.pump();
+    assert_eq!(crate::components::settings::tab_title(plugin), None);
     let remembered = crate::api::datastore::get(None, "irememberyou.data").unwrap();
     assert_eq!(remembered["50"]["users"]["700"]["username"], "Dan");
     assert_eq!(remembered["51"]["name"], "Renamed");

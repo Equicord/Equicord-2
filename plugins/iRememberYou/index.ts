@@ -1,11 +1,10 @@
 import * as DataStore from "@api/DataStore";
-import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
 import { openUserProfile } from "@utils/native";
-import definePlugin, { OptionType } from "@utils/types";
+import definePlugin from "@utils/types";
 
 interface RememberedUser {
     id: string;
@@ -114,10 +113,17 @@ function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode
     };
 }
 
-const settings = definePluginSettings({
-    rememberedUsers: {
-        type: OptionType.COMPONENT,
-        description: "Provides a list of users you have mentioned or replied to, or those who own the servers you belong to (owner*), or are members of your guild",
+definePlugin({
+    name: "IRememberYou",
+    description: "Keep a local list of people you mention or reply to, grouped by server.",
+    authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
+    tags: ["Chat", "Servers"],
+
+    toolboxActions: {
+        "I Remember You": () => equicord.openSettingsTab(),
+    },
+
+    settingsTab: {
         render(): Equicord.UiNode {
             const list = Object.values(groups).map(group => ({ ...group, users: Object.values(group.users) }));
             const matches = filterQuery ? list.flatMap(group => group.users
@@ -164,14 +170,6 @@ const settings = definePluginSettings({
             }
         },
     },
-});
-
-definePlugin({
-    name: "IRememberYou",
-    description: "Keep a local list of people you mention or reply to, grouped by server.",
-    authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
-    tags: ["Chat", "Servers"],
-    settings,
 
     async start() {
         const stored = await DataStore.get<Record<string, Group>>(STORAGE_KEY);
@@ -192,6 +190,7 @@ definePlugin({
         }
         for (const guild of GuildStore.getGuilds()) rememberGuild(guild);
         saveTimer = setInterval(flush, 180_000);
+        equicord.refreshSettingsTab();
     },
 
     stop() {

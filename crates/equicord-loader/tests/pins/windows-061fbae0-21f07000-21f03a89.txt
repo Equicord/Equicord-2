@@ -296,6 +296,7 @@ context_menu.leyline.row_new = 0x9020b7e
 context_menu.leyline.row_size = 0x4b0
 context_menu.leyline.submenu_flag_offset = 0x49f
 context_menu.leyline.submenu_rows = 0x122f11e4
+context_menu.quick_reactions = 0xfbaf2cd
 context_menu.role_callback.0 = 0x14253288
 context_menu.role_callback.1 = 0x1508a2a0
 context_menu.rows.entry_size = 0x220

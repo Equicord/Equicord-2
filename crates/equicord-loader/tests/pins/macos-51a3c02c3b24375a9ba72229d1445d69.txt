@@ -222,6 +222,7 @@ context_menu.leyline.grow = 0x5940b68
 context_menu.leyline.row_new = 0x6357e50
 context_menu.leyline.row_size = 0x4b0
 context_menu.leyline.submenu_flag_offset = 0x49f
+context_menu.quick_reactions = 0xc699f28
 context_menu.role_callback.0 = 0x1a087218
 context_menu.rows.entry_size = 0x220
 context_menu.rows.extend = 0x7270e84

@@ -10,6 +10,9 @@ mod better_settings;
 #[path = "folder_menu.rs"]
 mod folder;
 
+#[path = "quick_reactions.rs"]
+mod quick_reactions;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ops::ControlFlow;
@@ -4034,6 +4037,9 @@ pub fn install(image: &Image) -> String {
     // Hook passive chat message ID capture so `Menu::from_entries` knows the exact clicked
     // message & channel snowflakes (for deleted-message stripping and MessageLogger actions).
     if let Some(addr) = targets.chat_message_menu {
+        if let Err(err) = quick_reactions::install(image, addr) {
+            msg.push_str(&format!("; quick reactions off: {err}"));
+        }
         match locate_selection(image, addr) {
             Ok(offset) => SELECTION_OFFSET.store(offset, Ordering::Release),
             Err(err) => msg.push_str(&format!("; selection off: {err}")),
@@ -4919,6 +4925,9 @@ pub fn install(image: &Image) -> String {
         target
     });
     if let Ok(at) = message {
+        if let Err(err) = quick_reactions::install(image, at) {
+            hooked.push(format!("quick reactions off: {err}"));
+        }
         match locate_selection(image, at) {
             Ok(offset) => SELECTION_OFFSET.store(offset, Ordering::Release),
             Err(err) => hooked.push(format!("selection off: {err}")),
@@ -5523,6 +5532,7 @@ mod tests {
             }
             let message = builders[0].1.clone().unwrap();
             pins.pin("selection_offset", Offset(locate_selection(&image, message).unwrap()));
+            pins.address("quick_reactions", quick_reactions::locate(&image, message).unwrap());
             let (grow_one, menu_item_new, entry_size) =
                 locate_rows_x86(&image, message).unwrap_or_else(|err| panic!("{variable}: {err}"));
             pins.address("rows.grow_one", grow_one);
@@ -5668,6 +5678,10 @@ mod tests {
             .map(|(label, found)| Some(found.unwrap_or_else(|err| panic!("{label} context menu capture: {err}"))));
 
         let mut pins = Pins::open(&image, "context_menu");
+        pins.address(
+            "quick_reactions",
+            quick_reactions::locate(&image, found.chat_message_menu.unwrap()).unwrap(),
+        );
         pins.pin(
             "selection_offset",
             Offset(locate_selection(&image, found.chat_message_menu.unwrap()).unwrap()),

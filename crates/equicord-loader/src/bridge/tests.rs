@@ -35355,6 +35355,10 @@ fn keep_current_channel_restores_on_switch_and_waits_for_the_guild() {
     });
     state::reset();
     state::ingest("READY", r#"{"user":{"id":"100"}}"#);
+    plugins::natives::register("openFavorites", |_| {
+        CHANNELS.lock().unwrap().push(json!("@favorites"));
+        Ok(json!(true))
+    });
     rig.builtin("KeepCurrentChannel");
     rig.pump();
     rig.after("equicord:channel-select", r#"{"channelId":"21","guildId":"20"}"#);
@@ -35413,6 +35417,18 @@ fn keep_current_channel_restores_on_switch_and_waits_for_the_guild() {
             json!(["33", null])
         ]
     );
+    rig.after("equicord:favorites-select", "{}");
+    assert_eq!(
+        crate::api::datastore::get(None, "KeepCurrentChannel_previousData"),
+        Some(json!({"guildId":"@favorites","channelId":null}))
+    );
+    CHANNELS.lock().unwrap().clear();
+    let ready = r#"{"user":{"id":"800"},"guilds":[]}"#;
+    state::ingest("READY", ready);
+    rig.after("READY", ready);
+    rig.after("READY", ready);
+    rig.after("GUILD_CREATE", guild);
+    assert_eq!(CHANNELS.lock().unwrap().as_slice(), [json!("@favorites")]);
     state::reset();
 }
 

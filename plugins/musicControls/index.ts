@@ -7,7 +7,7 @@ import { PresenceStore } from "@api/Stores";
 import { registerStyle, setStyleEnabled } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { getSpotifyState, openExternal, setExternalMusicState, setMusicLyrics, setSpotifyVolume, showToast } from "@utils/native";
+import { getSpotifyState, openExternal, seekSpotify, setExternalMusicState, setMusicLyrics, setSpotifyVolume, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const CACHE_KEY = "lyricsCache";
@@ -789,9 +789,65 @@ definePlugin({
         READY() { syncExternalPlayerState(); },
         SESSIONS_REPLACE() { syncExternalPlayerState(); },
         PRESENCE_UPDATE() { syncExternalPlayerState(); },
-        async "equicord:music-lyrics"({ trackId, pointer }: { trackId: string; pointer: { clientX: number; clientY: number; }; }) {
+        async "equicord:music-lyrics"({ trackId, pointer }: { trackId: string; pointer?: { clientX: number; clientY: number; }; }) {
             const track = getActiveTrack();
             if (tidalDestroyed || !track || track.id !== trackId || loadedLyricsTrackId !== trackId) return;
+            if (!pointer) {
+                const lines = loadedLyricsLines ?? [];
+                const artist = track.artist;
+                if (!lines.length) return;
+                const canSeek = track.service === "Tidal" ? tidalConnected
+                    : track.service === "Spotify" && seekSpotify && getSpotifyState?.()?.id === trackId;
+                const current = currentLyric(track);
+                const pageSize = 24;
+                let page = current ? Math.floor(lines.indexOf(current) / pageSize) : 0;
+                function body(): Equicord.UiNode {
+                    const start = page * pageSize;
+                    const rows = lines.slice(start, start + pageSize).map(({ time, text }, i): Equicord.UiNode => {
+                        const stamp = Math.floor(time / 60) + ":" + String(Math.floor(time % 60)).padStart(2, "0");
+                        const action = "seek:" + (start + i);
+                        return {
+                            type: "row", align: "center", gap: 8, children: [
+                                canSeek
+                                    ? { type: "button", id: action, label: stamp, action, size: "small" }
+                                    : { type: "text", text: stamp, color: "muted" },
+                                { type: "text", text: text || "♪", flexGrow: 1, weight: lines[start + i] === current ? 700 : 400 },
+                            ],
+                        };
+                    });
+                    const children: Equicord.UiNode[] = [
+                        { type: "text", text: artist, color: "muted" },
+                        { type: "scroll", id: "lyrics-" + page, maxHeight: 390, gap: 6, children: rows },
+                    ];
+                    if (lines.length > pageSize) children.push({
+                        type: "row", gap: 8, children: [
+                            { type: "button", id: "prev", label: "Previous", action: "prev", disabled: !page },
+                            { type: "text", text: `${page + 1} / ${Math.ceil(lines.length / pageSize)}` },
+                            { type: "button", id: "next", label: "Next", action: "next", disabled: start + pageSize >= lines.length },
+                        ],
+                    });
+                    return { type: "stack", gap: 8, children };
+                }
+                trackInfo?.close();
+                const modal = trackInfo = openModal({
+                    title: track.name, body: body(),
+                    onAction(action) {
+                        if (modal !== trackInfo || getActiveTrack()?.id !== trackId) return;
+                        if (action === "prev" && page) page--;
+                        else if (action === "next" && (page + 1) * pageSize < lines.length) page++;
+                        else if (canSeek && action.startsWith("seek:")) {
+                            const time = lines[Number(action.slice(5))]?.time;
+                            if (!Number.isFinite(time) || time < 0 || time * 1000 > track.durationMs) return;
+                            if (track.service === "Tidal") sendTidalAction({ action: "seek", time: Math.round(time) });
+                            else if (track.durationMs) seekSpotify?.(trackId, time * 1000 / track.durationMs);
+                            return;
+                        } else return;
+                        modal.update({ body: body() });
+                    },
+                    onClose() { if (trackInfo === modal) trackInfo = undefined; },
+                });
+                return;
+            }
             const line = currentLyric(track)?.text;
             const items: Equicord.UiMenuItem[] = [];
             if (line) items.push({

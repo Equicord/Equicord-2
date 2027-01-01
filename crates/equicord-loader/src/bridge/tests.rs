@@ -24757,7 +24757,8 @@ fn music_controls_uses_the_current_track_and_cached_lyric_versions() {
     settings_model::set("plugins.MusicControls.showSpotifyLyrics", true);
     rig.load(plugin,&[
         r#"
-        let track = "abc", tick, rows;
+        let track = "abc", tick, rows, modal;
+        equicord.gateway.on("test:seek", action => modal?.onAction(action));
         const cache = {abc:{useLyric:"Lyrica",lyricsVersions:{
             Lyrica:[{time:0,text:"first fixture"},{time:2,text:"second fixture"}],
             Romanized:[{time:0,text:"alternate fixture"}]
@@ -24770,11 +24771,16 @@ fn music_controls_uses_the_current_track_and_cached_lyric_versions() {
         })({...equicord,
             native:{...equicord.native,showToast(){},setExternalMusicState(){},
                 getSpotifyState:()=>({id:track,name:"Example",artist:"Artist",durationMs:90000,positionMs:2550}),
+                seekSpotify:(id,pct)=>equicord.storage.set("seek",[id,Math.round(pct*90000)]),
                 setMusicLyrics: data => equicord.storage.set("current",data?.line ?? null),
                 copyToClipboard: text => {equicord.storage.set("copy",text);return true;}
             },
             dataStore:{...equicord.dataStore,get:async key => key==="MusicControlsLyricsCache" ? cache : null,delMany:async()=>{}},
-            ui:{...equicord.ui,contextMenus:{...equicord.ui.contextMenus,open(pointer,id,items) {
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options) {
+                modal=options;
+                equicord.storage.set("lyricsView",options.body);
+                return {close(){options.onClose();},update: ({body})=>equicord.storage.set("lyricsView",body)};
+            }},contextMenus:{...equicord.ui.contextMenus,open(pointer,id,items) {
                 rows = typeof items === "function" ? items() : items;
                 equicord.storage.set("menu",{pointer,rows});
                 return true;
@@ -24785,6 +24791,14 @@ fn music_controls_uses_the_current_track_and_cached_lyric_versions() {
     rig.pump();
     rig.after("test:tick", "{}");
     assert_eq!(rig.storage(plugin)["current"], "second fixture");
+    rig.after("equicord:music-lyrics", r#"{"trackId":"abc"}"#);
+    rig.pump();
+    let page = &rig.storage(plugin)["lyricsView"];
+    assert_valid_ui_node(page, plugin);
+    assert!(page.to_string().contains("second fixture"));
+    assert!(page.to_string().contains("0:02"));
+    rig.after("test:seek", r#""seek:1""#);
+    assert_eq!(rig.storage(plugin)["seek"], json!(["abc", 2000]));
     let menu = r#"{"trackId":"abc","pointer":{"clientX":2,"clientY":5}}"#;
     rig.after("equicord:music-lyrics", menu);
     rig.pump();
@@ -24800,6 +24814,8 @@ fn music_controls_uses_the_current_track_and_cached_lyric_versions() {
     rig.after("equicord:music-lyrics", menu);
     rig.pump();
     rig.after("test:track", r#""new""#);
+    rig.after("test:seek", r#""seek:0""#);
+    assert_eq!(rig.storage(plugin)["seek"], json!(["abc", 2000]));
     rig.after("test:choose", r#""provider-Translated""#);
     rig.pump();
     assert!(rig.storage(plugin)["remote"].is_null());

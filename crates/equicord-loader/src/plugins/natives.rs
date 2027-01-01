@@ -779,6 +779,12 @@ try {
     register("getSpotifyState", get_spotify_state);
     #[cfg(target_os = "macos")]
     register("setSpotifyVolume", crate::plugin_api::user_area::set_spotify_volume);
+    #[cfg(target_os = "macos")]
+    register("seekSpotify", |args| {
+        let track = args[0].as_str().ok_or("Missing Spotify track")?;
+        let fraction = args[1].as_f64().ok_or("Missing track position")?;
+        Ok(crate::plugin_api::user_area::seek_spotify(Some(track), fraction).into())
+    });
     register("setContentWarnings", crate::plugin_api::content_warning::set);
     register("setUserAvatars", crate::plugin_api::user_avatars::set);
     register("setEditUserImages", crate::patches::decor::set_edited_images);

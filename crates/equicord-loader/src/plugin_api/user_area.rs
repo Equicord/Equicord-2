@@ -1052,35 +1052,36 @@ fn on_music_left_click(action: &'static str, app: *mut c_void) {
     on_music_action_with_app(action, app);
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn seek_spotify(track: Option<&str>, pct: f64) -> bool {
+    if !(0.0..=1.0).contains(&pct) {
+        return false;
+    }
+    let target_sec = {
+        let Ok(mut state) = SPOTIFY_STATE.lock() else {
+            return false;
+        };
+        let Some(active) = state.as_mut() else { return false };
+        if track.is_some_and(|id| id.is_empty() || id != active.track_id) || active.duration_ms == 0 {
+            return false;
+        }
+        active.position_ms = (active.duration_ms as f64 * pct).round() as u64;
+        active.updated_at = Instant::now();
+        active.position_ms as f64 / 1000.0
+    };
+    run_spotify_applescript(format!(
+        r#"if application "Spotify" is running then tell application "Spotify" to set player position to {target_sec:.2}"#
+    ));
+    true
+}
+
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_seek(pct: f32, app: *mut c_void) {
     let pct = f64::from(pct.clamp(0.0, 1.0));
-    let is_spotify = SPOTIFY_STATE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|t| t.service == "Spotify"))
-        .unwrap_or(false);
-    if is_spotify {
-        #[cfg(target_os = "macos")]
-        {
-            let target_sec = SPOTIFY_STATE
-                .lock()
-                .ok()
-                .and_then(|mut g| {
-                    g.as_mut().map(|t| {
-                        let sec = (t.duration_ms as f64 / 1000.0) * pct;
-                        t.position_ms = (sec * 1000.0) as u64;
-                        t.updated_at = Instant::now();
-                        sec
-                    })
-                })
-                .unwrap_or(0.0);
-            run_spotify_applescript(format!(
-                r#"tell application "Spotify" to set player position to {target_sec:.2}"#
-            ));
-            Gpui::notify_current_view(app);
-            return;
-        }
+    #[cfg(target_os = "macos")]
+    if seek_spotify(None, pct) {
+        Gpui::notify_current_view(app);
+        return;
     }
     crate::bridge::dispatch_event("equicord:music-action", json!({ "action": format!("seek:{pct:.3}") }));
     Gpui::notify_current_view(app);
@@ -1259,6 +1260,9 @@ fn render_lyrics_strip(g: &Gpui, track: &str, line: &str) -> Div {
         style.put(style.layout.overflow, [2u8; 2]);
     });
     let strip = g.child(g.child(strip, note), txt);
+    let strip = g.attach_left_click_owned(strip, track, |id, _| {
+        crate::bridge::dispatch_event("equicord:music-lyrics", json!({"trackId":id}));
+    });
     g.attach_right_click_owned(strip, track, |id, _| {
         let press = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(([x, y], ..)) = press {

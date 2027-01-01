@@ -31065,6 +31065,117 @@ fn copy_file_contents_uses_the_clicked_attachment_for_copy_and_preview() {
 }
 
 #[test]
+fn file_upload_converts_apng_frames_and_keeps_the_original_on_failure() {
+    use image::AnimationDecoder;
+    let mut rig = Rig::new();
+    let plugin = "FileUpload";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FileUpload\n"))
+        .unwrap();
+    settings_model::set("plugins.FileUpload.enabled", true);
+    settings_model::set("plugins.FileUpload.autoCopy", false);
+    settings_model::set("plugins.FileUpload.preserveOriginalFilename", true);
+    settings_model::put("plugins.FileUpload.serviceType", json!("pixeldrain"));
+    rig.load(plugin,&[
+        r#"
+        const bytes=Uint8Array.fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAB4D6AAAABybowAAAA1JREFUeJxj+M/A8B8ABQAB/4mZPR0AAAAaZmNUTAAAAAEAAAABAAAAAQAAAAAAAAAAAEYD6AAAkwz1fQAAABFmZEFUAAAAAnicY2Bg+P8fAAMCAf/1e6XXAAAAAElFTkSuQmCC");
+        ((equicord,fetch)=>{
+        "#,code,r#"
+        })({...equicord,
+            files:{...equicord.files,async pickFiles(){
+                return [{name:"moon.png",bytes:equicord.storage.get("broken") ? bytes.slice(0,42) : bytes}];
+            }},
+            native:{...equicord.native,showToast(text,level){if(level==="critical")equicord.storage.set("warning",text);}}
+        },async(url,options)=>{
+            if(url==="https://source.invalid/remote.png") return {ok:true,bytes:async()=>bytes};
+            if(options.method==="POST") {
+                equicord.storage.set("remote",String.fromCharCode(...options.body));
+                return {ok:true,text:async()=>"https://example.invalid/remote.gif"};
+            }
+            equicord.storage.set("upload",[url,options.body.toBase64()]);
+            return {ok:true,text:async()=>'{"id":"fixture"}'};
+        });
+        equicord.gateway.on("test:broken",()=>equicord.storage.set("broken",true));
+        "#].concat());
+    let click = |rig: &mut Rig| {
+        let menu = json!({"navId":"channel-attach","navIds":["channel-attach"],"channelId":"1",
+            "children":[[{"id":"upload-file","native":0}]]});
+        rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            plugin,
+            "file-upload-manual",
+            json!({"target":"channel-attach","channelId":"1"}),
+        );
+    };
+    click(&mut rig);
+    let original = rig.storage(plugin)["upload"].clone();
+    assert_eq!(original[0], "https://pixeldrain.com/api/file/moon.apng");
+    let key = "plugins.FileUpload.apngToGif";
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.into()));
+    click(&mut rig);
+    for _ in 0..2 {
+        if rig.storage(plugin)["upload"] != original {
+            break;
+        }
+        let Ok(task) = rig.tasks.recv_timeout(Duration::from_secs(2)) else {
+            break;
+        };
+        rig.engine.handle(task);
+    }
+    let upload = &rig.storage(plugin)["upload"];
+    assert_eq!(upload[0], "https://pixeldrain.com/api/file/moon.gif");
+    let bytes = crate::bridge::b64_decode(upload[1].as_str().unwrap());
+    let frames = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+        .unwrap()
+        .into_frames()
+        .collect_frames()
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    for (frame, (color, ms)) in frames.iter().zip([([255, 0, 0, 255], 30), ([0, 0, 255, 255], 70)]) {
+        assert_eq!(frame.buffer().get_pixel(0, 0).0, color);
+        assert_eq!(frame.delay().numer_denom_ms(), (ms, 1));
+    }
+    rig.after("test:broken", "{}");
+    click(&mut rig);
+    if rig.storage(plugin)["warning"].is_null() {
+        let task = rig.tasks.recv_timeout(Duration::from_secs(2)).unwrap();
+        rig.engine.handle(task);
+    }
+    let broken = rig.storage(plugin);
+    assert_eq!(broken["upload"][0], original[0]);
+    assert_eq!(
+        crate::bridge::b64_decode(broken["upload"][1].as_str().unwrap()),
+        crate::bridge::b64_decode(original[1].as_str().unwrap())[..42]
+    );
+    assert!(broken["warning"].as_str().unwrap().contains("APNG"));
+    settings_model::put("plugins.FileUpload.serviceType", json!("catbox"));
+    rig.before(
+        "equicord:context-menu-patch",
+        r#"{"navId":"image-context","navIds":["image-context"],"children":[]}"#,
+    );
+    rig.click(
+        "context_menu",
+        plugin,
+        "file-upload",
+        json!({"target":"image-context","value":"https://source.invalid/remote.png"}),
+    );
+    for _ in 0..2 {
+        if rig.storage(plugin)["remote"].is_string() {
+            break;
+        }
+        let task = rig.tasks.recv_timeout(Duration::from_secs(2)).unwrap();
+        rig.engine.handle(task);
+    }
+    let saved = rig.storage(plugin);
+    let remote = saved["remote"].as_str().unwrap();
+    assert!(remote.contains("filename=\"remote.gif\""));
+    assert!(remote.contains("Content-Type: image/gif\r\n\r\nGIF8"));
+}
+
+#[test]
 fn file_upload_uses_the_selected_host_and_keeps_binary_bytes() {
     let mut rig = Rig::new();
     settings_model::set("plugins.FileUpload.enabled", true);

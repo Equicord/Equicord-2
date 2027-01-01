@@ -97,19 +97,28 @@ const settings = definePluginSettings({
                     ],
                 },
             ];
+            const nitro = hasNitro();
             for (const [name, p] of entries) {
                 if (!p) continue;
+                const label: Equicord.UiNode[] = [];
+                const emoji = p.emojiInfo;
+                if (emoji?.id && /^\d+$/.test(emoji.id)) {
+                    label.push({ type: "image", src: `https://cdn.discordapp.com/emojis/${emoji.id}.webp?size=64`, size: 20, tooltip: emoji.name });
+                    if (p.text) label.push({ type: "text", text: p.text, size: 13 });
+                } else {
+                    label.push({ type: "text", text: statusLabel(p), size: 13 });
+                }
                 children.push({
                     type: "row",
                     gap: 8,
                     justify: "between",
                     children: [
-                        { type: "text", text: statusLabel(p), size: 13 },
+                        { type: "row", gap: 4, children: label },
                         {
                             type: "row",
                             gap: 4,
                             children: [
-                                { type: "button", id: `sp-apply-${name}`, label: "Apply", variant: "positive", size: "small", action: `apply:${name}` },
+                                { type: "button", id: `sp-apply-${name}`, label: "Apply", disabled: emoji?.id != null && !nitro, variant: "positive", size: "small", action: `apply:${name}` },
                                 { type: "button", id: `sp-del-${name}`, label: "Delete Preset", variant: "danger_secondary", size: "small", action: `delete:${name}` },
                             ],
                         },

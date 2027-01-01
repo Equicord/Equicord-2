@@ -13729,7 +13729,7 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
             "((equicord)=>{\n",
             code,
             r#"
-        })({...equicord,userSettings:{...equicord.userSettings,
+        })({...equicord,stores:{...equicord.stores, me:()=>({premium_type:0})},userSettings:{...equicord.userSettings,
             getSetting:()=>equicord.storage.get("applied")
                 ? {text:"",emojiId:"0",emojiName:"🌙",createdAtMs:String(+new Date(2025,1,1,14)),expiresAtMs:String(+new Date(2025,1,2))}
                 : {text:"Focus",emojiId:"0",emojiName:"📚",createdAtMs:"5000",expiresAtMs:"65000"},
@@ -13787,6 +13787,28 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     let stored = rig.storage(plugin);
     assert_eq!(stored["applied"]["emojiName"], "🌙");
     assert_eq!(stored["applied"]["expiresAtMs"], stored["midnight"]);
+
+    rig.ui_action(plugin, "StatusPresets", "draftText", Some("Lunch"));
+    rig.ui_action(
+        plugin,
+        "StatusPresets",
+        "draftEmoji",
+        Some("<a:wave:123456789012345678>"),
+    );
+    rig.ui_action(plugin, "StatusPresets", "save", None);
+    let view = rig.render_ui(plugin, "StatusPresets").unwrap();
+    assert_valid_ui_node(&view, plugin);
+    let row = view["children"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        row["children"][0]["children"][0]["src"],
+        "https://cdn.discordapp.com/emojis/123456789012345678.webp?size=64"
+    );
+    assert_eq!(row["children"][0]["children"][1]["text"], "Lunch");
+    assert_eq!(row["children"][1]["children"][0]["disabled"], true);
+    rig.ui_action(plugin, "StatusPresets", "apply:Lunch", None);
+    assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
+    rig.ui_action(plugin, "StatusPresets", "delete:Lunch", None);
+    assert!(settings_model::value(key).unwrap().get("Lunch").is_none());
     settings_model::write_quiet(key, None);
 }
 

@@ -322,6 +322,7 @@ custom_folder_icons.folder_id_offset = 0x38
 custom_folder_icons.render = 0x26b9328
 custom_idle.poll = 0xc4f03e0
 custom_idle.timer = 0xc7b5340
+custom_user_colors.reply_site = 0x7dc8002
 custom_user_colors.setter = 0xa0600fb
 custom_user_colors.site = 0x5f0a0c7
 declared.gate_skip.original.0 = 0x74

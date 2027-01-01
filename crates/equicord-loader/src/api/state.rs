@@ -175,9 +175,16 @@ struct HistoryRead {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum ReplyTarget {
+    Author(Box<str>),
+    Message(Box<str>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedMessage {
     id: String,
     author_id: Option<Box<str>>,
+    reply: Option<ReplyTarget>,
     json: Box<str>,
 }
 
@@ -186,6 +193,7 @@ impl CachedMessage {
         let mut cached = Self {
             id: id.to_owned(),
             author_id: None,
+            reply: None,
             json: Box::default(),
         };
         cached.set(msg);
@@ -194,6 +202,16 @@ impl CachedMessage {
 
     fn set(&mut self, msg: &Value) {
         self.author_id = msg["author"]["id"].as_str().map(Box::from);
+        let reference = &msg["message_reference"];
+        self.reply = match msg.get("referenced_message") {
+            Some(target) => target["author"]["id"].as_str().map(|id| ReplyTarget::Author(id.into())),
+            None if reference["channel_id"].is_null() || reference["channel_id"] == msg["channel_id"] => {
+                reference["message_id"]
+                    .as_str()
+                    .map(|id| ReplyTarget::Message(id.into()))
+            }
+            None => None,
+        };
         self.json = compact(msg);
     }
 }
@@ -1815,6 +1833,18 @@ pub fn message_author(channel_id: &str, message_id: &str) -> Option<String> {
     .flatten()
 }
 
+pub(crate) fn reply_author(channel: &str, message: &str) -> Option<String> {
+    with_state(|state| {
+        let reply = state.message(channel, message)?.reply.as_ref()?;
+        let author = match reply {
+            ReplyTarget::Author(id) => id,
+            ReplyTarget::Message(id) => state.message(channel, id)?.author_id.as_ref()?,
+        };
+        Some(author.to_string())
+    })
+    .flatten()
+}
+
 pub(crate) fn message_author_details(channel: u64, message: u64) -> Option<(Value, bool)> {
     let (channel, message) = (channel.to_string(), message.to_string());
     with_state(|state| {
@@ -3013,6 +3043,33 @@ mod tests {
         let gone = json!({ "user": { "id": "848339671629299742" }, "status": "online", "activities": [] });
         ingest("PRESENCE_UPDATE", &gone.to_string());
         assert!(activities(848339671629299742).is_empty());
+    }
+
+    #[test]
+    fn reply_colors_use_the_referenced_author_and_ignore_deleted_targets() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "MESSAGE_CREATE",
+            r#"{"id":"300","channel_id":"200","author":{"id":"1"}}"#,
+        );
+        let mut reply = json!({
+            "id":"301","channel_id":"200","author":{"id":"848339671629299742"},
+            "message_reference":{"channel_id":"200","message_id":"300"}
+        });
+        ingest("MESSAGE_CREATE", &reply.to_string());
+        assert_eq!(reply_author("200", "301").as_deref(), Some("1"));
+        reply["message_reference"]["channel_id"] = json!("201");
+        ingest("MESSAGE_UPDATE", &reply.to_string());
+        assert_eq!(reply_author("200", "301"), None);
+        reply["referenced_message"] = json!({"author":{"id":"1"}});
+        ingest("MESSAGE_UPDATE", &reply.to_string());
+        assert_eq!(reply_author("200", "301").as_deref(), Some("1"));
+        reply["message_reference"]["channel_id"] = json!("200");
+        reply["referenced_message"] = Value::Null;
+        ingest("MESSAGE_UPDATE", &reply.to_string());
+        assert_eq!(reply_author("200", "301"), None);
+        reset();
     }
 
     #[test]

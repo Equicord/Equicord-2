@@ -1785,7 +1785,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         outer = g.attach_hover_id(outer, row_msg_id, &HOVERED_ROW_MSG_ID, on_row_hover_change);
     }
     if clicks {
-        outer = g.attach_message_click(outer, [row_msg_id, row_ch_id]);
+        outer = g.attach_row_click(outer, [row_msg_id, row_ch_id], |ids, _, _, _| on_message_click(ids));
     }
 
     for entry in &leading {

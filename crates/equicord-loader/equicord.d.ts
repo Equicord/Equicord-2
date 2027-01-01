@@ -1951,7 +1951,7 @@ declare const equicord: {
         saveJson(defaultName: string, content: string): Promise<boolean>;
         /** False when cancelled. */
         /** Stage an encoded image in this channel’s composer without sending it. */
-        attachImage?(channelId: string, bytes: Uint8Array): Promise<boolean>;
+        attachImage?(channelId: string, bytes: Uint8Array, name?: string): Promise<boolean>;
         saveBytes(defaultName: string, bytes: Uint8Array, options?: boolean | { openText?: boolean; }): Promise<boolean>;
         /** level 0 stores, 1 to 9 deflate, defaults to 6. */
         zipSync(files: Record<string, Uint8Array>, options?: { level?: number }): Uint8Array;

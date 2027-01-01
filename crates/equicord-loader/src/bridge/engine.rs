@@ -233,12 +233,12 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         "attachImage",
         Function::new(
             ctx.clone(),
-            move |id: u32, channel: String, bytes: rquickjs::TypedArray<'js, u8>| {
+            move |id: u32, channel: String, bytes: rquickjs::TypedArray<'js, u8>, name: String| {
                 // SAFETY: copy the typed array before returning to JS.
                 let bytes = unsafe { bytes.as_bytes() }
                     .filter(|b| b.len() <= host::ATTACHMENT_LIMIT)
                     .map(<[u8]>::to_vec);
-                host::attach_image(&owner, id, &channel, bytes);
+                host::attach_image(&owner, id, &channel, bytes, name);
             },
         )?,
     )?;

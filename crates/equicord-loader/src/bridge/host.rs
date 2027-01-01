@@ -582,13 +582,13 @@ pub(super) fn save_file(owner: &str, id: u32, default_name: String, content: Str
 
 pub(super) const ATTACHMENT_LIMIT: usize = 25 << 20;
 
-pub(super) fn attach_image(owner: &str, id: u32, channel: &str, bytes: Option<Vec<u8>>) {
+pub(super) fn attach_image(owner: &str, id: u32, channel: &str, bytes: Option<Vec<u8>>, name: String) {
     let plugin = owner.to_owned();
     let channel = channel.parse().unwrap_or_default();
     std::thread::spawn(move || {
         let result = bytes
             .ok_or_else(|| "Image exceeds 25 MiB".to_string())
-            .and_then(|bytes| crate::plugin_api::composer::attach_image(channel, &bytes));
+            .and_then(|bytes| crate::plugin_api::composer::attach_image(channel, &bytes, &name));
         let payload = match result {
             Ok(()) => json!({"file":true,"saved":true}),
             Err(error) => json!({"file":true,"error":error}),
@@ -1568,7 +1568,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             let bytes = (encoded.len() <= ATTACHMENT_LIMIT.div_ceil(3) * 4)
                 .then(|| b64_decode(encoded))
                 .filter(|bytes| bytes.len() <= ATTACHMENT_LIMIT);
-            attach_image(owner, u32_arg(0), str_arg(1), bytes);
+            attach_image(owner, u32_arg(0), str_arg(1), bytes, str_arg(3).to_owned());
             Value::Null
         }
         "host.saveBytes" => {

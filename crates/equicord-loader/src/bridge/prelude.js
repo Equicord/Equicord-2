@@ -1437,11 +1437,11 @@
                     host.saveFile(id, String(defaultName), String(content));
                 });
             },
-            attachImage(channelId, bytes) {
+            attachImage(channelId, bytes, name = "") {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
                     requests.set(id, { resolve, reject, file: "save" });
-                    host.attachImage(id, String(channelId), bytes);
+                    host.attachImage(id, String(channelId), bytes, String(name));
                 });
             },
             saveBytes(defaultName, bytes, options = {}) {

@@ -425,7 +425,7 @@ fn spawn_mpv(args: &Value) -> Result<Value, String> {
     Err(error)
 }
 
-pub(super) fn sanitize_download_filename(raw: &str) -> String {
+pub(crate) fn sanitize_download_filename(raw: &str) -> String {
     let base = raw.split(['/', '\\']).next_back().unwrap_or(raw);
     let clean: String = base
         .chars()

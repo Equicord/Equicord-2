@@ -1689,7 +1689,12 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
             "Test quote".to_owned(),
             json!(["Test quote - Alice.png", 1200, 600]),
         ),
-        ("Quoter", "vc-quote", "Stage this".to_owned(), json!(["11", 1200, 600])),
+        (
+            "Quoter",
+            "vc-quote",
+            "Stage this".to_owned(),
+            json!(["11", "Stage this - Alice.png", 1200, 600]),
+        ),
         (
             "Quoter",
             "vc-quote",
@@ -1751,9 +1756,9 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                         content:sample, author:{id:"100", username:"Alice"},
                         attachments:[{filename:"test.png",url:"https://example.invalid/test.png"}]
                     }) },
-                    files: { ...equicord.files, async attachImage(channel, data) {
+                    files: { ...equicord.files, async attachImage(channel, data, name) {
                         const [frame] = await equicord.images.decode(data);
-                        equicord.storage.set("saved", [channel, frame.width, frame.height]);
+                        equicord.storage.set("saved", [channel, name, frame.width, frame.height]);
                         return true;
                     }, async saveBytes(filename, data) {
                         const [frame] = await equicord.images.decode(data);

@@ -87,6 +87,7 @@ fn reaction_identity(pill: &str) -> Option<(u64, &str, bool)> {
 }
 
 /// The caller owns the live native reaction Div during its layout callback.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) unsafe fn append_reactors(div: *mut Div, window: usize, app: usize, pill: &str) {
     let Some((message, emoji, burst)) = reaction_identity(pill) else {
         return;

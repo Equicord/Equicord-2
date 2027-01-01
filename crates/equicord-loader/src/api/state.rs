@@ -2360,6 +2360,7 @@ pub fn message_override(message_id: u64) -> Option<MessageRowOverride> {
 }
 
 /// Override just the body when its text color differs from the reply preview.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub fn reply_body_highlight(message_id: u64) -> Option<bool> {
     let guard = MESSAGE_OVERRIDES.read().ok()?;
     let row = guard.as_ref()?.map.get(&message_id)?;

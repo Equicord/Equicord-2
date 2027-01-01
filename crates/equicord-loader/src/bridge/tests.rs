@@ -1080,6 +1080,72 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
 }
 
 #[test]
+fn gif_maker_searches_google_fonts_and_reuses_the_caption_face() {
+    let mut rig = Rig::new();
+    let name = "GifMaker";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GifMaker\n"))
+        .unwrap();
+    settings_model::set("plugins.GifMaker.enabled", true);
+    rig.load(name, &[
+        "let requests = []; ((equicord, fetch) => {\n", code, r#"
+        })({
+            ...equicord,
+            images: {
+                decode: async () => [{width:64,height:40,delay:40}],
+                text: async (width, caption, options) => {
+                    equicord.storage.set("font", [caption, ...(options.fontData ?? [])]);
+                    return {width, height:20};
+                },
+                canvas: async (width,height) => ({width,height}),
+                encodePng: async () => new Uint8Array([1]),
+                encodeGif: async () => new Uint8Array([2])
+            },
+            files: {...equicord.files, saveBytes: () => true},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                if (options.title === "Make GIF") Promise.resolve().then(async () => {
+                    await options.onAction("mode","caption");
+                    await options.onAction("text","Test");
+                    await options.onAction("font-query","open");
+                    await options.onAction("search-fonts");
+                    await options.onAction("font","Open Sans");
+                    await options.onAction("preview");
+                    await options.onAction("export");
+                    equicord.storage.set("urls",requests);
+                });
+                return {update({body}) {
+                    const options=body.children.find(node=>node.id==="font")?.options;
+                    if (options) equicord.storage.set("families",options.map(o=>o.value));
+                }, close() {}};
+            }}}
+        }, async (url, init) => {
+            requests.push(url);
+            if (url.startsWith("https://fonts.google.com/")) return {ok:true, json:()=>[null,[["",["Open Sans"]]]]};
+            if (url.startsWith("https://fonts.googleapis.com/")) return {ok:true, text:()=> "url(https://example.org/bad.ttf) url(https://fonts.gstatic.com/s/example.ttf)"};
+            return {ok:true, bytes:()=>new Uint8Array([4,2])};
+        });"#,
+    ].concat());
+    rig.before(crate::plugin_api::context_menu::PATCH_EVENT,
+        r#"{"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":{"id":"a","preview":"https://example.org/a.gif"}}"#);
+    rig.click("context_menu", name, "vc-gifmaker", json!({"target":"gif-picker"}));
+    let saved = rig.storage(name);
+    assert_eq!(saved["families"][3], "Open Sans");
+    assert_eq!(saved["font"], json!(["Test", 4, 2]));
+    let urls = saved["urls"].as_array().unwrap();
+    assert_eq!(urls.len(), 4);
+    assert_eq!(
+        urls[2],
+        "https://fonts.googleapis.com/css2?family=Open+Sans&display=swap"
+    );
+    assert_eq!(urls[3], "https://fonts.gstatic.com/s/example.ttf");
+    settings_model::remove("plugins.GifMaker.lastFontFamily");
+    settings_model::remove("plugins.GifMaker.lastCaptionMode");
+    settings_model::remove("plugins.GifMaker.lastCaptionText");
+    rig.disable(name);
+}
+
+#[test]
 fn gif_maker_adds_to_the_original_draft_only_after_encoding() {
     let mut rig = Rig::new();
     let name = "GifMaker";

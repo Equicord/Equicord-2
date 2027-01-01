@@ -3,6 +3,7 @@ import { canvas, decode, decodeVideo, encodeGif, encodePng, text } from "@api/Im
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { searchGoogleFonts } from "@utils/googleFonts";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -130,6 +131,15 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                 let captionText = settings.store.lastCaptionText;
                 let size = settings.store.lastCaptionSize;
                 let family = settings.store.lastFontFamily;
+                const systemFonts = [
+                    { label: "Sans serif", value: "Arial" },
+                    { label: "Serif", value: "serif" },
+                    { label: "Monospace", value: "monospace" },
+                ];
+                let query = "";
+                let results: string[] = [];
+                let face: { family: string; bytes: Uint8Array; } | undefined;
+                let closed = false;
                 let exporting = false;
                 function controls(): Equicord.UiNode {
                     const options: Equicord.UiNode[] = mode === "speechbubble" ? [
@@ -141,11 +151,14 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         { type: "slider", id: "tip-y", action: "tip-y", value: tipY, markers: [16, 30, 50, 75, 100] },
                     ] : mode === "caption" ? [
                         { type: "input", id: "text", value: captionText, placeholder: "Enter caption...", action: "text" },
-                        { type: "text", text: "Font" },
+                        { type: "row", gap: 6, children: [
+                            { type: "input", id: "font-query", value: query, placeholder: "Google Fonts", action: "font-query" },
+                            { type: "button", id: "search-fonts", label: "Search", action: "search-fonts" },
+                        ] },
                         { type: "select", id: "font", value: family, action: "font", options: [
-                            { label: "Sans serif", value: "Arial" },
-                            { label: "Serif", value: "serif" },
-                            { label: "Monospace", value: "monospace" },
+                            ...systemFonts,
+                            ...[...new Set([family, ...results])].filter(name => !systemFonts.some(f => f.value === name))
+                                .map(value => ({ label: value, value })),
                         ] },
                         { type: "text", text: "Font size" },
                         { type: "input", id: "size", value: String(size), action: "size" },
@@ -177,7 +190,18 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         { label: "Export", action: "export", variant: "primary" },
                         ...(channel && channel !== "0" && attachImage ? [{ label: "Add to draft", action: "attach", variant: "primary" as const }] : []),
                     ],
+                    onClose() { closed = true; },
                     async onAction(action, value) {
+                        if (closed) return;
+                        if (action === "font-query") query = String(value);
+                        if (action === "search-fonts") {
+                            const search = query;
+                            const fonts = await searchGoogleFonts(search);
+                            if (closed || search !== query || mode !== "caption") return;
+                            results = fonts.map(font => font.family);
+                            if (search.trim() && !results.length) showToast?.("No fonts found.");
+                            return modal.update({ body: controls() });
+                        }
                         if (action === "width") width = Number(value);
                         if (action === "height") height = Number(value);
                         if (action === "mode") {
@@ -202,11 +226,30 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             settings.store.lastCaptionMode = mode;
                             settings.store.lastCaptionText = captionText;
                             if (size >= 10 && size <= 100) settings.store.lastCaptionSize = size;
-                            settings.store.lastFontFamily = family;
+                            const selected = family;
+                            let fontData: Uint8Array | undefined;
+                            if (caption && captionText && !systemFonts.some(font => font.value === selected)) {
+                                if (face?.family !== selected) {
+                                    const encoded = encodeURIComponent(selected).replace(/%20/g, "+");
+                                    const css = await fetch(`https://fonts.googleapis.com/css2?family=${encoded}&display=swap`, {
+                                        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1" },
+                                    });
+                                    const link = css.ok && (await css.text()).match(/url\(["']?(https:\/\/fonts\.gstatic\.com\/[^\s"')]+\.[ot]tf)["']?\)/)?.[1];
+                                    if (!link) throw new Error("No compatible font file found.");
+                                    const response = await fetch(link);
+                                    if (!response.ok) throw new Error("Could not download the font.");
+                                    const bytes = await response.bytes();
+                                    if (!bytes.length || bytes.length > 4 << 20) throw new Error("Choose a font under 4 MiB.");
+                                    face = { family: selected, bytes };
+                                }
+                                fontData = face.bytes;
+                            }
+                            if (closed || selected !== family) return;
                             const strip = caption && captionText ? await text(w, captionText, {
-                                font: family === "serif" || family === "monospace" ? family : "sans-serif",
+                                font: selected === "serif" || selected === "monospace" ? selected : "sans-serif", fontData,
                                 size, padding: 10, background: 0xffffffff,
                             }) : undefined;
+                            settings.store.lastFontFamily = selected;
                             const top = strip?.height ?? 0;
                             if (h + top > 4096 || w * (h + top) * frames.length > 16777216)
                                 return showToast?.("Use smaller dimensions for this animation.", "critical");
@@ -254,10 +297,12 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                     output.push(frame);
                                 }
                             }
+                            if (closed) return;
                             if (action === "preview") {
                                 openModal({ title: "First Frame", body: await previewImage(output[0], 400, 360) });
                             } else if (action === "attach") {
                                 const gif = await encodeGif(output);
+                                if (closed) return;
                                 if (!channel || channel === "0" || SelectedChannelStore.getChannelId() !== channel)
                                     return showToast?.("Open the original channel to attach the GIF.", "critical");
                                 if (!await attachImage?.(channel, gif))

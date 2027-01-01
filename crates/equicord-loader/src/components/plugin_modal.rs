@@ -137,6 +137,13 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
         return;
     }
     let preview = match node["type"].as_str() {
+        Some("avatar" | "image")
+            if node["src"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("data:image/webp;base64,")) =>
+        {
+            Some(("src", "data:image/webp;base64,", ".webp", 2 * 1024 * 1024, 8))
+        }
         Some("image") => Some(("src", "data:image/png;base64,", ".png", 512 * 1024, 8)),
         Some("button") => Some(("image", "data:image/webp;base64,", ".webp", 160 * 1024, 100)),
         _ => None,
@@ -149,13 +156,10 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let bytes = crate::bridge::b64_decode(data);
-        let input = std::io::Cursor::new(&bytes);
         let valid = if extension == ".webp" {
-            use image::ImageDecoder;
-            image::codecs::webp::WebPDecoder::new(input)
-                .is_ok_and(|decoder| !decoder.has_animation() && matches!(decoder.dimensions(), (1..=160, 1..=160)))
+            super::artwork::static_webp(&bytes, if field == "image" { 160 } else { 512 })
         } else {
-            let reader = image::ImageReader::with_format(input, image::ImageFormat::Png);
+            let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
             matches!(reader.into_dimensions(), Ok((1..=512, 1..=512)))
         };
         if valid {
@@ -1739,6 +1743,34 @@ mod tests {
             drop(previews);
             assert!(!crate::components::artwork::has_runtime(path));
         }
+    }
+
+    #[test]
+    fn modal_previews_accept_local_avatars_and_banners() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(512, 60)
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        let src = format!("data:image/webp;base64,{}", crate::bridge::b64_encode(bytes.get_ref()));
+        let mut body = json!({"type":"stack","children":[
+            {"type":"avatar","src":src},
+            {"type":"image","src":src},
+            {"type":"button","image":src},
+            {"type":"avatar","src":"data:image/webp;base64,AAAA"}
+        ]});
+        let mut previews = Vec::new();
+        prepare_previews(&mut body, &mut previews, 0);
+        assert_eq!(previews.len(), 2);
+        let path = body["children"][0]["src"].as_str().unwrap();
+        assert_eq!(crate::plugin_api::user_avatars::asset(path), Some(path));
+        assert!(
+            body["children"][1]["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("equicord/modal/")
+        );
+        drop(previews);
+        assert!(crate::plugin_api::user_avatars::asset(path).is_none());
     }
 
     #[test]

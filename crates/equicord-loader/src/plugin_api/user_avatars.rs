@@ -60,6 +60,9 @@ pub(crate) fn set(args: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn asset(url: &str) -> Option<&str> {
+    if (url.starts_with("equicord/editusers/") || url.starts_with("equicord/modal/")) && url.ends_with(".webp") {
+        return artwork::has_runtime(url).then_some(url);
+    }
     if url.starts_with("equicord/userpfp/") {
         return Some(url);
     }

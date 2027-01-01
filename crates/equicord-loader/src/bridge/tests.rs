@@ -1080,6 +1080,61 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
 }
 
 #[test]
+fn gif_maker_adds_to_the_original_draft_only_after_encoding() {
+    let mut rig = Rig::new();
+    let name = "GifMaker";
+    let rest = rig.record_rest();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GifMaker\n"))
+        .unwrap();
+    settings_model::set("plugins.GifMaker.enabled", true);
+    rig.load(
+        name,
+        &[
+            "let channel = '42', switched = false, calls = 0; ((equicord, fetch) => {\n",
+            code,
+            r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, activeChannelId: () => channel},
+            images: {
+                decode: async () => [{width:60,height:40,delay:40}],
+                encodeGif: async () => {
+                    if (!switched) { channel = "55"; switched = true; }
+                    return new Uint8Array([71,73,70]);
+                }
+            },
+            files: {...equicord.files, async attachImage(id, bytes) {
+                equicord.storage.set("attachment", [++calls,id,...bytes]);
+                return calls === 2;
+            }},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                equicord.storage.set("actions",options.footer.map(button=>button.action));
+                Promise.resolve().then(async () => {
+                    await options.onAction("attach");
+                    channel = "42";
+                    await options.onAction("attach");
+                    await options.onAction("attach");
+                });
+                return {update() {}, close() {equicord.storage.set("closed", calls);}};
+            }}}
+        }, async () => ({ok:true,bytes:()=>new Uint8Array()}));"#,
+        ]
+        .concat(),
+    );
+    rig.before(crate::plugin_api::context_menu::PATCH_EVENT,
+        r#"{"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":{"id":"a","preview":"https://example.org/a.gif"}}"#);
+    rig.click("context_menu", name, "vc-gifmaker", json!({"target":"gif-picker"}));
+    let saved = rig.storage(name);
+    assert!(saved["actions"].as_array().unwrap().contains(&json!("attach")));
+    assert_eq!(saved["attachment"], json!([2, "42", 71, 73, 70]));
+    assert_eq!(saved["closed"], 2);
+    assert!(rest.lock().unwrap().is_empty());
+    rig.disable(name);
+}
+
+#[test]
 fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     let mut rig = Rig::new();
     crate::api::state::reset();

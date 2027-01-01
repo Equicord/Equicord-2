@@ -1,7 +1,7 @@
-import { saveBytes } from "@api/Files";
+import { attachImage, saveBytes } from "@api/Files";
 import { canvas, decode, decodeVideo, encodeGif, encodePng, text } from "@api/Images";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
-import { MessageStore } from "@api/Stores";
+import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
@@ -108,6 +108,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
         label: "Make GIF",
         async onClick() {
             try {
+                const channel = SelectedChannelStore.getChannelId();
                 const media = new URL(url);
                 if (/(^|\.)discord(app)?\.(com|net|gg)$/i.test(media.hostname)) {
                     for (const key of ["format", "animated", "width", "height"]) media.searchParams.delete(key);
@@ -174,6 +175,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                     footer: [
                         { label: "Preview", action: "preview", variant: "secondary" },
                         { label: "Export", action: "export", variant: "primary" },
+                        ...(channel && channel !== "0" && attachImage ? [{ label: "Add to draft", action: "attach", variant: "primary" as const }] : []),
                     ],
                     async onAction(action, value) {
                         if (action === "width") width = Number(value);
@@ -188,7 +190,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         if (action === "text") captionText = String(value);
                         if (action === "font") family = String(value);
                         if (action === "size") size = Number(value);
-                        if ((action !== "export" && action !== "preview") || exporting) return;
+                        if (exporting || !["export", "preview", "attach"].includes(action)) return;
                         const caption = mode === "caption";
                         const w = width, h = height;
                         if (![w, h].every(n => Number.isInteger(n) && n > 0 && n <= 4096))
@@ -254,6 +256,13 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             }
                             if (action === "preview") {
                                 openModal({ title: "First Frame", body: await previewImage(output[0], 400, 360) });
+                            } else if (action === "attach") {
+                                const gif = await encodeGif(output);
+                                if (!channel || channel === "0" || SelectedChannelStore.getChannelId() !== channel)
+                                    return showToast?.("Open the original channel to attach the GIF.", "critical");
+                                if (!await attachImage?.(channel, gif))
+                                    return showToast?.("Could not add the GIF to the draft.", "critical");
+                                modal.close();
                             } else if (await saveBytes("export.gif", await encodeGif(output))) modal.close();
                         } catch (error) {
                             showToast?.(String(error), "critical");

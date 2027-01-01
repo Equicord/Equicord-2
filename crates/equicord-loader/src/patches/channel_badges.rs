@@ -203,6 +203,7 @@ fn locate(image: &Image) -> Result<Sites, String> {
 
 struct Badge {
     text: String,
+    tooltip: String,
     color: [f32; 4],
 }
 
@@ -213,7 +214,8 @@ impl Badge {
             .into_iter()
             .find_map(|key| styles::parse_css_color(value[key].as_str()?))
             .map_or([0.65, 0.86, 0.65, 1.0], |(color, _)| color);
-        Some(Self { text, color })
+        let tooltip = value["tooltip"].as_str().unwrap_or(&text).to_owned();
+        Some(Self { text, tooltip, color })
     }
 }
 
@@ -350,7 +352,8 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
                 style.flex_shrink(1.0);
             }
         });
-        for badge in items {
+        static IDS: gpui::Places<4> = gpui::Places::new();
+        for (index, badge) in items.into_iter().enumerate() {
             let pill = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, 4u8);
                 style.px::<1>(style.layout.padding, 2.0);
@@ -371,7 +374,11 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
                 style.put(style.layout.text_overflow, 0u64);
                 style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
             });
-            badges = g.child(badges, g.child(pill, label));
+            let mut pill = g.child(pill, label);
+            if let Some(id) = IDS.get(index, || format!("channel-badge-{index}")) {
+                pill = g.with_tooltip(pill, id, &badge.tooltip);
+            }
+            badges = g.child(badges, pill);
         }
         if let Some(indicator) = typing {
             badges = g.child(badges, indicator.render(&g));
@@ -451,12 +458,15 @@ fn channel_badges_keep_the_label_and_fall_back_to_the_type_color() {
     let mut value = json!({"text": label, "color": "invalid", "defaultColor": "#3ba55d"});
     let badge = Badge::parse(&value).unwrap();
     assert_eq!(badge.text, label);
+    assert_eq!(badge.tooltip, label);
     assert_eq!(badge.color, styles::parse_css_color("#3ba55d").unwrap().0);
     value["color"] = json!("#ffa50080");
     value["text"] = json!("");
+    value["tooltip"] = json!("This channel is locked.");
     let badge = Badge::parse(&value).unwrap();
     assert_eq!(badge.color, styles::parse_css_color("#ffa50080").unwrap().0);
     assert!(badge.text.is_empty());
+    assert_eq!(badge.tooltip, "This channel is locked.");
 }
 
 #[test]
@@ -512,6 +522,7 @@ fn prioritizes_row_badges_and_requires_the_channel_type() {
                     key.into(),
                     Badge {
                         text: key.into(),
+                        tooltip: key.into(),
                         color: [1.0; 4],
                     },
                 )

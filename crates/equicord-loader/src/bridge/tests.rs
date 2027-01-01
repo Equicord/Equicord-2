@@ -38231,6 +38231,13 @@ fn channel_badges_configure_rows_and_remove_them_on_stop() {
     assert_eq!(settings[0]["0"]["text"], "\u{a0}Chat\u{a0}");
     assert_eq!(settings[0]["0"]["color"], "#ff8800");
     assert_eq!(settings[0]["0"]["defaultColor"], "#5865f2");
+    assert_eq!(settings[0]["0"]["tooltip"], settings[0]["0"]["text"]);
+    assert_eq!(settings[0]["locked"]["tooltip"], "This channel is locked.");
+    assert_eq!(settings[0]["nsfw"]["tooltip"], "This channel is marked as NSFW.");
+    assert_eq!(
+        settings[0]["rules"]["tooltip"],
+        "This channel is the server rules channel."
+    );
     assert!(settings[0].get("2").is_none());
     assert_eq!(settings[0]["11"]["text"], "Thread");
     assert_eq!(settings[0]["nsfw"]["color"], "#e91e63");

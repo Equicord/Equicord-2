@@ -364,8 +364,10 @@ async function favoriteItems(): Promise<GifItem[]> {
         .flatMap(([url, gif]): GifItem[] => {
             if (!/^https:\/\/[^\s<>]+$/.test(url)) return [];
             const src = typeof gif.src === "string" && /^https:\/\/[^\s<>]+$/.test(gif.src) ? gif.src : undefined;
+            const host = URL.canParse(url) ? new URL(url).hostname : "";
+            const provider = providerOptions.find(({ value }) => host === value + ".com" || host.endsWith("." + value + ".com"));
             return [{
-                id: "favorite:" + url, provider: "favorite", title: "Favourite GIF", url,
+                id: "favorite:" + url, provider: provider?.value ?? "favorite", title: "Favourite GIF", url,
                 preview: gif.format === 2 ? undefined : src,
                 video: gif.format === 2 ? src : undefined,
                 width: gif.width > 0 ? gif.width : 1,

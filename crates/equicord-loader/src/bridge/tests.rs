@@ -21701,6 +21701,10 @@ fn gif_provider_removes_a_favorite_without_a_preview() {
         &[
             r#"const saved = {favoriteGifs:{gifs:{
                 "https://example.org/a.gif":{src:"",format:1},
+                "https://media.tenor.com/example.gif":{format:1,order:4},
+                "https://giphy.com/gifs/cats":{format:2,order:3},
+                "https://media.klipy.com/a.gif":{format:1,order:2},
+                "https://nottenor.com/b.gif":{format:1,order:1},
                 "https://example.org/file.txt":{src:"https://example.org/thumbnail.png",format:0}
             }}};
             ((equicord) => {
@@ -21719,6 +21723,14 @@ fn gif_provider_removes_a_favorite_without_a_preview() {
         json!({"slot":"gif_picker","owner":"GifProviderSwitcher","id":"gif-provider-search","action":"favorites"});
     rig.after("equicord:extension-action", &event.to_string());
     rig.pump();
+    let entry = crate::plugin_api::extensions::visible_for_slot("gif_picker")
+        .into_iter()
+        .find(|entry| entry.owner == "GifProviderSwitcher")
+        .unwrap();
+    let items = entry.meta["items"].as_array().unwrap();
+    let badges: Vec<_> = items.iter().map(|item| &item["provider"]).collect();
+    assert_eq!(badges, ["tenor", "giphy", "klipy", "favorite", "favorite"]);
+    assert_eq!(items[0]["id"], "favorite:https://media.tenor.com/example.gif");
     event["action"] = json!("star");
     event["value"] = json!("favorite:https://example.org/file.txt");
     rig.after("equicord:extension-action", &event.to_string());

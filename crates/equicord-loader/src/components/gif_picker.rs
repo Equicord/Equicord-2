@@ -606,7 +606,6 @@ fn results(g: &Gpui, data: &Value, viewport_height: f32) -> (Div, f32, f32) {
         .filter(|(_, (_, slot))| !windowed || slot.near(scroll, viewport_height))
     {
         let Some(id) = item["id"].as_str() else { continue };
-        // Results from a known provider are badged with its name, others, like favourites, are not.
         let badge = PROVIDERS
             .iter()
             .find(|(key, _)| item["provider"] == *key)

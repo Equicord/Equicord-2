@@ -36092,6 +36092,79 @@ fn the_edit_box_button_is_only_for_your_own_messages() {
 }
 
 #[test]
+fn friend_codes_load_when_add_friend_opens_and_share_updates_with_settings() {
+    use crate::plugin_api::extensions::visible_for_slot;
+
+    let mut rig = Rig::new();
+    let plugin = "FriendCodes";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FriendCodes\n"))
+        .unwrap();
+    settings_model::set("plugins.FriendCodes.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            "let loads = 0, confirms = 0; ((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord,
+            RestAPI: {
+                async get() {
+                    equicord.storage.set("loads", ++loads);
+                    return {body:[{code:"alpha", uses:2, max_uses:5, expires_at:"2030-01-01T00:00:00Z"}]};
+                },
+                async post() { return {body:{code:"beta", uses:0, max_uses:5}}; },
+                async del() { equicord.storage.set("deleted", true); }
+            },
+            native: {...equicord.native, showToast() {}, copyToClipboard(text) {
+                equicord.storage.set("copied",text);
+                return true;
+            }},
+            ui: {...equicord.ui, modals:{...equicord.ui.modals, confirm({onConfirm}) {
+                if (++confirms === 2) void onConfirm();
+            }}}
+        });"#,
+        ]
+        .concat(),
+    );
+    let panel = || {
+        visible_for_slot("add_friend")
+            .into_iter()
+            .find(|entry| entry.owner == plugin)
+    };
+    let click = |rig: &mut Rig, action| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"add_friend","owner":plugin,"id":"friend-codes","action":action}).to_string(),
+        );
+        rig.pump();
+    };
+    assert!(rig.storage(plugin)["loads"].is_null());
+    assert!(panel().unwrap().meta["node"].is_null());
+    click(&mut rig, "mount");
+    click(&mut rig, "mount");
+    let body = panel().unwrap().meta["node"].clone();
+    assert_eq!(body, rig.render_ui(plugin, "").unwrap());
+    assert!(body.to_string().contains("2/5 uses"));
+    assert!(body.to_string().contains("<t:1893456000:R>"));
+    assert_eq!(rig.storage(plugin)["loads"], 1);
+    click(&mut rig, "create");
+    click(&mut rig, "copy:beta");
+    assert_eq!(rig.storage(plugin)["copied"], "https://discord.gg/beta");
+    let body = panel().unwrap().meta["node"].clone();
+    assert!(body.to_string().contains("Copied!"));
+    assert_eq!(body, rig.render_ui(plugin, "").unwrap());
+    click(&mut rig, "revoke");
+    assert!(rig.storage(plugin)["deleted"].is_null());
+    click(&mut rig, "revoke");
+    assert_eq!(rig.storage(plugin)["deleted"], true);
+    assert!(panel().unwrap().meta["node"].to_string().contains("Friend Codes (0)"));
+    rig.disable(plugin);
+    assert!(panel().is_none());
+}
+
+#[test]
 fn friend_codes_retries_on_refresh_and_marks_only_the_copied_link() {
     let mut rig = Rig::new();
     let plugin = "FriendCodes";

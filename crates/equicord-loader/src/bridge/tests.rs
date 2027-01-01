@@ -21272,8 +21272,74 @@ fn ghosted_rechecks_filtered_dms_without_waiting_for_another_message() {
 }
 
 #[test]
+fn favorite_anything_reads_synced_files_without_importing_them_locally() {
+    let mut rig = Rig::new();
+    let plugin = "FavoriteAnything";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FavoriteAnything\n"))
+        .unwrap();
+    settings_model::set("plugins.FavoriteAnything.enabled", true);
+    rig.load(plugin,&[
+        r#"
+        const key = "https://cdn.discordapp.com/attachments/111/777/Snow.txt?ex=ffffffff&hm=test";
+        const src = "https://example.invalid/preview.png#izbQiVYyNzdX0lEKzssv1yupKFHSMTHQUdJPLClJTM7ITc0rKdY3NDTUByrSRyhRKkmtKNEvyEnMzANyXs5eBSTz8ktSi5ViYwE";
+        const gifs = {
+            [key]:{src,format:0,order:3},
+            "https://example.invalid/a.gif":{src,format:1,order:4},
+            "https://example.invalid/file.txt":{src,format:0,order:2},
+            "https://cdn.discordapp.com/attachments/111/888/invalid.txt":{src:"https://example.invalid/preview.png#invalid",format:0,order:1}
+        };
+        ((equicord) => {
+        "#,code,r#"
+        })({...equicord,
+            dataStore:{...equicord.dataStore,get:async()=>["https://example.invalid/old.png"],set:async(_,items)=>equicord.storage.set("local",items)},
+            stores:{...equicord.stores, frecency:()=>({favoriteGifs:{gifs}}),
+                loadFrecency:async()=>({favoriteGifs:{gifs}}),
+                async setFavoriteGif(item) {
+                    equicord.storage.set("change",[item.url,item.favorite]);
+                    delete gifs[item.url];
+                }
+            }
+        });"#
+    ].concat());
+    let calls = rig.record_rest();
+    rig.pump();
+    let picker = || {
+        crate::plugin_api::extensions::visible_for_slot("expression_picker")
+            .into_iter()
+            .find(|e| e.owner == plugin)
+            .unwrap()
+            .meta["items"]
+            .clone()
+    };
+    let mut event = json!({"slot":"expression_picker","id":"favourite-anything","owner":plugin,"action":"open"});
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    let items = picker();
+    assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+    assert_eq!(items[0]["label"], "雪");
+    assert_eq!(items[0]["src"], "https://example.invalid/preview.png");
+    assert_eq!(items[1]["label"], "old.png");
+    event["action"] = json!(format!("remove:{}", items[0]["id"].as_str().unwrap()));
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["change"],
+        json!([
+            "https://cdn.discordapp.com/attachments/111/777/Snow.txt?ex=ffffffff&hm=test",
+            false
+        ])
+    );
+    assert_eq!(picker().as_array().unwrap().len(), 1);
+    assert!(rig.storage(plugin)["local"].is_null());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn favorite_anything_refreshes_expiring_links_in_batches() {
     let mut rig = Rig::new();
+    crate::plugin_api::frecency::set("EgIQAQ==");
     let urls: Vec<_> = (1..=51)
         .map(|id| format!("https://cdn.discordapp.com/attachments/1/{id}/file.png"))
         .collect();
@@ -21313,6 +21379,7 @@ fn favorite_anything_refreshes_expiring_links_in_batches() {
         assert_eq!(call["path"], "/attachments/refresh-urls");
         assert_eq!(call["body"]["attachment_urls"], json!(batch));
     }
+    crate::plugin_api::frecency::reset();
 }
 
 #[test]

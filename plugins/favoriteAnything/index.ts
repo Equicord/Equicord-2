@@ -4,10 +4,11 @@ import { addExpressionPickerButton, updateExpressionPickerButton } from "@api/Ex
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore } from "@api/Stores";
+import { ChannelStore, FrecencyStore, PermissionStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+import { inflateSync } from "fflate";
 import { getContextMessage } from "../viewRaw/messageContext";
 
 const STORE_KEY = "FavoriteAnything_items";
@@ -52,6 +53,7 @@ async function refreshDiscordUrls(urls: string[]): Promise<void> {
     }
     if (!map.size) return;
     let updated = false;
+    let local = false;
     for (const fav of favorites) {
         const url = map.get(fav.url) ?? fav.url;
         const preview = fav.preview && (map.get(fav.preview) ?? fav.preview);
@@ -59,8 +61,10 @@ async function refreshDiscordUrls(urls: string[]): Promise<void> {
         fav.url = url;
         fav.preview = preview;
         updated = true;
+        if (!fav.syncedUrl) local = true;
     }
-    if (updated) persistFavorites();
+    if (local) persistFavorites();
+    else if (updated) publishFavorites();
 }
 
 interface FavoriteEntry {
@@ -71,6 +75,41 @@ interface FavoriteEntry {
     kind?: "emoji" | "sticker";
     preview?: string;
     stickerId?: string;
+    syncedUrl?: string;
+    title?: string;
+    description?: string;
+}
+
+function readFiles(settings: Equicord.FrecencySettings) {
+    const files: FavoriteEntry[] = [];
+    for (const [key, item] of Object.entries(settings.favoriteGifs.gifs).sort(([, a], [, b]) => b.order - a.order)) {
+        if (item.format !== 0) continue;
+        const url = URL.parse(key);
+        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
+        const hash = item.src.indexOf("#");
+        if (hash < 0 || item.src.length > 4096) continue;
+        try {
+            const raw = item.src.slice(hash + 1).replaceAll("-", "+").replaceAll("_", "/");
+            const bytes = Uint8Array.fromBase64(raw.padEnd(Math.ceil(raw.length / 4) * 4, "="));
+            const data = inflateSync(bytes, { out: new Uint8Array(16384) });
+            const [type, fields] = JSON.parse(new TextDecoder().decode(data));
+            if (type !== 0 || !Array.isArray(fields)) continue;
+            const [, filename, size, path, contentType, title, description] = fields;
+            if (path !== url.pathname || typeof filename !== "string") continue;
+            files.push({
+                url: key, syncedUrl: key, filename,
+                size: typeof size === "number" ? size : undefined,
+                contentType: typeof contentType === "string" ? contentType : undefined,
+                title: typeof title === "string" ? title : undefined,
+                description: typeof description === "string" ? description : undefined,
+                preview: item.src.slice(0, hash),
+            });
+        } catch {
+            continue;
+        }
+    }
+    favorites = [...files, ...favorites.filter(entry => !entry.syncedUrl)];
+    publishFavorites();
 }
 
 let favorites: FavoriteEntry[] = [];
@@ -100,7 +139,7 @@ function filenameFromUrl(url: string): string {
 }
 
 function persistFavorites(): void {
-    void DataStore.set(STORE_KEY, favorites);
+    void DataStore.set(STORE_KEY, favorites.filter(entry => !entry.syncedUrl));
     publishFavorites();
 }
 
@@ -178,11 +217,28 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     return found;
 }
 
-function toggleFavorites(items: FavoriteEntry[], messageId?: string): void {
+async function toggleFavorites(items: FavoriteEntry[], messageId?: string): Promise<void> {
     if (!items.length) return;
     const ids = new Set(items.map(entryKey));
     if ([...ids].every(id => favorites.some(f => entryKey(f) === id))) {
+        const run = currentRunId;
+        const selected = favorites.filter(f => ids.has(entryKey(f)));
+        for (const item of selected) {
+            if (!item.syncedUrl) continue;
+            try {
+                await FrecencyStore.setFavoriteGif({ url: item.syncedUrl, src: "", width: 0, height: 0, format: 0, favorite: false });
+            } catch {
+                showToast?.("Could not remove favorite.", "critical");
+                return;
+            }
+            if (!active || run !== currentRunId) return;
+        }
         favorites = favorites.filter(f => !ids.has(entryKey(f)));
+        if (selected.every(item => item.syncedUrl)) {
+            publishFavorites();
+            refreshMessageAccessories(messageId);
+            return;
+        }
     } else {
         for (const item of items) {
             if (!favorites.some(f => entryKey(f) === entryKey(item))) favorites.push(item);
@@ -212,6 +268,7 @@ function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" {
 function previewSource(entry: FavoriteEntry): string | undefined {
     const url = URL.parse(entry.preview ?? entry.url);
     if (!url || url.protocol !== "https:") return;
+    if (entry.syncedUrl && entry.preview) return url.href;
     if (/\.(?:avif|gif|jpe?g|png|webp)$/i.test(url.pathname)
         || (entry.preview === undefined && entry.contentType?.startsWith("image/"))) return url.href;
 }
@@ -221,7 +278,7 @@ function publishFavorites(): void {
         items: favorites.map(entry => ({
             id: entryKey(entry),
             kind: entryKind(entry),
-            label: entry.filename,
+            label: entry.title?.trim() || entry.filename,
             src: previewSource(entry),
             unicode: entryKind(entry) === "emoji" && !entry.preview && !URL.parse(entry.url) ? entry.url : undefined,
             lottieId: entryKind(entry) === "sticker"
@@ -235,6 +292,10 @@ function publishFavorites(): void {
 async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     const action = event.action ?? "";
     if (action === "open") {
+        const run = currentRunId;
+        const synced = await FrecencyStore.load().catch(() => null);
+        if (!active || run !== currentRunId) return;
+        if (synced) readFiles(synced);
         const pending = favorites.flatMap(entry => [entry.url, entry.preview].filter((url): url is string => Boolean(url)));
         await refreshDiscordUrls([...new Set(pending)]);
         return;
@@ -245,9 +306,7 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     const target = favorites.find(entry => entryKey(entry) === id);
     if (!target) return;
     if (action.startsWith("remove:")) {
-        favorites = favorites.filter(entry => entryKey(entry) !== id);
-        persistFavorites();
-        refreshMessageAccessories();
+        await toggleFavorites([target]);
     } else if (action.startsWith("pick:") && event.channelId && event.channelId !== "0") {
         const channel = ChannelStore.getChannel(event.channelId);
         if (!channel || !(channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel) || PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
@@ -359,7 +418,22 @@ definePlugin({
                 onAction: onPickerAction,
             }),
         );
-        publishFavorites();
+        const synced = FrecencyStore.getCurrentValue();
+        if (synced) readFiles(synced);
+        else publishFavorites();
+    },
+
+    gateway: {
+        READY() {
+            currentRunId++;
+            favorites = favorites.filter(item => !item.syncedUrl);
+            publishFavorites();
+        },
+        USER_SETTINGS_PROTO_UPDATE(data) {
+            if ((data.settings ?? data).type !== 2) return;
+            const synced = FrecencyStore.getCurrentValue();
+            if (synced) readFiles(synced);
+        },
     },
 
     stop() {

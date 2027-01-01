@@ -241,7 +241,7 @@ fn blocks_paste(scope: &str, outside_input: bool, elapsed: u64, threshold: u64) 
     elapsed < threshold && (scope == "always" || (scope == "focus" && outside_input))
 }
 
-pub(crate) fn should_block_editor_paste() -> bool {
+pub(crate) fn should_block_paste(outside_input: bool) -> bool {
     if !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
         return false;
     }
@@ -251,7 +251,7 @@ pub(crate) fn should_block_editor_paste() -> bool {
     let scope = settings_model::value("plugins.MiddleClickTweaks.pasteScope");
     blocks_paste(
         scope.as_ref().and_then(|v| v.as_str()).unwrap_or("always"),
-        false,
+        outside_input,
         last.elapsed().as_millis() as u64,
         paste_threshold(),
     )
@@ -565,6 +565,12 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
                 gateway::emit("equicord:keyup", &data.to_string());
                 return false;
             }
+            let paste = !PASSIVE
+                && data["alt"] == false
+                && data["meta"] == false
+                && ((data["ctrl"] == true && key.eq_ignore_ascii_case("v"))
+                    || (data["ctrl"] == false && data["shift"] == true && key.eq_ignore_ascii_case("insert")))
+                && should_block_paste(data["textInputFocused"] == false);
             data["repeat"] = (event.add(0x40).read() != 0).into();
             #[cfg(windows)]
             if let Some(code) = numpad_code(key, crate::plugin_api::extensions::key_held) {
@@ -579,7 +585,7 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
             }
             let verdict = gateway::local("equicord:keydown", data.clone());
             gateway::emit("equicord:keydown", &data);
-            matches!(verdict, Some(Verdict::Drop))
+            paste || matches!(verdict, Some(Verdict::Drop))
         })
         .unwrap_or(false);
         // The key strings of a prevented event are never freed, a few bytes per press.
@@ -1033,7 +1039,7 @@ mod tests {
         LAST_MIDDLE_UP.set(None);
         {
             let _press = MouseDispatch::new(true, false);
-            assert!(!should_block_editor_paste());
+            assert!(!should_block_paste(false));
             assert!(blocked(image));
             assert!(!blocked("https://cdn.discordapp.com/attachments/1/file.txt"));
             assert!(!blocked("https://example.org/?redirect=cdn.discordapp.com/photo.png"));
@@ -1041,9 +1047,10 @@ mod tests {
         }
         {
             let _release = MouseDispatch::new(true, true);
-            assert!(should_block_editor_paste());
+            assert!(should_block_paste(false));
             settings_model::put(keys[2], serde_json::json!("focus"));
-            assert!(!should_block_editor_paste());
+            assert!(!should_block_paste(false));
+            assert!(should_block_paste(true));
             {
                 let _other = MouseDispatch::new(false, true);
                 assert!(!blocked(image));
@@ -1059,6 +1066,60 @@ mod tests {
         for (key, value) in keys.into_iter().zip(previous) {
             settings_model::write_quiet(key, value);
         }
+    }
+
+    #[test]
+    fn middle_click_only_suppresses_paste_shortcuts_after_release() {
+        use std::ptr::null_mut;
+
+        extern "Rust" fn original(_: *mut c_void, _: *const u8, _: *mut c_void) -> (bool, bool) {
+            (true, false)
+        }
+
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let keys = [
+            "plugins.MiddleClickTweaks.enabled",
+            "plugins.MiddleClickTweaks.pasteScope",
+            "plugins.MiddleClickTweaks.pasteThreshold",
+        ];
+        let previous = keys.map(settings_model::value);
+        settings_model::set(keys[0], true);
+        settings_model::put(keys[1], serde_json::json!("always"));
+        settings_model::put(keys[2], serde_json::json!(60000));
+        let old = DISPATCH_EVENT_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let key = |key: &str, modifiers: [u8; 4]| {
+            let mut event = [0usize; 9];
+            event[0] = KEY_DOWN as usize;
+            event[1] = key.len();
+            event[2] = key.as_ptr() as usize;
+            event[3] = key.len();
+            event[7] = u32::from_ne_bytes(modifiers) as usize;
+            dispatch_event_detour::<false>(null_mut(), event.as_ptr().cast(), null_mut()).1
+        };
+        LAST_MIDDLE_UP.set(None);
+        let ctrl = [1, 0, 0, 0];
+        let before = key("v", ctrl);
+        let _release = MouseDispatch::new(true, true);
+        let after = [
+            key("v", ctrl),
+            key("V", [1, 0, 1, 0]),
+            key("insert", [0, 0, 1, 0]),
+            key("v", [0; 4]),
+            key("v", [1, 1, 0, 0]),
+            key("c", ctrl),
+        ];
+        settings_model::put(keys[1], serde_json::json!("focus"));
+        let unknown = key("v", ctrl);
+        DISPATCH_EVENT_TRAMP.store(old, Ordering::Release);
+        LAST_MIDDLE_UP.set(None);
+        for (key, value) in keys.into_iter().zip(previous) {
+            settings_model::write_quiet(key, value);
+        }
+        assert!(!before);
+        assert_eq!(after, [true, true, true, false, false, false]);
+        assert!(!unknown);
     }
 
     #[test]

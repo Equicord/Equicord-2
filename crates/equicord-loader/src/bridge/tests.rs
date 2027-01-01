@@ -29243,6 +29243,58 @@ fn equi_tweaks_skips_onboarding_for_our_merged_member_only() {
 }
 
 #[test]
+fn equi_tweaks_refetches_account_standing_on_ready_and_ignores_older_replies() {
+    let mut rig = Rig::new();
+    let plugin = "EquiTweaks";
+    let key = "plugins.EquiTweaks.accountStandingButton";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name EquiTweaks\n"))
+        .unwrap();
+    settings_model::set("plugins.EquiTweaks.enabled", true);
+    settings_model::set(key, true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+            const requests = [];
+            equicord.gateway.on("test:standing", ({index, state}) => state
+                ? requests[index].resolve({body: {account_standing: {state}}})
+                : requests[index].reject(new Error("offline")));
+            ((equicord) => {
+            "#,
+            code,
+            r#"
+            })({...equicord, RestAPI: {
+                get: () => new Promise((resolve, reject) => requests.push({resolve, reject}))
+            }});
+            "#,
+        ]
+        .concat(),
+    );
+    let tooltip = |rig: &mut Rig| {
+        rig.pump();
+        rig.after("equicord:render-header-bar", "{}");
+        crate::plugin_api::extensions::visible_for_slot("header_bar")
+            .into_iter()
+            .find(|entry| entry.owner == plugin)
+            .unwrap()
+            .meta["tooltip"]
+            .clone()
+    };
+    rig.after("READY", "{}");
+    rig.after("test:standing", r#"{"index":1,"state":300}"#);
+    assert_eq!(tooltip(&mut rig), "Very limited");
+    rig.after("test:standing", r#"{"index":0,"state":100}"#);
+    assert_eq!(tooltip(&mut rig), "Very limited");
+    rig.after("READY", "{}");
+    rig.after("test:standing", r#"{"index":2}"#);
+    assert_eq!(tooltip(&mut rig), "Standing unavailable");
+    rig.disable(plugin);
+    settings_model::remove(key);
+}
+
+#[test]
 fn equi_tweaks_hides_activity_tag_prompts_and_favorites_suggestions_independently() {
     let mut rig = Rig::new();
     let activity = "plugins.EquiTweaks.removeActivitySection";

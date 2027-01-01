@@ -33,7 +33,10 @@ const STANDING_CONFIG: Record<number, StandingMeta> = {
     500: { label: "Suspended", icon: "icons/Warning.svg", color: "muted" },
 };
 
-let standing = STANDING_CONFIG[100];
+const STANDING_UNAVAILABLE: StandingMeta = { label: "Standing unavailable", icon: "icons/Shield.svg", color: "default" };
+
+let standing = STANDING_UNAVAILABLE;
+let standingRequest = 0;
 let soundpackToClassic: Record<string, string> | null = null;
 let removeStyle: (() => void) | undefined;
 let removeGifPicker: (() => void) | undefined;
@@ -116,19 +119,28 @@ async function fetchStandingMeta(): Promise<StandingMeta> {
         const stateCode = Number(res.body?.account_standing?.state ?? 100);
         return STANDING_CONFIG[stateCode] ?? STANDING_CONFIG[100];
     } catch {
-        return STANDING_CONFIG[100];
+        return STANDING_UNAVAILABLE;
     }
+}
+
+async function refreshStanding(): Promise<void> {
+    if (!settings.store.accountStandingButton) return;
+    const request = ++standingRequest;
+    standing = STANDING_UNAVAILABLE;
+    const meta = await fetchStandingMeta();
+    if (request === standingRequest) standing = meta;
 }
 
 async function openAccountStanding(): Promise<void> {
     const me = UserStore.getCurrentUser();
     const displayName = me?.global_name || me?.username || me?.id || "Current Account";
+    const request = standingRequest;
 
     try {
         const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
         const stateCode = Number(res.body?.account_standing?.state ?? 100);
         const cfg = STANDING_CONFIG[stateCode] ?? { label: `State ${stateCode}`, icon: "icons/Warning.svg", color: "default" as const };
-        standing = cfg;
+        if (request === standingRequest) standing = cfg;
         const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
         const activeViolations = violations.filter(v => !v?.is_expired).length;
 
@@ -386,7 +398,7 @@ definePlugin({
             removeGifPicker = addSurfacePropsProvider("gifPicker", () => picker);
         }
         soundpackToClassic = null;
-        if (settings.store.accountStandingButton) void fetchStandingMeta().then(cfg => standing = cfg);
+        void refreshStanding();
     },
 
     stop() {
@@ -407,6 +419,9 @@ definePlugin({
     },
 
     gateway: {
+        READY() {
+            void refreshStanding();
+        },
         "equicord:channel-select"({ channelId }: { channelId: string; }) {
             if (typingChannel && channelId !== typingChannel) stopGifTyping();
         },

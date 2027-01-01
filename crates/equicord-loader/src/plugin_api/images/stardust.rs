@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::Delay;
 use serde_json::{Value, json};
 
-const BYTES: usize = 5 << 20;
+pub(super) const BYTES: usize = 5 << 20;
 
 fn number(value: &Value) -> Result<u32, &'static str> {
     value
@@ -39,6 +39,7 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
     let slot = Slot::acquire()?;
     let job = match (op, items) {
         ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("video", [data]) => Job::Video(bytes(data)?, width, height),
         ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
         ("text", [options]) => {
             size(width, 1)?;

@@ -1703,6 +1703,8 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
                     () => encodeGif(Array(121).fill(frame)),
                     () => encodeGif([frame, { ...frame, width: 2, data: new Uint8Array(8) }]),
                     () => encodeGif([{ ...frame, data: new Uint8Array(3) }]),
+                    () => equicord.images.decodeVideo(new Uint8Array(8388609), 20, 20),
+                    () => equicord.images.decodeVideo(new Uint8Array(1), 0, 20),
                     () => decode(new Uint8Array(8388609)),
                     () => decode(new Uint8Array([1, 2, 3])),
                 ]) {
@@ -1714,7 +1716,7 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
     );
     let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
     rig.engine.handle(task);
-    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":13}"#));
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":15}"#));
 }
 
 #[test]

@@ -1886,6 +1886,7 @@ declare const equicord: {
     };
     readonly images: {
         decode(bytes: Uint8Array): Promise<Equicord.ImageFrame[]>;
+        decodeVideo(bytes: Uint8Array, maxWidth: number, maxHeight: number): Promise<Equicord.ImageFrame[]>;
         thumbnail(bytes: Uint8Array, maxSide: number): Promise<Uint8Array>;
         text(width: number, text: string, options?: {
             font?: "sans-serif" | "serif" | "monospace";

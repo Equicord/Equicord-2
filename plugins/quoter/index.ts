@@ -317,7 +317,7 @@ definePlugin({
             const message = MessageStore.getMessage(channelId, messageId);
             if (!message?.content?.trim() || !message.author?.id) return;
             children.push({
-                id: "vc-quote", label: "Quote",
+                id: "vc-quote", label: "Quote", icon: "icons/Quote.svg",
                 onClick: () => quote(message.content, message.author, channelId),
             });
         },

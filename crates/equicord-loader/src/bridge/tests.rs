@@ -1794,7 +1794,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
         });
         let verdict = rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string());
         assert!(
-            matches!(verdict, Some(Verdict::Replace(json)) if json.contains(item)),
+            matches!(verdict, Some(Verdict::Replace(json)) if json.contains(item) && (name != "Quoter" || json.contains("icons/Quote.svg"))),
             "{name}"
         );
         rig.click(

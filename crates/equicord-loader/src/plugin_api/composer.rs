@@ -408,8 +408,9 @@ unsafe fn editor(pane: usize, cx: &usize) -> Option<([u64; 4], &[u8], [usize; 2]
         }
         let selection = EDITS
             .get()
+            .filter(|edits| state.add(edits.marked_tag).read() == 0)
             .map(|edits| (state.add(edits.selection) as *const [usize; 2]).read_unaligned())
-            .filter(|[start, end]| start < end && *end <= len)
+            .filter(|[start, end]| start <= end && *end <= len)
             .unwrap_or_default();
         Some((handle, std::slice::from_raw_parts(pointer as *const u8, len), selection))
     }
@@ -453,7 +454,9 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
         .get(&channel)
         .map_or(!bytes.is_empty(), |draft| draft.text.as_bytes() != bytes);
     if !changed && !switched {
-        if previous.is_some_and(|pane| pane.selection != selection) {
+        if previous.is_some_and(|pane| {
+            pane.selection != selection && (pane.selection[0] != pane.selection[1] || selection[0] != selection[1])
+        }) {
             let Some(draft) = drafts.get(&channel) else { return };
             let selected = selection_length(&draft.text, selection);
             let length = draft.text.encode_utf16().count();
@@ -471,7 +474,17 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     }
     let text = String::from_utf8_lossy(bytes).into_owned();
     let selected = selection_length(&text, selection);
-    let data = json!({ "channelId": channel.to_string(), "draft": text, "selected": selected }).to_string();
+    let mut data = json!({ "channelId": channel.to_string(), "draft": text, "selected": selected });
+    if let Some(pane) = previous.filter(|pane| pane.channel == channel)
+        && let Some(range) = inserted_range(
+            drafts.get(&channel).map_or("", |draft| &draft.text),
+            pane.selection,
+            &text,
+            selection,
+        )
+    {
+        data["inserted"] = json!(range);
+    }
     if changed {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -479,7 +492,20 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
         drafts.insert(channel, Draft { text, timestamp });
     }
     drop(drafts);
-    gateway::emit("equicord:draft-change", &data);
+    gateway::emit("equicord:draft-change", &data.to_string());
+}
+
+fn inserted_range(old: &str, [from, to]: [usize; 2], text: &str, [start, end]: [usize; 2]) -> Option<[usize; 2]> {
+    if start != end
+        || from >= end
+        || from > to
+        || old.get(..from)? != text.get(..from)?
+        || old.get(to..)? != text.get(end..)?
+    {
+        return None;
+    }
+    let offset = text[..from].encode_utf16().count();
+    Some([offset, offset + text[from..end].encode_utf16().count()])
 }
 
 fn selection_length(text: &str, [start, end]: [usize; 2]) -> usize {
@@ -980,6 +1006,20 @@ mod tests {
             panes.insert(2, previous);
         }
         MAIN_CHANNEL.store(old, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn draft_insertions_match_the_previous_selection_in_utf16() {
+        use super::inserted_range;
+
+        assert_eq!(inserted_range("", [0, 0], "a", [1, 1]), Some([0, 1]));
+        assert_eq!(inserted_range("a🦀b", [5, 5], "a🦀é🦀b", [11, 11]), Some([3, 6]));
+        assert_eq!(inserted_range("word", [1, 3], "wed", [2, 2]), Some([1, 2]));
+        assert_eq!(inserted_range("word", [1, 3], "wd", [1, 1]), None);
+        assert_eq!(inserted_range("word", [4, 4], "wore", [4, 4]), None);
+        assert_eq!(inserted_range("ab", [1, 1], "axc", [2, 2]), None);
+        assert_eq!(inserted_range("ab", [1, 1], "axb", [1, 2]), None);
+        assert_eq!(inserted_range("a🦀", [2, 2], "a🦀!", [6, 6]), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@ import * as Storage from "@api/Storage";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
-import { hasVoicePlayerButton, showToast, transcribeVoiceMessage, voiceModelCache } from "@utils/native";
+import { cancelVoiceTranscription, hasVoicePlayerButton, showToast, transcribeVoiceMessage, voiceModelCache } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
 import { languages } from "./languages";
@@ -25,8 +25,17 @@ const LEGACY_MODELS: Record<string, string> = {
 let running = false;
 let nextRunId = 0;
 const opened = new Set<string>();
-let pending: { id: string; messageId: string; key: string; status: string; options?: Options; } | undefined;
+let pending: { id: string; messageId: string; key: string; status: string; options?: Options; progress?: Equicord.CustomModalHandle; } | undefined;
 let failure: { key: string; error: string; } | undefined;
+
+function cancelPending() {
+    if (!pending) return;
+    const { id, messageId, progress } = pending;
+    pending = undefined;
+    cancelVoiceTranscription?.(id);
+    progress?.close();
+    if (opened.delete(messageId)) refreshMessageAccessories(messageId);
+}
 
 function getCache(): Record<string, string> {
     const raw = Storage.get<unknown>(CACHE_KEY, {});
@@ -193,7 +202,7 @@ const settings = definePluginSettings({
         },
         onAction(action: string) {
             if (action === "clear") {
-                pending = undefined;
+                cancelPending();
                 failure = undefined;
                 opened.clear();
                 Storage.set(CACHE_KEY, {});
@@ -214,6 +223,7 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
     }
     const messageId = String(msg.id);
     if (settings.store.embed && opened.delete(messageId)) {
+        if (pending?.messageId === messageId) cancelPending();
         refreshMessageAccessories(messageId);
         return;
     }
@@ -262,7 +272,18 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
                 refreshMessageAccessories(messageId);
                 return;
             }
-            showToast?.(download ? "Downloading Whisper model..." : "Transcribing on this device...", "info");
+            pending.progress = openModal({
+                title: options.translate ? "Voice Message Translation" : "Voice Message Transcription",
+                size: "md",
+                body: { type: "text", text: pending.status },
+                footer: [{ id: "cancel", label: "Cancel", action: "cancel", variant: "secondary" }],
+                onAction(action) {
+                    if (action === "cancel" && pending?.id === id) cancelPending();
+                },
+                onClose() {
+                    if (pending?.id === id) cancelPending();
+                },
+            });
         } catch {
             showToast?.("Could not start voice transcription.", "critical");
         }
@@ -350,6 +371,7 @@ definePlugin({
         }, undefined, ({ channelId, messageId, action }) => {
             if (!channelId || !messageId) return;
             if (action === "close" || action === "retry") {
+                if (pending?.messageId === messageId) return cancelPending();
                 opened.delete(messageId);
                 refreshMessageAccessories(messageId);
                 if (action === "retry") void handleTranscribeClick({ channelId, messageId });
@@ -366,15 +388,21 @@ definePlugin({
 
     gateway: {
         "equicord:transcribe-voice": handleTranscribeClick,
-        "equicord:voice-transcript"({ id, text, error, status }: { id: string; text?: string; error?: string; status?: string; }) {
+        "equicord:voice-transcript"({ id, text, error, status, cancelled }: { id: string; text?: string; error?: string; status?: string; cancelled?: boolean; }) {
             if (!running || !pending || pending.id !== id) return;
-            const { messageId, key, options } = pending;
+            const { messageId, key, options, progress } = pending;
             if (status) {
                 pending.status = status;
+                progress?.update({ body: { type: "text", text: status } });
                 if (opened.has(messageId)) refreshMessageAccessories(messageId);
                 return;
             }
             pending = undefined;
+            progress?.close();
+            if (cancelled) {
+                if (opened.delete(messageId)) refreshMessageAccessories(messageId);
+                return;
+            }
             if (!text?.trim()) {
                 failure = { key, error: error || "No speech detected." };
                 if (!options) refreshMessageAccessories(messageId);
@@ -397,7 +425,7 @@ definePlugin({
 
     stop() {
         running = false;
-        pending = undefined;
+        cancelPending();
         failure = undefined;
         opened.clear();
         removeMessageAccessory("VoiceMessageTranscriber");

@@ -11053,12 +11053,17 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
         })({
             ...equicord,
             stores: {...equicord.stores, message: () => ({id:"22",attachments:[{url:"https://example.invalid/test.ogg",filename:"test.ogg"}]})},
-            native: { transcribeVoiceMessage(request) {
+            native: { cancelVoiceTranscription(id) { equicord.storage.set("cancelled", id); }, transcribeVoiceMessage(request) {
                 equicord.storage.set("requests", [...(equicord.storage.get("requests") || []), request]);
                 return true;
             }},
             ui: {...equicord.ui, modals: {...equicord.ui.modals,
                 open(options) {
+                    if (options.title !== "Transcription Options") {
+                        equicord.storage.set("footer", options.footer);
+                        if (equicord.storage.get("requests").length === 1) Promise.resolve().then(() => options.onAction("cancel"));
+                        return {close() {}, update({body}) { equicord.storage.set("progress", body); }};
+                    }
                     equicord.storage.set("title", options.title);
                     Promise.resolve().then(() => {
                         options.onAction("search", "hawa");
@@ -11082,7 +11087,23 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
     assert_eq!(state["title"], "Transcription Options");
     assert!(state["filtered"].to_string().contains("Hawaiian"));
     assert!(!state["filtered"].to_string().contains("Spanish"));
-    let request = &state["requests"][0];
+    let cancelled = &state["requests"][0]["id"];
+    assert_eq!(state["footer"][0]["action"], "cancel");
+    assert_eq!(state["cancelled"], *cancelled);
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id":cancelled,"text":"Too late"}).to_string(),
+    );
+    assert!(rig.storage(name)["whisperCache"].is_null());
+    rig.after("equicord:transcribe-voice", click);
+    rig.pump();
+    let request = &rig.storage(name)["requests"][1];
+    assert_ne!(request["id"], *cancelled);
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id":request["id"],"status":"Decoding"}).to_string(),
+    );
+    assert_eq!(rig.storage(name)["progress"]["text"], "Decoding");
     assert_eq!(request["language"], "haw");
     assert_eq!(request["translate"], true);
     rig.after(
@@ -11101,7 +11122,7 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
     assert!(!settings_model::get("plugins.VoiceMessageTranscriber.translate"));
     rig.after("equicord:transcribe-voice", click);
     rig.pump();
-    assert_eq!(rig.storage(name)["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(rig.storage(name)["requests"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -11136,6 +11157,7 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
         })({
             ...equicord,
             native: {
+                cancelVoiceTranscription(id) { equicord.storage.set("cancelled", id); },
                 voiceModelCache(action) {
                     if (action === "clear") equicord.storage.set("deletedModels", true);
                     return equicord.storage.get("deletedModels") ? 0 : 1572864;
@@ -11180,6 +11202,17 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
     rig.after("equicord:voice-transcript", &progress.to_string());
     let node = rig.message_accessory(plugin, channel, message, data.clone());
     assert_eq!(node["children"][0]["children"][0]["text"], "Processing Audio...");
+    let close = json!({
+        "slot":"message_accessory","owner":plugin,"id":plugin,"action":"close",
+        "messageId":message.to_string(),"channelId":channel.to_string()
+    });
+    rig.after("equicord:extension-action", &close.to_string());
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["cancelled"], request["id"]);
+    rig.after("equicord:transcribe-voice", &click.to_string());
+    rig.pump();
+    let request = rig.storage(plugin)["request"].clone();
+    assert_ne!(request["id"], rig.storage(plugin)["cancelled"]);
     let failed = json!({"id":request["id"],"error":"Could not decode audio"});
     rig.after("equicord:voice-transcript", &failed.to_string());
     let node = rig.message_accessory(plugin, channel, message, data.clone());

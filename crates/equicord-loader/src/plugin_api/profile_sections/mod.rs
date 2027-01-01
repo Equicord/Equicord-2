@@ -1437,14 +1437,14 @@ fn banner_call(image: &Image, bodies: &ProfileBodies) -> Result<(usize, usize, u
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn art_call(image: &Image, banner: usize) -> Result<(usize, usize), String> {
+fn art_call(image: &Image, banner: usize, name: &[u8]) -> Result<(usize, usize), String> {
     let (_, end) = image.function_bounds(banner).ok_or("profile banner has no bounds")?;
     let mut calls = BTreeSet::new();
     flow::walk::<()>(image, banner, end, |insn, state| {
         if let Op::Call(crate::utils::ops::Target::Direct(target)) = insn.op
             && let Value::Address(id) = state.argument(1)
-            && state.argument(2) == Value::Constant(18)
-            && image.read(id, 18) == Some(b"profile-banner-art")
+            && state.argument(2) == Value::Constant(name.len() as u64)
+            && image.read(id, name.len()) == Some(name)
             && matches!(state.argument(0), Value::Stack(_))
             && matches!(state.argument(3), Value::Stack(_))
         {
@@ -1453,7 +1453,7 @@ fn art_call(image: &Image, banner: usize) -> Result<(usize, usize), String> {
         ControlFlow::Continue(())
     });
     let [(site, target)] = calls.into_iter().collect::<Vec<_>>()[..] else {
-        return Err("profile banner art call is not unique".into());
+        return Err(format!("{} call is not unique", String::from_utf8_lossy(name)));
     };
     crate::utils::arguments::forwards(image, target, 4).map_err(|err| err.describe("profile banner art"))?;
     let (_, end) = image.function_bounds(target).ok_or("profile art has no bounds")?;
@@ -2130,7 +2130,7 @@ pub fn install(image: &Image) -> String {
                     BANNER.store(target, Ordering::Release);
                     Ok(())
                 })?;
-                let (site, art) = art_call(image, target)?;
+                let (site, art) = art_call(image, target, b"profile-banner-art")?;
                 crate::utils::hook::replace_direct_call(image, site, art, banner_art as *const () as usize, || {
                     BANNER_ART.store(art, Ordering::Release);
                     Ok(())
@@ -2249,9 +2249,14 @@ mod tests {
         assert!(palette);
         activity_stack_call(&image, bodies.popout_any).unwrap();
         let (_, banner, _) = banner_call(&image, &bodies).unwrap();
-        let (site, art) = art_call(&image, banner).unwrap();
+        let (site, art) = art_call(&image, banner, b"profile-banner-art").unwrap();
         pins.address("banner_art_site", site);
         pins.address("banner_art", art);
+        let (avatar, face) = art_call(&image, banner, b"profile-avatar-face").unwrap();
+        assert_eq!(face, art);
+        assert_ne!(avatar, site);
+        pins.address("avatar_face_site", avatar);
+        assert!(art_call(&image, banner, b"profile-avatar-host").is_err());
         role_section_calls(&image, bodies.popout_any).unwrap();
     }
 

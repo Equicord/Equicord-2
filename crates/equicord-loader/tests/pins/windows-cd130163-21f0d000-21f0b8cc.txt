@@ -752,6 +752,7 @@ picture_in_picture.toggle = 0xa2b771d
 pin_dms.reader = 0x8a25fab
 plain_folder_icon.branch = 0x26b9bbd
 profile_activity.arguments = 19
+profile_activity.avatar_face_site = 0x115203a
 profile_activity.banner_art = 0xe0fd120
 profile_activity.banner_art_site = 0x1150376
 profile_activity.site = 0x116e151

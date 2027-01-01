@@ -32380,7 +32380,8 @@ fn a_context_menu_row_is_rendered_for_each_opening_and_its_nested_rows_get_their
                     render: ({ navId, channelId }) => channelId === "1" ? null : {
                         label: `Follow in ${navId}`,
                         checked: channelId === "2",
-                        children: [{ id: "more", label: "More", children: [{ id: "deep", label: "Deep", onClick: e => equicord.storage.set("deep", e.channelId) }] }],
+                        children: [{ id: "more", label: "More", onClick: e => equicord.storage.set("more", e.channelId),
+                            children: [{ id: "deep", label: "Deep", onClick: e => equicord.storage.set("deep", e.channelId) }] }],
                     },
                 });
             },
@@ -32402,6 +32403,16 @@ fn a_context_menu_row_is_rendered_for_each_opening_and_its_nested_rows_get_their
     assert_eq!(answer["label"], json!("Follow in channel-context"));
     assert_eq!(answer["checked"], json!(true));
     assert_eq!(answer["children"][0]["children"][0]["id"], json!("deep"));
+    assert_eq!(answer["children"][0]["submenuClick"], true);
+    assert!(answer.get("submenuClick").is_none());
+    rig.click(
+        "context_menu",
+        "CtxMenuRenderTest",
+        "more",
+        json!({"target":"channel-context","channelId":"2"}),
+    );
+    assert_eq!(rig.storage("CtxMenuRenderTest")["more"], "2");
+    assert!(rig.storage("CtxMenuRenderTest").get("deep").is_none());
     let Some(Verdict::Replace(json)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &open("1")) else {
         panic!("the opening was not answered");
     };

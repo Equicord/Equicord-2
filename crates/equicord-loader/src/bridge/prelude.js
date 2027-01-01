@@ -2220,6 +2220,7 @@
                 if (typeof ch.onClick === "function") {
                     const cid = String(ch.id ?? ch.label ?? "");
                     if (cid) handlers.set(cid, ch.onClick);
+                    if (ch.children?.length) copy.submenuClick = true;
                 }
                 delete copy.onClick;
                 if (Array.isArray(ch.children)) copy.children = menuChildren(ch.children, handlers);
@@ -2258,8 +2259,9 @@
                     const answer = { ...patch };
                     delete answer.onClick;
                     if (Array.isArray(patch.children)) answer.children = menuChildren(patch.children, childHandlers);
-                    answers[row.id] = answer;
                     const parentHandler = typeof patch.onClick === "function" ? patch.onClick : entry.parentHandler;
+                    if (parentHandler && patch.children?.length) answer.submenuClick = true;
+                    answers[row.id] = answer;
                     bindContextMenu(key, row.target, row.id, parentHandler, childHandlers);
                 }
                 return data;
@@ -2294,7 +2296,10 @@
                 data.children = children.filter(Boolean).map(group => [group].flat().filter(child => child && typeof child === "object").map(child => {
                     if (child.native !== undefined || child.owner !== undefined) return child;
                     const row = { ...child, owner: manifest.name, id: String(child.id ?? child.label ?? "") };
-                    if (typeof child.onClick === "function") rowHandlers.set(row.id, child.onClick);
+                    if (typeof child.onClick === "function") {
+                        rowHandlers.set(row.id, child.onClick);
+                        if (child.children?.length) row.submenuClick = true;
+                    }
                     delete row.onClick;
                     if (Array.isArray(child.children)) row.children = menuChildren(child.children, rowHandlers);
                     return row;
@@ -2365,6 +2370,7 @@
                             const out = { ...raw };
                             delete out.onClick;
                             if (typeof raw.render === "function") out.render = true;
+                            if (typeof raw.onClick === "function" && raw.children?.length) out.submenuClick = true;
                             if (Array.isArray(raw.children)) out.children = menuChildren(raw.children, childHandlers);
                             return out;
                         };
@@ -2402,12 +2408,14 @@
                         let rebind = false;
                         if (patch && typeof patch === "object" && Object.hasOwn(patch, "onClick")) {
                             parentHandler = typeof patch.onClick === "function" ? patch.onClick : null;
+                            clean.submenuClick = !!parentHandler;
                             rebind = true;
                         }
                         delete clean.onClick;
                         if (Array.isArray(clean.children)) {
                             childHandlers = new Map();
                             clean.children = menuChildren(clean.children, childHandlers);
+                            clean.submenuClick = !!parentHandler;
                             rebind = true;
                         }
                         const res = JSON.parse(host.extensionOp("update", JSON.stringify({

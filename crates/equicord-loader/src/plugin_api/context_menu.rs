@@ -1290,6 +1290,19 @@ fn action_value(meta: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn write_action_callback(slot: &mut [u8], target: &str, owner: &str, id: &str, label: &str, meta: &serde_json::Value) {
+    if meta["children"].as_array().is_some_and(|rows| !rows.is_empty())
+        && (meta["submenuClick"] != true || meta["disabled"] == true)
+    {
+        slot[..8].copy_from_slice(&2u64.to_le_bytes());
+        return;
+    }
+    let callback = callback_for(target, owner, id, label, action_value(meta).as_deref());
+    slot[..8].fill(0);
+    slot[8..16].copy_from_slice(&(callback as usize).to_ne_bytes());
+    slot[16..24].copy_from_slice(&(std::ptr::addr_of!(MENU_CALLBACK_VTABLE) as usize).to_ne_bytes());
+}
+
 unsafe fn build_action_entry(
     item_new: usize,
     cb_target: &str,
@@ -1298,13 +1311,9 @@ unsafe fn build_action_entry(
     label: &str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
-    let cb_ptr = callback_for(cb_target, owner, id, label, action_value(meta).as_deref());
     let mut entry = MenuEntry([0u8; ENTRY_LIMIT]);
     entry.0[0..8].copy_from_slice(&2u64.to_le_bytes()); // MenuEntry::Action
-    entry.0[8..16].copy_from_slice(&0u64.to_le_bytes()); // Rc callback variant
-    entry.0[16..24].copy_from_slice(&(cb_ptr as usize as u64).to_le_bytes());
-    entry.0[24..32]
-        .copy_from_slice(&(&MENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64).to_le_bytes());
+    write_action_callback(&mut entry.0[8..32], cb_target, owner, id, label, meta);
     let item_buf = entry.0[ITEM_OFFSET..].as_mut_ptr();
     // SAFETY: `item_buf` is aligned inside `MenuEntry`, which holds the `ENTRY_STRIDE` bytes the item needs.
     unsafe { build_menu_item(item_new, label, meta, item_buf) };
@@ -1328,7 +1337,12 @@ unsafe fn build_submenu_entry(
     entry.0[8..16].copy_from_slice(&(sub_ptr as usize as u64).to_le_bytes());
     entry.0[16..24]
         .copy_from_slice(&(&SUBMENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64).to_le_bytes());
-    entry.0[24..32].copy_from_slice(&2u64.to_le_bytes()); // Option<ActionCallback>::None
+    let action = if path.is_empty() {
+        id
+    } else {
+        meta["id"].as_str().unwrap_or(label)
+    };
+    write_action_callback(&mut entry.0[24..48], cb_target, owner, action, label, meta);
     let item_buf = entry.0[SUBMENU_ITEM_OFFSET..].as_mut_ptr();
     // SAFETY: `item_buf` is aligned inside `MenuEntry` at +0x30, and the item ends at `ENTRY_STRIDE`.
     unsafe { build_menu_item(item_new, label, meta, item_buf) };
@@ -5071,6 +5085,29 @@ pub fn install(image: &Image) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn submenu_click_uses_the_action_slot_only_when_enabled() {
+        let mut row = json!({"children":[{"id":"delete"}]});
+        let mut slot = [0u8; 24];
+        for (click, disabled) in [(false, false), (true, true), (true, false)] {
+            row["submenuClick"] = json!(click);
+            row["disabled"] = json!(disabled);
+            write_action_callback(&mut slot, "account", "menu", "apply", "Set", &row);
+            if !click || disabled {
+                assert_eq!(slot[..8], 2u64.to_ne_bytes());
+                continue;
+            }
+            let mut action = [0u8; 24];
+            write_action_callback(&mut action, "account", "menu", "apply", "Set", &json!({}));
+            assert_eq!(slot, action);
+            assert_eq!(slot[..8], 0u64.to_ne_bytes());
+            assert_eq!(
+                slot[8..16],
+                (callback_for("account", "menu", "apply", "Set", None) as usize).to_ne_bytes()
+            );
+        }
+    }
+
     #[test]
     fn rows_that_differ_only_in_their_label_report_their_own() {
         // SAFETY: callback_for hands out leaked callbacks that live for the whole process.

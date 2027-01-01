@@ -1500,7 +1500,7 @@ fn extension_tooltip(g: &Gpui, next: NextPlace, node: &Value, content: Div) -> D
         return content;
     };
     let Some(place) = next() else { return content };
-    g.child(content, g.cover_button_owned(place, "", tooltip, 0, |_| {}))
+    g.with_tooltip(content, place, tooltip)
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]

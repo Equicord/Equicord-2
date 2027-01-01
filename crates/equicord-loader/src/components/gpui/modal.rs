@@ -4777,8 +4777,7 @@ impl Gpui {
             None,
             false,
             Some(text),
-            action,
-            callback,
+            Some((action, callback)),
         ))
     }
 
@@ -4877,8 +4876,7 @@ impl Gpui {
             icon,
             disabled,
             None,
-            action,
-            &ASK_CALLBACK,
+            Some((action, &ASK_CALLBACK)),
         ))
     }
 

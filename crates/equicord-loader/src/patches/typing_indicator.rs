@@ -119,7 +119,7 @@ impl Indicator {
             }
             row = g.child(row, dots);
         }
-        g.child(row, g.cover_button("channel-typing", &self.tooltip, 0, |_| {}))
+        g.with_tooltip(row, "channel-typing", &self.tooltip)
     }
 }
 

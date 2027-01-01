@@ -2157,8 +2157,7 @@ impl Gpui {
             icon,
             disabled,
             None,
-            action,
-            &BUTTON_CALLBACK,
+            Some((action, &BUTTON_CALLBACK)),
         )
     }
 
@@ -2184,8 +2183,7 @@ impl Gpui {
             icon,
             false,
             None,
-            action,
-            &BUTTON_FOR_CALLBACK,
+            Some((action, &BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2228,8 +2226,7 @@ impl Gpui {
             icon,
             false,
             tooltip,
-            [click as usize, arg, len],
-            &OWNED_BUTTON_FOR_CALLBACK,
+            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2255,8 +2252,7 @@ impl Gpui {
             None,
             disabled,
             None,
-            action,
-            &BUTTON_FOR_CALLBACK,
+            Some((action, &BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2269,7 +2265,18 @@ impl Gpui {
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
-        self.any_button_with(parent, id, label, variant, 1, false, None, false, None, action, vtable)
+        self.any_button_with(
+            parent,
+            id,
+            label,
+            variant,
+            1,
+            false,
+            None,
+            false,
+            None,
+            Some((action, vtable)),
+        )
     }
 
     fn tooltip_fields() -> Option<(usize, usize)> {
@@ -2290,8 +2297,7 @@ impl Gpui {
         icon: Option<&'static str>,
         disabled: bool,
         tooltip: Option<&str>,
-        action: [usize; 3],
-        vtable: &'static CallbackVtable,
+        callback: Option<([usize; 3], &'static CallbackVtable)>,
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
@@ -2347,7 +2353,7 @@ impl Gpui {
                 }
                 button.0[position] = 0;
             }
-            if !disabled {
+            if !disabled && let Some((action, vtable)) = callback {
                 self.callback(button.0.as_mut_ptr().add(builders.button_click), action, vtable);
             }
             let child_fn = BASICS.get().unwrap().div_child_button;
@@ -2962,7 +2968,7 @@ impl Gpui {
     /// An invisible button over the whole of the div it is put in, for the tooltip and the click.
     pub fn cover_button(&self, arg: &'static str, tooltip: &str, size: u8, click: fn(&'static str)) -> Div {
         let action = [click as usize, arg.as_ptr() as usize, arg.len()];
-        self.cover(arg, tooltip, size, action, &BUTTON_FOR_CALLBACK)
+        self.cover(arg, tooltip, size, Some((action, &BUTTON_FOR_CALLBACK)))
     }
 
     pub fn cover_button_owned(&self, id: &'static str, arg: &str, tooltip: &str, size: u8, click: fn(&str)) -> Div {
@@ -2971,9 +2977,15 @@ impl Gpui {
             id,
             tooltip,
             size,
-            [click as usize, arg, len],
-            &OWNED_BUTTON_FOR_CALLBACK,
+            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
         )
+    }
+
+    pub(crate) fn with_tooltip(&self, content: Div, id: &'static str, tooltip: &str) -> Div {
+        if tooltip.is_empty() || Self::tooltip_fields().is_none() {
+            return content;
+        }
+        self.child(content, self.cover(id, tooltip, 0, None))
     }
 
     fn cover(
@@ -2981,8 +2993,7 @@ impl Gpui {
         id: &'static str,
         tooltip: &str,
         size: u8,
-        action: [usize; 3],
-        vtable: &'static CallbackVtable,
+        callback: Option<([usize; 3], &'static CallbackVtable)>,
     ) -> Div {
         let button = self.any_button_with(
             self.div(),
@@ -2994,8 +3005,7 @@ impl Gpui {
             None,
             false,
             (!tooltip.is_empty()).then_some(tooltip),
-            action,
-            vtable,
+            callback,
         );
         self.style(self.flex(button), |style| {
             style.put(style.layout.align_items, 4u8); // Center

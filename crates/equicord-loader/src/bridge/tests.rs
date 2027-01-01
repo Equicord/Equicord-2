@@ -16594,7 +16594,7 @@ fn implicit_relationships_filters_and_ranks_cached_users() {
             })({
                 ...equicord,
                 stores: {
-                    ...equicord.stores, me: () => ({ id: "99" }),
+                    ...equicord.stores, me: () => ({ id: "99" }), guilds: () => [],
                     relationship: id => id === "3" ? { type: 1 } : undefined,
                     user: id => id === "4" ? undefined : { username: id === "1" ? "Alice" : "Bob" }
                 },
@@ -16607,7 +16607,9 @@ fn implicit_relationships_filters_and_ranks_cached_users() {
                         { user_id: "3" }, { user_id: "4" }, { user_id: "2" }
                     ] } };
                 } },
-                ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open() {
+                ui: { ...equicord.ui, modals: { ...equicord.ui.modals, open(options) {
+                    equicord.gateway.on("find-user", ({query}) => options.onAction("search", query));
+                    equicord.storage.set("closed", false);
                     return {
                         native: true, close() { equicord.storage.set("closed", true); },
                         update({body}) { equicord.storage.set("body", body); }
@@ -16619,17 +16621,37 @@ fn implicit_relationships_filters_and_ranks_cached_users() {
         .concat(),
     );
     let plugin = plugins::all().into_iter().find(|plugin| plugin.name == NAME).unwrap();
-    toolbox_click(plugin, "Implicit Relationships");
+    let buttons = crate::plugin_api::extensions::visible_for_slot("header_bar");
+    let button = buttons.iter().find(|button| button.owner == NAME).unwrap();
+    assert_eq!(button.meta["location"], "friendstoolbar");
+    assert_eq!(button.meta["label"], "Implicit");
+    rig.click("header_bar", NAME, &button.id, json!({}));
     rig.pump();
     let state = rig.storage(NAME);
     assert_eq!(state["url"], "/users/@me/affinities/users");
-    let rows = state["body"]["children"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["children"][0]["userId"], "2");
-    assert_eq!(rows[1]["children"][0]["userId"], "1");
+    let ids = |state: &Value| {
+        state["body"]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["children"][0]["userId"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&state), ["2", "1"]);
+    rig.after("find-user", r#"{"query":"alice"}"#);
+    assert_eq!(ids(&rig.storage(NAME)), ["1"]);
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
     assert_eq!(rig.storage(NAME)["closed"], true);
+    toolbox_click(plugin, "Implicit Relationships");
+    rig.pump();
+    assert_eq!(ids(&rig.storage(NAME)), ["2", "1"]);
     rig.disable(NAME);
+    assert_eq!(rig.storage(NAME)["closed"], true);
+    assert!(
+        !crate::plugin_api::extensions::visible_for_slot("header_bar")
+            .iter()
+            .any(|entry| entry.owner == NAME)
+    );
 }
 
 #[cfg(windows)]

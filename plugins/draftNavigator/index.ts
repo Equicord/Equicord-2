@@ -104,44 +104,48 @@ function buildBody(): Equicord.UiNode {
     };
 }
 
+function closeDraftNavigator() {
+    modal?.close();
+    modal = undefined;
+    account = undefined;
+    search = "";
+}
+
 function refreshDrafts() {
     if (!modal) return;
-    if (account !== UserStore.getCurrentUser()?.id) {
-        modal.close();
-        return;
-    }
+    if (account !== UserStore.getCurrentUser()?.id) return closeDraftNavigator();
     modal.update({ body: buildBody() });
 }
 
 function openDraftNavigator() {
-    modal?.close();
+    closeDraftNavigator();
     account = UserStore.getCurrentUser()?.id;
-    search = "";
-    modal = openModal({
+    const opened = openModal({
         title: "Draft Navigator",
         size: "md",
         body: buildBody(),
         footer: [{ id: "draft-close", label: "Close", variant: "secondary", action: "close" }],
         onAction(action, value) {
-            if (action === "close" || account !== UserStore.getCurrentUser()?.id) {
-                modal?.close();
-                return;
-            }
+            if (modal !== opened) return;
+            if (action === "close" || account !== UserStore.getCurrentUser()?.id) return closeDraftNavigator();
             if (action.startsWith("jump:")) {
                 const [, channelId] = action.split(":");
                 const channel = ChannelStore.getChannel(channelId);
                 if (!channel) return refreshDrafts();
                 openChannel?.(channelId, channel.guild_id || null);
-                modal?.close();
-                return;
+                return closeDraftNavigator();
             }
             if (action === "search") search = value ?? "";
-            modal?.update({ body: buildBody() });
+            opened.update({ body: buildBody() });
         },
         onClose() {
+            if (modal !== opened) return;
             modal = undefined;
+            account = undefined;
+            search = "";
         },
     });
+    if (opened.native) modal = opened;
 }
 
 definePlugin({
@@ -173,7 +177,7 @@ definePlugin({
     stop() {
         removeBtn?.();
         removeBtn = undefined;
-        modal?.close();
+        closeDraftNavigator();
     },
 
     gateway: {

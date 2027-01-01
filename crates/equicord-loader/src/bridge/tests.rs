@@ -28034,6 +28034,7 @@ fn draft_navigator_refreshes_channel_names_and_closes_on_account_switch() {
             r#"
         let account = "1", name = "before", modal;
         equicord.gateway.on("test:jump", () => modal.onAction("jump:42"));
+        equicord.gateway.on("test:close", () => modal.onAction("close"));
         equicord.gateway.on("test:switch", data => { account = data.id; name = data.name; });
         (equicord => {
         "#,
@@ -28047,8 +28048,9 @@ fn draft_navigator_refreshes_channel_names_and_closes_on_account_switch() {
                 modal = options;
                 equicord.storage.set("body", options.body);
                 return {
+                    native: true,
                     update: data => equicord.storage.set("body", data.body),
-                    close() { equicord.storage.set("body", "closed"); options.onClose(); },
+                    close() { equicord.storage.set("body", "closed"); },
                 };
             }}}
         });
@@ -28082,6 +28084,19 @@ fn draft_navigator_refreshes_channel_names_and_closes_on_account_switch() {
     rig.after("test:switch", r#"{"id":"1","name":"back"}"#);
     rig.after("READY", r#"{"user":{"id":"1"}}"#);
     rig.pump();
+    assert_eq!(rig.storage(plugin)["body"], "closed");
+    rig.ui_action(plugin, "", "open", None);
+    rig.after("test:close", "{}");
+    rig.after("equicord:draft-change", "{}");
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["body"], "closed");
+    rig.after("test:jump", "{}");
+    assert!(rig.storage(plugin)["jump"].is_null());
+    rig.ui_action(plugin, "", "open", None);
+    rig.after("test:jump", "{}");
+    rig.after("CHANNEL_UPDATE", r#"{"id":"42"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["jump"], "42");
     assert_eq!(rig.storage(plugin)["body"], "closed");
 }
 

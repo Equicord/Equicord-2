@@ -2768,7 +2768,7 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
         }},
         ui:{...equicord.ui,modals:{...equicord.ui.modals,
             confirm(options) { prompt = options; equicord.storage.set("prompt",options.confirmText); },
-            open(options) { equicord.storage.set("details",options.body.text); return {}; }
+            open(options) { equicord.storage.set("details",JSON.stringify(options.body)); return {}; }
         }}},async (url, options) => {
             if (url.endsWith("/user/auth?code=mock")) return {ok:true,json:async()=>({token:"fixture"})};
             if (url.endsWith("/likes/get")) return {ok:true,json:async()=>({likes:[{themeId:14,likes:liked?15:14,hasLiked:liked}]})};
@@ -2794,8 +2794,10 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
     assert!(rig.render_ui(name, "$tab").unwrap().to_string().contains("2 / 2"));
     rig.ui_action(name, "$tab", "filter", Some("Most Liked"));
     let tree = rig.render_ui(name, "$tab").unwrap();
+    assert_eq!(tree["children"][1]["title"], "Most Liked");
     assert_eq!(tree["children"][2]["children"][0]["title"], "Theme 13");
-    assert_eq!(tree["children"][2]["children"][1]["type"], "image");
+    assert_eq!(tree["children"][6]["children"][0]["title"], "Theme 13");
+    assert_eq!(tree["children"][6]["children"][1]["type"], "image");
     rig.ui_action(name, "$tab", "filter", Some("Dark"));
     rig.ui_action(name, "$tab", "search", Some("CREATOR 13"));
     assert_eq!(
@@ -2803,7 +2805,7 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        7
     );
     rig.ui_action(name, "$tab", "info:13", None);
     assert!(rig.storage(name)["details"].as_str().unwrap().contains("Creator 13"));
@@ -2856,6 +2858,131 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
     rig.after("test:links", "{}");
     assert_eq!(rig.storage(name)["links"]["themeLinks"], json!(["keep"]));
     settings_model::remove("plugins.ThemeLibrary.hideWarningCard");
+}
+
+#[test]
+fn theme_library_shows_the_newest_themes_and_every_theme_detail() {
+    use crate::api::{rest, state};
+
+    let mut rig = Rig::new();
+    state::reset();
+    let name = "ThemeLibrary";
+    settings_model::set("plugins.ThemeLibrary.enabled", true);
+    settings_model::set("plugins.ThemeLibrary.hideWarningCard", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ThemeLibrary\n"))
+        .unwrap();
+    rest::set_test_mock(Some(|req: &Value| {
+        let text = match req["path"].as_str().unwrap() {
+            "/users/848339671629299742" => json!({"id":"848339671629299742","username":"thororen","avatar":"hash"}),
+            "/invites/fixture" => json!({"guild":{"name":"Fixture"}}),
+            path => panic!("{path}"),
+        }
+        .to_string();
+        Ok(rest::Response {
+            status: 200,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.load(
+        name,
+        &[
+            r#"
+        const files = [], opened = [];
+        const save = () => equicord.storage.set("state", {files, opened});
+        let confirm;
+        equicord.gateway.on("test:confirm", () => confirm.onConfirm());
+        equicord.gateway.on("test:modal", ({action}) => opened[0].onAction(action));
+        const rows = ["2024-01-01","2024-03-01","2024-02-01"].map((release_date, i) => ({
+            id:String(i), name:"Theme " + i, description:"Description", release_date, likes:3 - i, type:"snippet",
+            thumbnail_url:"https://example.invalid/thumb.png", last_updated:"2024-04-01T00:00:00Z",
+            author:{discord_name:"Creator", discord_snowflake:"848339671629299742"}, guild:null,
+            content:"LyoqCiAqIEB2ZXJzaW9uIDEuMgogKiBAZG9uYXRlIGh0dHBzOi8vZXhhbXBsZS5pbnZhbGlkL3RpcAogKiBAaW52aXRlIGZpeHR1cmUKICovCmE6OmFmdGVyIHsgY29udGVudDogIsOpIiB9",
+        }));
+        ((equicord,fetch) => {
+        "#,
+            code,
+            r#"
+        })({...equicord,native:{...equicord.native,openExternal(url){equicord.storage.set("url",url)},copyToClipboard(text){equicord.storage.set("copied",text)}},
+        styles:{...equicord.styles,listThemes:()=>files.map(([name])=>name),writeTheme(name,css){files.push([name,css]);save()}},
+        ui:{...equicord.ui,modals:{...equicord.ui.modals,
+            confirm(options) { confirm = options; equicord.storage.set("prompt",options.confirmText); },
+            open(options) { opened.push(options); save(); return {native:true,update(next){Object.assign(options,next);save()},close(){}}; }
+        }}},async url => ({ok:!url.endsWith("/likes/get"),json:async () => rows}));
+        "#,
+        ]
+        .concat(),
+    );
+    rig.render_ui(name, "$tab");
+    rig.pump();
+    let tree = rig.render_ui(name, "$tab").unwrap();
+    assert_valid_ui_node(&tree, name);
+    let children = tree["children"].as_array().unwrap();
+    assert_eq!(children[1]["title"], "Newest Additions");
+    assert_eq!(children[2]["children"][0]["title"], "Theme 1");
+    assert_eq!(children[3]["children"][0]["title"], "Theme 2");
+    assert!(!children[2].to_string().contains("thumb.png"));
+    assert!(children[6].to_string().contains("thumb.png"));
+    assert_eq!(children[2]["children"][2]["children"][1]["id"], "tl-info-top-0");
+    assert_eq!(children[6]["children"][2]["type"], "text");
+    assert_eq!(children[6]["children"][3]["children"][1]["id"], "tl-info-0");
+
+    rig.ui_action(name, "$tab", "info:0", None);
+    rig.pump();
+    let modal = |rig: &Rig| rig.storage(name)["state"]["opened"][0].clone();
+    let info = modal(&rig);
+    assert_valid_ui_node(&info["body"], name);
+    let sections = info["body"]["children"].as_array().unwrap();
+    let titles: Vec<_> = sections
+        .iter()
+        .filter_map(|s| s["children"][0]["title"].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Author", "Version", "Likes", "Donate", "Support Server", "Source"]
+    );
+    let author = &sections[0]["children"][1]["children"];
+    assert_eq!(author[1]["text"], "thororen");
+    assert!(
+        author[0]["src"]
+            .as_str()
+            .unwrap()
+            .contains("/848339671629299742/hash.png")
+    );
+    assert_eq!(sections[1]["children"][1]["text"], "1.2");
+    assert_eq!(sections[2]["children"][1]["text"], "2 users liked this snippet!");
+
+    let mut act = |action: &str| {
+        rig.after("test:modal", &json!({"action":action}).to_string());
+        rig.pump();
+        rig.storage(name)
+    };
+    assert_eq!(act("donate")["url"], "https://example.invalid/tip");
+    let source = act("view")["state"]["opened"][0].clone();
+    assert!(
+        source["body"]["children"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("\"é\" }")
+    );
+    assert_eq!(act("copy")["copied"], source["body"]["children"][0]["text"]);
+    assert_eq!(act("back")["state"]["opened"][0]["title"], "Theme 1 details");
+    let saved = act("download");
+    assert_eq!(saved["state"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["state"]["files"][0][0], "Theme 1.theme.css");
+    assert!(saved["prompt"].is_null());
+    let prompted = act("download");
+    assert_eq!(prompted["prompt"], "Overwrite");
+    assert_eq!(prompted["state"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(act("join")["state"]["opened"][1]["title"], "Server invite");
+    rig.after("test:confirm", "{}");
+    assert_eq!(rig.storage(name)["state"]["files"].as_array().unwrap().len(), 2);
+    settings_model::remove("plugins.ThemeLibrary.hideWarningCard");
+    rest::clear_test_mock();
+    state::reset();
 }
 
 #[test]

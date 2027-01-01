@@ -2856,7 +2856,6 @@ fn locate_selection_uncached(image: &Image, message: usize) -> Result<usize, Str
     }
 }
 
-#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct SearchFields {
     ids: usize,
@@ -2864,8 +2863,9 @@ struct SearchFields {
     author_id: usize,
 }
 
-#[cfg(any(test, target_arch = "x86_64"))]
 fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, SearchFields), String> {
+    let first = usize::from(!image.arm64);
+    let output = flow::output_register(crate::utils::arguments::abi(image).map_err(|e| e.describe("search menu"))?);
     let mut candidates = HashSet::new();
     for at in image.locations_in_file(b"discord-desktop-search/src/nav/menus/message_search.rs") {
         for site in image.lea_refs(at) {
@@ -2886,7 +2886,7 @@ fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, Search
             let mut author_label = None;
             let mut author_fields = HashSet::new();
             let mut returns_rows = false;
-            flow::walk::<()>(image, start, end, |insn, state| {
+            flow::walk_with_output::<()>(image, start, end, |insn, state| {
                 let target = match insn.op {
                     Op::Call(Target::Direct(at)) => Some(at),
                     Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InImage),
@@ -2894,52 +2894,52 @@ fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, Search
                 };
                 if (copy..author).contains(&insn.at)
                     && let Value::Loaded {
-                        from: Holder::Argument(1),
+                        from: Holder::Argument(0),
                         offset,
                         size: 8,
-                    } = state.argument(5)
+                    } = state.argument(first + 4)
                     && (8..=0x1000).contains(&offset)
                     && offset % 8 == 0
-                    && state.argument(4)
+                    && state.argument(first + 3)
                         == (Value::Loaded {
-                            from: Holder::Argument(1),
+                            from: Holder::Argument(0),
                             offset: offset + 8,
                             size: 8,
                         })
                 {
                     ids.insert(offset as usize);
                 }
-                if insn.at > author && author_label.is_none() && matches!(state.argument(0), Value::Stack(_)) {
-                    author_label = Some(state.argument(0));
+                if insn.at > author && author_label.is_none() && matches!(state.value(output), Value::Stack(_)) {
+                    author_label = Some(state.value(output));
                 }
-                if Some(state.argument(1)) == author_label
-                    && matches!(state.argument(0), Value::Stack(_))
+                if Some(state.argument(first)) == author_label
+                    && matches!(state.value(output), Value::Stack(_))
                     && let Value::Loaded {
                         from:
                             Holder::Loaded {
-                                from: flow::Root::Argument(1),
+                                from: flow::Root::Argument(0),
                                 offset: ptr,
                             },
                         offset,
                         size: 8,
-                    } = state.argument(4)
+                    } = state.argument(first + 3)
                     && [ptr, offset].iter().all(|v| (0..=0x1000).contains(v) && v % 8 == 0)
                 {
                     author_fields.insert((ptr as usize, offset as usize));
                 }
                 if insn.at > author
-                    && state.argument(0) == Value::Argument(0)
+                    && state.value(output) == Value::Output
                     && let Some((a, b)) = target.and_then(|t| image.function_bounds(t))
                     && b - a <= 0x1000
                 {
                     let (mut stride, mut pair, mut len) = (false, false, false);
-                    flow::walk::<()>(image, a, b, |op, s| {
+                    flow::walk_with_output::<()>(image, a, b, |op, s| {
                         if matches!(op.op, Op::Call(_)) && s.argument(2) == Value::Constant(entry_size as u64) {
                             stride = true;
                         }
                         if let Op::Store { mem, size, .. } = op.op
                             && let Some(reg) = mem.base
-                            && s.value(reg) == Value::Argument(0)
+                            && s.value(reg) == Value::Output
                         {
                             pair |= mem.offset == 0 && size == 16;
                             len |= mem.offset == 16 && size == 8;
@@ -4033,6 +4033,18 @@ pub fn install(image: &Image) -> String {
             Err(err) => msg.push_str(&format!("; folder off: {err}")),
         }
     }
+    let search = locate_search_menu(image, targets.entry_size).and_then(|(target, fields)| {
+        crate::utils::arguments::forwards(image, target, 6).map_err(|err| err.describe("search menu"))?;
+        let _ = SEARCH_FIELDS.set(fields);
+        // SAFETY: The six argument registers pass through and x8 receives the menu vector.
+        let hook = unsafe { Hook::install(target, search_menu as *const () as usize, &SEARCH_TRAMP) }?;
+        std::mem::forget(hook);
+        Ok(target)
+    });
+    match search {
+        Ok(at) => msg.push_str(&format!("; search={:#x}", at - image.base)),
+        Err(err) => msg.push_str(&format!("; search off: {err}")),
+    }
     let mut captured = Vec::new();
     for (label, target, entry, tramp) in [
         (
@@ -4122,21 +4134,17 @@ pub fn install(image: &Image) -> String {
 
 type Rows = *mut RawVecMenuEntry;
 
-#[cfg(target_arch = "x86_64")]
 static SEARCH_TRAMP: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static SEARCH_FIELDS: std::sync::OnceLock<SearchFields> = std::sync::OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
 extern "C-unwind" fn search_menu(
-    out: Rows,
     message: *const u8,
     a: usize,
     b: usize,
     c: usize,
     d: usize,
     e: usize,
-) -> Rows {
+) -> RawVecMenuEntry {
     let enabled = catch_unwind(|| crate::api::settings_model::get_or("plugins.FullSearchContext.enabled", false))
         .unwrap_or(false);
     let ids = SEARCH_FIELDS
@@ -4155,15 +4163,13 @@ extern "C-unwind" fn search_menu(
                 (ids, user)
             }
         });
-    let original: extern "C-unwind" fn(Rows, *const u8, usize, usize, usize, usize, usize) -> Rows =
-        // SAFETY: installation checks seven arguments and publishes the trampoline before patching.
+    let original: extern "C-unwind" fn(*const u8, usize, usize, usize, usize, usize) -> RawVecMenuEntry =
+        // SAFETY: installation checks all six inputs and the indirect Vec return before patching.
         unsafe { core::mem::transmute(SEARCH_TRAMP.load(Ordering::Acquire)) };
-    let result = original(out, message, a, b, c, d, e);
+    let mut result = original(message, a, b, c, d, e);
     if let Some(([channel_id, message_id], author_id)) = ids
         && extensions::is_snowflake(channel_id)
         && extensions::is_snowflake(message_id)
-        && !out.is_null()
-        && result == out
     {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let user_id = if extensions::is_snowflake(author_id) {
@@ -4180,7 +4186,7 @@ extern "C-unwind" fn search_menu(
                 user_id,
                 guild_id: crate::api::state::channel_guild_id(channel_id).unwrap_or_default(),
             };
-            transform_menu_vec_with_context(out, Some(ctx));
+            transform_menu_vec_with_context(&mut result, Some(ctx));
         }));
     }
     result
@@ -5629,6 +5635,12 @@ mod tests {
             "selection_offset",
             Offset(locate_selection(&image, found.chat_message_menu.unwrap()).unwrap()),
         );
+        let (search, fields) = locate_search_menu(&image, found.entry_size).unwrap();
+        assert_eq!(crate::utils::arguments::forwards(&image, search, 6), Ok(()));
+        pins.address("builders.search", search);
+        pins.pin("search_ids_offset", Offset(fields.ids));
+        pins.pin("search_author_offset", Offset(fields.author));
+        pins.pin("search_author_id_offset", Offset(fields.author_id));
         pins.address("rows.from_entries", found.menu_from_entries);
         let (extend, returns) = found.menu_extend.unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(returns.len(), 2, "right-click and `...` menus");

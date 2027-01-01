@@ -1964,7 +1964,7 @@ declare const equicord: {
         getProto(): string | null;
         update(patch: Record<string, any>): Promise<Equicord.Response>;
         definitions(): { group: string; name: string; }[];
-        /** Plain Phoenix labels by asset domain and en-GB source text. Missing keys require a fallback. */
+        /** Phoenix labels by asset domain and en-GB source text. Missing keys require a fallback. */
         nativeLabels(request: Record<string, readonly string[]>): Record<string, string>;
         getSetting<T = any>(group: string, name: string): T;
         updateSetting<T = any>(group: string, name: string, value: T | ((old: T) => T)): Promise<void>;

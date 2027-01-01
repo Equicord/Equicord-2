@@ -25,6 +25,8 @@ const LEGACY_MODELS: Record<string, string> = {
 let running = false;
 let nextRunId = 0;
 const opened = new Set<string>();
+const timed = new Set<string>();
+const timestamp = /^\[00:(\d\d:\d\d)\.\d{3} --> 00:(\d\d:\d\d)\.\d{3}\]\s*/;
 let pending: { id: string; messageId: string; key: string; status: string; options?: Options; progress?: Equicord.CustomModalHandle; } | undefined;
 let failure: { key: string; error: string; } | undefined;
 
@@ -77,17 +79,38 @@ function transcript(messageId: string, url: string, options: Options = settings.
     return typeof text === "string" && text.trim() ? text : undefined;
 }
 
+function formatTranscript(text: string, showTimes: boolean) {
+    if (!timestamp.test(text)) return text;
+    return text.split(/\r?\n/).map(line => line.replace(timestamp, showTimes ? "[$1 - $2] " : "")).join(showTimes ? "\n" : " ");
+}
+
 function displayTranscript(messageId: string, text: string, options?: Options) {
     if (!options) {
         refreshMessageAccessories(messageId);
         return;
     }
-    confirmAction({
+    let showTimes = false;
+    function result() {
+        const footer: Equicord.CustomModalFooterButton[] = [];
+        if (timestamp.test(text)) footer.push({
+            id: "timestamps", label: showTimes ? "Hide Timestamps" : "Show Timestamps", action: "timestamps", variant: "secondary",
+        });
+        footer.push({ id: "copy", label: "Copy Text", action: "copy" });
+        const body: Equicord.UiNode = {
+            type: "scroll", maxHeight: 420, children: [{ type: "text", text: formatTranscript(text, showTimes) }],
+        };
+        return { body, footer };
+    }
+    const modal = openModal({
         title: options.translate ? "Voice Message Translation" : "Voice Message Transcription",
-        body: text,
-        confirmText: "Copy Text",
-        onConfirm() {
-            if (copyToClipboard?.(text)) showToast?.("Copied transcription to clipboard.", "success");
+        size: "md", ...result(),
+        onAction(action) {
+            if (action === "timestamps") {
+                showTimes = !showTimes;
+                modal.update(result());
+            } else if (action === "copy" && copyToClipboard?.(formatTranscript(text, showTimes))) {
+                showToast?.("Copied transcription to clipboard.", "success");
+            }
         },
     });
 }
@@ -205,6 +228,7 @@ const settings = definePluginSettings({
                 cancelPending();
                 failure = undefined;
                 opened.clear();
+                timed.clear();
                 Storage.set(CACHE_KEY, {});
                 refreshMessageAccessories();
                 showToast?.("Cleared transcripts.", "success");
@@ -223,6 +247,7 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
     }
     const messageId = String(msg.id);
     if (settings.store.embed && opened.delete(messageId)) {
+        timed.delete(messageId);
         if (pending?.messageId === messageId) cancelPending();
         refreshMessageAccessories(messageId);
         return;
@@ -364,13 +389,23 @@ definePlugin({
                             { type: "button", id: "close", label: "×", tooltip: "Close", action: "close", size: "small" },
                         ],
                     },
-                    { type: "text", text: text || error || "Transcribing in progress...", size: 13 },
+                    { type: "text", text: text ? formatTranscript(text, timed.has(message.id)) : error || "Transcribing in progress...", size: 13 },
+                    ...(text && timestamp.test(text) ? [{
+                        type: "button" as const, id: "timestamps", label: timed.has(message.id) ? "Hide Timestamps" : "Show Timestamps",
+                        action: "timestamps", size: "small" as const,
+                    }] : []),
                     ...(error ? [{ type: "button" as const, id: "retry", label: "Retry", action: "retry", size: "small" as const }] : []),
                 ],
             };
         }, undefined, ({ channelId, messageId, action }) => {
             if (!channelId || !messageId) return;
+            if (action === "timestamps") {
+                if (!timed.delete(messageId)) timed.add(messageId);
+                refreshMessageAccessories(messageId);
+                return;
+            }
             if (action === "close" || action === "retry") {
+                timed.delete(messageId);
                 if (pending?.messageId === messageId) return cancelPending();
                 opened.delete(messageId);
                 refreshMessageAccessories(messageId);
@@ -382,7 +417,7 @@ definePlugin({
             const att = findVoiceAttachment(message);
             if (!message || !att) return;
             const text = transcript(message.id, att.url);
-            if (text && copyToClipboard?.(text)) showToast?.("Copied transcription to clipboard.", "success");
+            if (text && copyToClipboard?.(formatTranscript(text, timed.has(messageId)))) showToast?.("Copied transcription to clipboard.", "success");
         });
     },
 
@@ -428,6 +463,7 @@ definePlugin({
         cancelPending();
         failure = undefined;
         opened.clear();
+        timed.clear();
         removeMessageAccessory("VoiceMessageTranscriber");
     },
 });

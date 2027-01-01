@@ -11059,6 +11059,11 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
             }},
             ui: {...equicord.ui, modals: {...equicord.ui.modals,
                 open(options) {
+                    if (options.footer?.some(item => item.action === "copy")) {
+                        equicord.storage.set("result", [options.title, options.body.children[0].text]);
+                        Promise.resolve().then(() => options.onAction("timestamps"));
+                        return {update({body}) { equicord.storage.set("timed", body.children[0].text); }};
+                    }
                     if (options.title !== "Transcription Options") {
                         equicord.storage.set("footer", options.footer);
                         if (equicord.storage.get("requests").length === 1) Promise.resolve().then(() => options.onAction("cancel"));
@@ -11108,12 +11113,16 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
     assert_eq!(request["translate"], true);
     rig.after(
         "equicord:voice-transcript",
-        &json!({"id": request["id"], "text":"Blue umbrella"}).to_string(),
+        &json!({"id": request["id"], "text":"[00:00:00.000 --> 00:00:01.200]  Blue\r\n[00:00:01.200 --> 00:00:03.750]  umbrella"}).to_string(),
     );
     rig.pump();
     assert_eq!(
         rig.storage(name)["result"],
         json!(["Voice Message Translation", "Blue umbrella"])
+    );
+    assert_eq!(
+        rig.storage(name)["timed"],
+        "[00:00 - 00:01] Blue\n[00:01 - 00:03] umbrella"
     );
     assert_eq!(
         settings_model::value("plugins.VoiceMessageTranscriber.language"),
@@ -11229,10 +11238,17 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
     assert!(rig.storage(plugin)["whisperCache"].is_null());
     let request = rig.storage(plugin)["request"].clone();
     assert_ne!(request["id"], stale["id"]);
-    let event = json!({"id":request["id"],"text":"Blue umbrella"});
+    let event = json!({"id":request["id"],"text":"[00:01:02.020 --> 00:01:04.400]  Blue umbrella"});
     rig.after("equicord:voice-transcript", &event.to_string());
-    let node = rig.message_accessory(plugin, channel, message, data);
+    let node = rig.message_accessory(plugin, channel, message, data.clone());
     assert_eq!(node["children"][1]["text"], "Blue umbrella");
+    assert!(node.to_string().contains("Show Timestamps"));
+    let mut toggle = close;
+    toggle["action"] = json!("timestamps");
+    rig.after("equicord:extension-action", &toggle.to_string());
+    let node = rig.message_accessory(plugin, channel, message, data);
+    assert_eq!(node["children"][1]["text"], "[01:02 - 01:04] Blue umbrella");
+    assert!(node.to_string().contains("Hide Timestamps"));
     let button = rig.render_ui(plugin, "deleteModalFiles").unwrap();
     assert_eq!(button["label"], "Delete all cached files (1.50 MB)");
     assert_eq!(button["disabled"], false);

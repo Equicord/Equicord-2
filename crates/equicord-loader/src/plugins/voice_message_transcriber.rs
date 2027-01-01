@@ -289,7 +289,7 @@ fn transcribe(
         .current_dir(&work)
         .arg("-m")
         .arg(path)
-        .args(["-l", language, "-nt", "-np", "-of", "transcript", "-f", "-"]);
+        .args(["-l", language, "-np", "-of", "transcript", "-f", "-"]);
     if request["gpu"] != true {
         whisper.arg("-ng");
     }
@@ -552,5 +552,6 @@ mod tests {
         })
         .unwrap();
         assert!(text.to_lowercase().contains("blue umbrella"), "{text}");
+        assert!(text.starts_with("[00:") && text.contains(" --> "), "{text}");
     }
 }

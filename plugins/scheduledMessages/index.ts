@@ -18,6 +18,7 @@ interface ScheduledItem {
     authorId?: string;
     content: string;
     attachments?: Equicord.SendMessageOptions["uploads"];
+    failedStatus?: number;
     sendAt: number;
     createdAt?: number;
     reactions?: ScheduledReaction[];
@@ -268,8 +269,17 @@ async function sendItem(item: ScheduledItem): Promise<boolean> {
             );
         }
         return true;
-    } catch {
-        if (settings.store.showNotifications) {
+    } catch (error) {
+        const status = (error as { status?: number } | null)?.status;
+        if (status && [400, 403, 404, 413].includes(status)) {
+            const queue = loadQueue();
+            const failed = queue.find(m => m.id === item.id);
+            if (failed) {
+                failed.failedStatus = status;
+                saveQueue(queue);
+            }
+        }
+        if (forCurrentUser(item) && settings.store.showNotifications) {
             showToast?.(`Failed to send scheduled message to ${getChannelLabel(item.channelId)}`, "danger");
         }
         return false;
@@ -289,7 +299,7 @@ async function checkDueMessages(): Promise<void> {
         const due: ScheduledItem[] = [];
 
         for (const item of queue) {
-            if (item.sendAt > now || inFlightIds.has(item.id) || !forCurrentUser(item)) continue;
+            if (item.failedStatus || item.sendAt > now || inFlightIds.has(item.id) || !forCurrentUser(item)) continue;
             const recentCount = (sentTimestamps.get(item.channelId) ?? []).filter(t => now - t < 60_000).length;
             const planned = plannedPerChannel.get(item.channelId) ?? 0;
             if (recentCount + planned >= maxPerMin) continue;
@@ -345,10 +355,17 @@ function openViewScheduledModal(): void {
                         type: "stack", flexGrow: 1, minWidth: 0, gap: 2,
                         children: [
                             { type: "text", text: getChannelLabel(item.channelId), weight: 600 },
-                            { type: "text", text: safeFormatDateTime(item.sendAt) + formatRemaining(item.sendAt), size: 12, color: "muted" },
+                            {
+                                type: "text", size: 12, color: item.failedStatus ? "danger" : "muted",
+                                text: item.failedStatus ? `Send failed (HTTP ${item.failedStatus})` : safeFormatDateTime(item.sendAt) + formatRemaining(item.sendAt),
+                            },
                             { type: "text", text: preview(item, 200) },
                         ],
                     },
+                    ...(item.failedStatus ? [{
+                        type: "button" as const, id: "retry-" + item.id, action: "retry:" + item.id,
+                        label: "Retry", variant: "secondary" as const, size: "small" as const,
+                    }] : []),
                     {
                         type: "button", id: "delete-" + item.id, action: "delete:" + item.id, label: "Delete",
                         size: "small", variant: "danger", disabled: inFlightIds.has(item.id),
@@ -397,6 +414,12 @@ function openViewScheduledModal(): void {
                     ],
                 });
                 return;
+            } else if (action.startsWith("retry:")) {
+                const item = queue.find(m => m.id === action.slice(6));
+                if (!item?.failedStatus || !forCurrentUser(item) || inFlightIds.has(item.id)) return;
+                delete item.failedStatus;
+                saveQueue(queue);
+                void checkDueMessages();
             } else if (action.startsWith("delete:")) {
                 const id = action.slice(7);
                 if (inFlightIds.has(id) || !queue.some(item => item.id === id && forCurrentUser(item))) return;

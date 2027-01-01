@@ -8852,6 +8852,7 @@ fn scheduled_attachments_stay_with_the_sender_and_survive_a_failed_post() {
         Date.now=()=>now;
         equicord.gateway.on("test:tick",({user})=>{viewer=user; now+=600000; tick();});
         equicord.gateway.on("test:save",()=>modal.onAction("schedule"));
+        equicord.gateway.on("test:retry",({id})=>modal.onAction("retry:"+id));
         ((equicord,setInterval,clearInterval) => {
     "#,
             code,
@@ -8862,13 +8863,14 @@ fn scheduled_attachments_stay_with_the_sender_and_survive_a_failed_post() {
                 const posts=equicord.storage.get("posts")??[];
                 equicord.storage.set("posts",[...posts,{url,body}]);
                 if(!posts.length) throw new Error("Unavailable");
+                if(posts.length===2) throw Object.assign(new Error("Rejected"),{status:400});
                 return {body:{id:"123"}};
             }},
             native:{...equicord.native,showToast:text=>equicord.storage.set("toast",text)},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts){
                 modal=opts;
                 equicord.storage.set("view",opts.body);
-                return {native:true,close(){modal=null;}};
+                return {native:true,update:next=>equicord.storage.set("view",next.body),close(){modal=null;}};
             }}}
         },fn=>{tick=fn;return 1;},()=>{});
     "#,
@@ -8909,6 +8911,35 @@ fn scheduled_attachments_stay_with_the_sender_and_survive_a_failed_post() {
         assert_eq!(posts[count - 1]["body"]["attachments"], files);
         assert_eq!(saved["scheduledQueue"].as_array().unwrap().len(), 2 - count);
     }
+    toggle(&mut rig);
+    let mixed = json!({"channelId":"55","content":"caption","uploads":files});
+    assert!(matches!(
+        rig.before("equicord:send", &mixed.to_string()),
+        Some(Verdict::Drop)
+    ));
+    rig.after("test:save", "{}");
+    for _ in 0..2 {
+        rig.after("test:tick", r#"{"user":"100"}"#);
+        rig.pump();
+    }
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["posts"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["posts"][2]["body"]["content"], "caption");
+    assert_eq!(saved["posts"][2]["body"]["attachments"], files);
+    let item = &saved["scheduledQueue"][0];
+    assert_eq!(item["failedStatus"], 400);
+    rig.after(
+        "equicord:extension-context",
+        r#"{"slot":"chat_button","owner":"ScheduledMessages","id":"scheduled-messages-toggle","channelId":"55"}"#,
+    );
+    assert!(rig.storage(plugin)["view"].to_string().contains("retry:"));
+    rig.after("test:retry", &json!({"id":item["id"]}).to_string());
+    rig.after("test:tick", r#"{"user":"100"}"#);
+    rig.pump();
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["posts"].as_array().unwrap().len(), 4);
+    assert_eq!(saved["posts"][3]["body"]["attachments"], files);
+    assert_eq!(saved["scheduledQueue"], json!([]));
     toggle(&mut rig);
     let incomplete = json!({"channelId":"55","content":"caption","uploads":[{"filename":"test.png","id":"0"}]});
     assert!(matches!(

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::{Hook, replace_direct_call};
-use crate::utils::image::Image;
+use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{Cond, Op, Operand, Target};
 
 static BUILDER: AtomicUsize = AtomicUsize::new(0);
@@ -62,9 +62,14 @@ fn locate(image: &Image, user: usize, fields: (usize, usize)) -> Option<(usize, 
                     mode |= size == 1 && offset == fields.1 as i64;
                 }
             }
-            Op::Call(Target::Direct(target)) => {
-                call = match (state.argument(0), state.argument(1)) {
-                    (Value::Stack(out), Value::Stack(_)) => Some((out, i.at, target)),
+            Op::Call(target) => {
+                let target = match target {
+                    Target::Direct(addr) => Some(addr),
+                    Target::Slot(slot) => image.slot(slot, Slots::InCode),
+                    _ => None,
+                };
+                call = match (state.argument(0), state.argument(1), target) {
+                    (Value::Stack(out), Value::Stack(_), Some(target)) => Some((out, i.at, target)),
                     _ => None,
                 };
             }
@@ -165,22 +170,24 @@ pub(super) fn install(image: &Image, user: usize, fields: (usize, usize)) -> Res
 fn no_profile_themes_uses_the_profile_palette() {
     use crate::utils::image::Callees;
 
-    let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let bodies = super::locate_profile_bodies(&image).unwrap();
-    let fields = super::theme_fields(&image, bodies.popout_any).unwrap();
-    let (builder, site, target) = locate(&image, bodies.card_user, fields).unwrap();
-    let popout = super::function_using(&image, b"profile popout shown").unwrap();
-    assert!(
-        image
-            .callees(popout, Callees::CALLS)
-            .into_iter()
-            .any(|child| image.callees(child, Callees::CALLS).contains(&builder))
-    );
-    let mut pins = crate::utils::pins::Pins::open(&image, "no_profile_themes");
-    pins.address("builder", builder);
-    pins.address("call", site);
-    pins.address("palette", target);
-    assert!(locate(&image, bodies.card_user, (fields.0 + 1, fields.1)).is_none());
+    for env in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        let Some((_mem, image)) = crate::utils::image::testing::load(env) else {
+            continue;
+        };
+        let bodies = super::locate_profile_bodies(&image).unwrap();
+        let fields = super::theme_fields(&image, bodies.popout_any).unwrap();
+        let (builder, site, target) = locate(&image, bodies.card_user, fields).unwrap();
+        let popout = super::function_using(&image, b"profile popout shown").unwrap();
+        assert!(
+            image
+                .callees(popout, Callees::CALLS)
+                .into_iter()
+                .any(|child| image.callees(child, Callees::CALLS).contains(&builder))
+        );
+        let mut pins = crate::utils::pins::Pins::open(&image, "no_profile_themes");
+        pins.address("builder", builder);
+        pins.address("call", site);
+        pins.address("palette", target);
+        assert!(locate(&image, bodies.card_user, (fields.0 + 1, fields.1)).is_none());
+    }
 }

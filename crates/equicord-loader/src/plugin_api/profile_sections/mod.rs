@@ -23,7 +23,7 @@ use crate::utils::ops::{Mem, Op, Reg};
 pub(crate) mod leyline;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 mod themes;
 
 static POPOUT_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -924,11 +924,11 @@ fn visible_profile_sections() -> Vec<crate::plugin_api::extensions::ExtensionEnt
         .collect()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 static THEME_FIELDS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 static PROFILE_LIGHT: AtomicUsize = AtomicUsize::new(2);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     use crate::utils::ops::{Operand, Target};
     let roles = function_using(image, b"pb-roles-last-{}-{}").ok()?;
@@ -952,7 +952,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
                         modes.entry(offset).or_insert_with(BTreeSet::new).insert(value);
                     }
                 }
-                Op::Call(Target::Direct(target)) => {
+                Op::Call(Target::Direct(target) | Target::Slot(target)) => {
                     if let Value::Loaded {
                         from: flow::Holder::Argument(1),
                         offset,
@@ -978,7 +978,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     (fields.len() == 1).then_some((rgb, mode))
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(any(test, target_arch = "x86_64"))]
 fn profile_contrast(mode: u8, rgb: u32) -> usize {
     match mode {
         0 => 1,
@@ -1001,7 +1001,7 @@ fn light_profile(user: u64, guild: u64) -> bool {
         1 => return true,
         _ => {}
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     if crate::api::state::hide_profile_theme(user) {
         return crate::api::styles::host_light_mode();
     }
@@ -1963,7 +1963,6 @@ extern "C-unwind" fn popout_detour(out: *mut u8, card: usize, a: usize, b: usize
     // SAFETY: `card` is the card Phoenix is rendering, and the mode offset was located in this body.
     let side_bar = card >= 0x10000 && unsafe { ((card + CARD_MODE.load(Ordering::Relaxed)) as *const u8).read() } == 2;
     SCOPE_SIDE_BAR.store(side_bar, Ordering::Relaxed);
-    #[cfg(windows)]
     if let Some(&(rgb, mode)) = THEME_FIELDS.get()
         && a >= 0x10000
     {
@@ -2080,7 +2079,6 @@ pub fn install(image: &Image) -> String {
     if let Err(err) = crate::patches::better_blocked_users::install_popout(image, bodies.card_user) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }
-    #[cfg(windows)]
     if let Some(fields) = theme_fields(image, bodies.popout_any) {
         let _ = THEME_FIELDS.set(fields);
         if let Err(err) = themes::install(image, bodies.card_user, fields) {

@@ -149,7 +149,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | newPluginsManager | Reads Electron's saved setting pairs, skips the enabled switch and lists required cards last. Includes the sponsor link, immediate opt-out and restart tracking. Cards wrap into two columns when space allows. The loader has no plugin dependency declarations to lock. |
 | noBlockedMessages | Checks overrides for both the author and the user behind a bot reply or interaction. Reads cached and gateway reply references and clears deleted authors. Thread regrouping, keyword unread behavior and deep history remain open. |
 | noMosaic | Uses the same width limits for single attachments and stacked rows. The inlineVideo option is unused. |
-| noProfileThemes | Windows x64 uses the native default palette for other users in profile popouts and modals. Other platforms still need the native palette hook. |
+| noProfileThemes | Windows and Linux x64 use the native default palette for other users in profile popouts and modals. The arm64 palette hook is missing. |
 | noSystemBadge | Suppresses the app and tray unread badge on Windows and Linux x64 and the macOS Dock badge. Windows arm64 and the macOS tray remain uncovered. |
 | notificationTitle | Changes the original message notification title on Windows and Linux x64. Reply text is English only. macOS and Windows arm64 still need the native formatter hook. |
 | onePingPerDM | Windows and Linux x64 throttle only the native notification sound. Desktop alerts and silent messages keep their original behavior. The sound hook is missing on macOS and Windows arm64 |

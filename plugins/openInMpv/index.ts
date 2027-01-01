@@ -71,14 +71,22 @@ function launchInMpv(url: string): void {
 }
 
 function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
-    return (children, { channelId, messageId, attachmentId }) => {
-        if (!channelId || !messageId || !attachmentId) return;
-        const url = videos(MessageStore.getMessage(channelId, messageId), attachmentId).keys().next().value;
+    return (children, { navId, channelId, messageId, attachmentId, emojiId }) => {
+        if (!channelId || !messageId || emojiId) return;
+        const message = MessageStore.getMessage(channelId, messageId);
+        if (!attachmentId) {
+            if (navId !== "image-context" || message?.attachments?.length || message?.embeds?.length !== 1) return;
+            const content = message.content?.trim();
+            if (content && content !== message.embeds[0].url) return;
+        }
+        const url = videos(message, attachmentId).keys().next().value;
         if (!url) return;
         (findGroupChildrenByChildId(groupId, children) ?? children).push({
             id: "open-in-mpv",
             label: "Open in mpv",
-            onClick: () => launchInMpv(url),
+            onClick() {
+                if (videos(MessageStore.getMessage(channelId, messageId), attachmentId).has(url)) launchInMpv(url);
+            },
         });
     };
 }

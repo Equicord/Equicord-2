@@ -22818,6 +22818,48 @@ fn mpv_popover_picks_only_current_discord_videos() {
     rig.after("test:pick", r#""1""#);
     rig.after("test:pick", r#""0""#);
     assert_eq!(rig.storage(name)["urls"], json!([first, second]));
+    let clip = json!({"url":"https://example.org/clip","video":{"url":"https://example.org/movie","proxy_url":second}});
+    for (target, embeds, content, emoji, expected) in [
+        ("image-context", json!([clip, clip]), "", None, false),
+        ("image-context", json!([clip]), "https://example.org/other", None, false),
+        ("image-context", json!([clip]), "", Some("22"), false),
+        ("message", json!([clip]), "", None, false),
+        (
+            "image-context",
+            json!([{"type":"gifv","video":{"url":first}}]),
+            "",
+            None,
+            false,
+        ),
+        (
+            "image-context",
+            json!([{"video":{"url":"https://example.org/movie.mp4"}}]),
+            "",
+            None,
+            false,
+        ),
+        ("image-context", json!([clip]), "https://example.org/clip", None, true),
+    ] {
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({
+                "id":"60","channel_id":"20","content":content,"embeds":embeds
+            })
+            .to_string(),
+        );
+        let menu = json!({
+            "navId":target,"navIds":[target],"channelId":"20","messageId":"60","emojiId":emoji,
+            "children":[[{"id":"copy-native-link","native":0}]]
+        });
+        let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+            panic!("missing menu");
+        };
+        assert_eq!(rows.contains("open-in-mpv"), expected, "{menu} {embeds}");
+    }
+    rig.click("context_menu", name, "open-in-mpv", json!({"target":"image-context"}));
+    state::ingest("MESSAGE_UPDATE", r#"{"id":"60","channel_id":"20","embeds":[]}"#);
+    rig.click("context_menu", name, "open-in-mpv", json!({"target":"image-context"}));
+    assert_eq!(rig.storage(name)["urls"], json!([first, second, second]));
     rig.disable(name);
     state::reset();
 }

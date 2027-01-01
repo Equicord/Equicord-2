@@ -1,5 +1,5 @@
 import { saveBytes } from "@api/Files";
-import { canvas, decode, encodeGif, encodePng, text } from "@api/Images";
+import { canvas, decode, decodeVideo, encodeGif, encodePng, text } from "@api/Images";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
@@ -62,28 +62,42 @@ const settings = definePluginSettings({
     },
 });
 
+async function previewImage(frame: Equicord.ImageFrame, maxWidth: number, maxHeight: number): Promise<Equicord.UiNode> {
+    const scale = Math.min(1, maxWidth / frame.width, maxHeight / frame.height);
+    const width = Math.max(1, Math.round(frame.width * scale)), height = Math.max(1, Math.round(frame.height * scale));
+    const png = await encodePng(await canvas(width, height, [{ image: frame, x: 0, y: 0, width, height }]));
+    let binary = "";
+    for (let i = 0; i < png.length; i += 8192) binary += String.fromCharCode(...png.subarray(i, i + 8192));
+    return { type: "image", src: `data:image/png;base64,${btoa(binary)}`, width, height };
+}
+
 const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, emojiId }) => {
     if (!channelId || !messageId || emojiId) return;
     const original = MessageStore.getMessage(channelId, messageId);
     const message = original?.message_snapshots?.[0]?.message ?? original;
     const attachment = message?.attachments?.find((file: Record<string, string>) =>
         (!attachmentId || file.id === attachmentId) && (file.content_type
-            ? /^image\/(png|jpeg|webp|gif)(?:;|$)/i.test(file.content_type)
+            ? /^(?:image\/(?:png|jpe?g|webp|gif)|video\/(?:mp4|webm|quicktime))(?:;|$)/i.test(file.content_type)
                 || /^video\//i.test(file.content_type) && /\.gif(?:[?#]|$)/i.test(file.proxy_url || file.url)
-            : /\.(png|jpe?g|webp|gif)$/i.test(file.filename || (file.url || file.proxy_url || "").split(/[?#]/, 1)[0])),
+            : /\.(png|jpe?g|webp|gif|mp4|webm|mov|m4v)$/i.test(file.filename || (file.url || file.proxy_url || "").split(/[?#]/, 1)[0])),
     );
     let url = attachment?.proxy_url ?? attachment?.url;
+    let video = /^video\//i.test(attachment?.content_type) || /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(attachment?.filename || url);
     if (!url && !attachmentId) {
         url = message?.content?.match(/\bhttps:\/\/[^\s<>]+?\.gif(?:[?#][^\s<>]*?)?(?=[.,;:!?)\]}"'»]*(?:$|[\s>]))/i)?.[0];
     }
     if (!url && !attachmentId) {
         for (const embed of message?.embeds ?? []) {
             const image = embed.image ?? embed.thumbnail;
-            url = /\.gif(?:[?#]|$)/i.test(embed.url) ? embed.url : image?.proxy_url || image?.proxyURL || image?.url;
+            const still = image?.proxy_url || image?.proxyURL || image?.url;
+            const clip = embed.video?.proxy_url || embed.video?.proxyURL || embed.video?.url;
+            url = [embed.url, still].find(value => /\.gif(?:[?#]|$)/i.test(value)) || clip || still;
+            video = !!clip && url === clip;
             if (url) break;
         }
     }
     if (!url || !/^https:\/\//i.test(url)) return;
+    if (/\.gif(?:[?#]|$)/i.test(url)) video = false;
     children.push({
         id: "vc-gifmaker",
         label: "Make GIF",
@@ -94,9 +108,12 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                     for (const key of ["format", "animated", "width", "height"]) media.searchParams.delete(key);
                 }
                 const response = await fetch(media.href);
-                if (!response.ok) throw new Error("Could not download the image.");
-                const frames = await decode(await response.bytes());
+                if (!response.ok) throw new Error("Could not download the media.");
+                const bytes = await response.bytes();
+                const frames = video ? await decodeVideo(bytes, settings.store.maxWidth, settings.store.maxHeight) : await decode(bytes);
                 const source = frames[0];
+                const preview: Equicord.UiNode = video ? await previewImage(source, 320, 180)
+                    : { type: "image", src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) };
                 const scale = Math.min(1, settings.store.maxWidth / source.width, settings.store.maxHeight / source.height);
                 let width = Math.max(1, Math.round(source.width * scale));
                 let height = Math.max(1, Math.round(source.height * scale));
@@ -132,7 +149,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                         maxHeight: 500,
                         gap: 8,
                         children: [
-                            { type: "image", src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) },
+                            preview,
                             { type: "text", text: "Width" },
                             { type: "input", id: "width", value: String(width), action: "width" },
                             { type: "text", text: "Height" },
@@ -231,12 +248,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                 }
                             }
                             if (action === "preview") {
-                                const scale = Math.min(1, 400 / w, 360 / (h + top));
-                                const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round((h + top) * scale));
-                                const png = await encodePng(await canvas(width, height, [{ image: output[0], x: 0, y: 0, width, height }]));
-                                let binary = "";
-                                for (let i = 0; i < png.length; i += 8192) binary += String.fromCharCode(...png.subarray(i, i + 8192));
-                                openModal({ title: "First Frame", body: { type: "image", src: `data:image/png;base64,${btoa(binary)}`, width, height } });
+                                openModal({ title: "First Frame", body: await previewImage(output[0], 400, 360) });
                             } else if (await saveBytes("export.gif", await encodeGif(output))) modal.close();
                         } catch (error) {
                             showToast?.(String(error), "critical");
@@ -255,7 +267,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
 migratePluginSettings("GifMaker", "gifMaker");
 definePlugin({
     name: "GifMaker",
-    description: "Create and caption GIFs from chat images.",
+    description: "Create and caption GIFs from chat images and videos.",
     tags: ["Emotes", "Media"],
     authors: [EquicordDevs.Leon135, EquicordDevs.benjii],
     settings,

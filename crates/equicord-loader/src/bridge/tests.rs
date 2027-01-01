@@ -296,6 +296,12 @@ fn gif_maker_offers_supported_images_and_respects_the_selected_attachment() {
         ("2", "test.txt", "", false),
         ("5", "no-extension", "image/gif", true),
         ("6", "test.png", "text/plain", false),
+        ("16", "test.webm", "", true),
+        ("17", "test", "video/quicktime", true),
+        ("18", "test.webm", "text/plain", false),
+        ("19", "test", "video/mp4", true),
+        ("20", "test", "video/webm", true),
+        ("21", "test.avi", "video/x-msvideo", false),
     ] {
         crate::api::state::ingest(
             "MESSAGE_CREATE",
@@ -356,7 +362,7 @@ fn gif_maker_offers_supported_images_and_respects_the_selected_attachment() {
         .to_string(),
     );
     menu["messageId"] = json!("9");
-    for (id, offered) in [("10", false), ("11", true), ("999", false)] {
+    for (id, offered) in [("10", true), ("11", true), ("999", false)] {
         menu["attachmentId"] = json!(id);
         let result = rig.before(event, &menu.to_string());
         assert_eq!(
@@ -1092,6 +1098,10 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
             ...equicord,
             images: {
                 decode: async () => [40,70].map(delay => ({width:100,height:100,delay})),
+                decodeVideo: async (bytes, width, height) => {
+                    equicord.storage.set("bounds",[width,height]);
+                    return [30,40,30].map(delay => ({width:100,height:100,delay}));
+                },
                 canvas: async (width,height,layers) => {
                     const mask = layers[1]?.image.data;
                     if (mask) equicord.storage.set("alpha", [mask[3],mask[4*(100*20+24)+3],mask[mask.length-1]]);
@@ -1104,6 +1114,7 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
                 if (options.title === "First Frame") equicord.storage.set("preview",options.body.src);
                 else Promise.resolve().then(async () => {
+                    equicord.storage.set("source",options.body.children[0].src);
                     await options.onAction("mode","speechbubble");
                     await options.onAction("preview");
                     await options.onAction("export");
@@ -1139,6 +1150,29 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     assert_eq!(saved["alpha"], json!([255, 255, 0]));
     assert_eq!(saved["preview"], "data:image/png;base64,AQ==");
     assert_eq!(saved["delays"], json!([40, 70]));
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"3","channel_id":"2","embeds":[{
+            "url":"https://example.invalid/share",
+            "video":{"proxy_url":"https://media.discordapp.net/clip.webm?ex=123&width=28"},
+            "thumbnail":{"url":"https://example.invalid/still.png"}
+        }]}"#,
+    );
+    rig.before(
+        crate::plugin_api::context_menu::PATCH_EVENT,
+        r#"{"navId":"message","navIds":["message"],"channelId":"2","messageId":"3","children":[]}"#,
+    );
+    rig.click(
+        "context_menu",
+        "GifMaker",
+        "vc-gifmaker",
+        json!({"target":"message","channelId":"2","messageId":"3"}),
+    );
+    let video = rig.storage("GifMaker");
+    assert_eq!(video["media"], "https://media.discordapp.net/clip.webm?ex=123");
+    assert_eq!(video["bounds"], json!([1024, 576]));
+    assert_eq!(video["source"], "data:image/png;base64,AQ==");
+    assert_eq!(video["delays"], json!([30, 40, 30]));
     rig.disable("GifMaker");
     crate::api::state::reset();
 }

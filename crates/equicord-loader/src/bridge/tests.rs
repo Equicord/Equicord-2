@@ -7221,6 +7221,24 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
     });
     rig.builtin("KeywordNotify");
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    let inbox = || {
+        let tabs = crate::plugin_api::inbox::tabs().0;
+        let [tab] = tabs.as_slice() else {
+            panic!("expected the Keywords tab")
+        };
+        assert_eq!(tab.meta["label"], "Keywords");
+        let node = &tab.meta["node"];
+        assert_valid_ui_node(node, "KeywordNotify.inbox");
+        node.to_string()
+    };
+    let action = |rig: &mut Rig, action: &str| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"inbox_tab","owner":"KeywordNotify","id":"keywords","action":action}).to_string(),
+        );
+        rig.pump();
+    };
+    assert!(inbox().contains("No matches"));
 
     // Add entry via OptionType.COMPONENT UI actions
     rig.ui_action("KeywordNotify", "keywords", "add", None);
@@ -7253,7 +7271,9 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
     let tree = rig.render_ui("KeywordNotify", "keywords").expect("keywords UI");
     assert_valid_ui_node(&tree, "KeywordNotify.keywords");
     assert!(tree.to_string().contains("Recent Matches (1)"), "{tree}");
-    rig.ui_action("KeywordNotify", "keywords", "jumpLog:k1", None);
+    let page = inbox();
+    assert!(page.contains("Discord PHOENIX is fast") && !page.contains("Keyword Entries"));
+    action(&mut rig, "jumpLog:k1");
     assert_eq!(*JUMP.lock().unwrap(), json!(["c1", null, "k1"]));
 
     for day in (1..=10).rev() {
@@ -7273,16 +7293,20 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
         preview["type"] == "markdown" && preview["text"] == "Phoenix build 10"
     }));
     assert!(!recent.to_string().contains("Phoenix build 01"));
-    rig.ui_action("KeywordNotify", "keywords", "older", None);
+    assert!(inbox().contains("Phoenix build 10"));
+    action(&mut rig, "older");
+    assert!(inbox().contains("Phoenix build 01"));
     let older = rig.render_ui("KeywordNotify", "keywords").unwrap().to_string();
     assert!(older.contains("Phoenix build 01"));
     assert!(!older.contains("Phoenix build 10"));
-    rig.ui_action("KeywordNotify", "keywords", "deleteLog:m1", None);
+    action(&mut rig, "deleteLog:m1");
+    assert!(!inbox().contains("Phoenix build 01"));
     let remaining = rig.render_ui("KeywordNotify", "keywords").unwrap().to_string();
     assert!(remaining.contains("Phoenix build 10"));
     assert!(!remaining.contains("kw-older"));
 
     rig.ui_action("KeywordNotify", "keywords", "clearLog", None);
+    assert!(inbox().contains("No matches"));
     let cleared = rig.render_ui("KeywordNotify", "keywords").expect("cleared UI");
     assert!(!cleared.to_string().contains("Recent Matches"), "{cleared}");
 
@@ -7313,6 +7337,9 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
         json!([{"id":"300"}])
     );
     crate::api::state::reset();
+    assert!(inbox().contains("Phoenix archive"));
+    rig.disable("KeywordNotify");
+    assert!(crate::plugin_api::inbox::tabs().0.is_empty());
     plugins::unregister("KeywordNotify");
 }
 

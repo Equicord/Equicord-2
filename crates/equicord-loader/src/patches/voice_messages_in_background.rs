@@ -20,6 +20,7 @@ struct Layout {
     message: usize,
     playing: usize,
     position: usize,
+    rate: Option<(usize, usize)>,
 }
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
@@ -132,11 +133,45 @@ fn locate(image: &Image) -> Option<Layout> {
     let [site] = <[_; 1]>::try_from(image.callers(render)).ok()?;
     arguments::forwards(image, render, first + 3).ok()?;
     let (_, end) = image.function_bounds(render)?;
+    let key = b"libdiscord.voice_message_playback_rate";
+    let mut readers = functions_referencing(image, key);
+    readers.extend(
+        image
+            .literal_slice_refs(key)
+            .into_iter()
+            .flat_map(|slot| image.lea_refs(slot))
+            .filter_map(|site| image.function_start(site)),
+    );
+    let mut rates = Vec::new();
+    let mut accessor = None;
     let copy = flow::walk_with_output(image, render, end, |ins, state| {
-        if let Some(target) = callee(ins.op)
-            && state.value(output) == Value::Output
-            && matches!(state.argument(first), Value::Stack(_))
-        {
+        let Some(target) = callee(ins.op) else {
+            return ControlFlow::Continue(());
+        };
+        let arg = state.argument(0);
+        if readers.contains(&target) {
+            let source = match arg {
+                Value::Returned(Some(field)) if accessor == Some(field) => {
+                    flow::walk(image, field, field + 16, |ins, state| match ins.op {
+                        Op::Add { .. } => ControlFlow::Continue(()),
+                        Op::Return => ControlFlow::Break(state.value(Reg(0))),
+                        _ => ControlFlow::Break(Value::Unknown),
+                    })
+                    .unwrap_or(Value::Unknown)
+                }
+                value => value,
+            };
+            if let Value::Offset {
+                from: Holder::Argument(0),
+                offset,
+            } = source
+                && let Ok(offset) = usize::try_from(offset)
+            {
+                rates.push((target, offset));
+            }
+        }
+        accessor = (arg == Value::Argument(0)).then_some(target);
+        if state.value(output) == Value::Output && matches!(state.argument(first), Value::Stack(_)) {
             return ControlFlow::Break(target);
         }
         ControlFlow::Continue(())
@@ -195,6 +230,10 @@ fn locate(image: &Image) -> Option<Layout> {
         message: message as usize,
         playing: playing as usize,
         position: position as usize,
+        rate: match rates[..] {
+            [a, b] if a == b && arguments::forwards(image, a.0, 1).is_ok() => Some(a),
+            _ => None,
+        },
     })
 }
 
@@ -264,9 +303,16 @@ extern "C-unwind" fn render(player: *const u8, window: usize, cx: usize) -> Elem
         return result;
     }
     drop(last);
+    let rate = layout.rate.map(|(read, offset)| {
+        // SAFETY: both rate reads borrow the same settings handle from the player and return an f32.
+        unsafe {
+            let read: extern "C-unwind" fn(*const u8) -> f32 = std::mem::transmute(read);
+            read(player.add(offset))
+        }
+    });
     crate::bridge::dispatch_event(
         EVENT,
-        json!({"messageId":id.to_string(),"channelId":channel.to_string(),"playing":playing,"position":position}),
+        json!({"messageId":id.to_string(),"channelId":channel.to_string(),"playing":playing,"position":position,"rate":rate}),
     );
     result
 }
@@ -303,5 +349,8 @@ fn locates_background_voice_player() {
         pins.pin("message_offset", Some(Offset(layout.message)));
         pins.pin("playing_offset", Some(Offset(layout.playing)));
         pins.pin("position_offset", Some(Offset(layout.position)));
+        let (rate, settings) = layout.rate.unwrap_or_else(|| panic!("{variable}: missing voice rate"));
+        pins.address("rate", rate);
+        pins.pin("settings_offset", Some(Offset(settings)));
     }
 }

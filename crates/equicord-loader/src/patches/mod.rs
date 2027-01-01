@@ -80,7 +80,6 @@ pub mod gateway;
 pub mod gif_paste;
 #[cfg(any(test, target_os = "linux"))]
 pub mod global_shortcuts;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod instant_screenshare;
 #[cfg(windows)]
 pub mod krisp;

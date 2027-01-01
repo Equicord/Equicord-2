@@ -433,14 +433,20 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
         };
         crate::plugin_api::badges::full_profile::mouse_input(position, released);
     }
+    let dispatch = || {
+        let result = original(window, event, cx);
+        // SAFETY: dispatch still owns the live Window and App after the event returns.
+        unsafe { super::instant_screenshare::dispatch(window, cx) };
+        result
+    };
     if PASSIVE && !matches!(kind, MOUSE_DOWN | MOUSE_UP) {
         let name = match kind {
             KEY_DOWN => "equicord:keydown",
             KEY_UP => "equicord:keyup",
-            _ => return original(window, event, cx),
+            _ => return dispatch(),
         };
         if !crate::api::gateway::has_after(name) {
-            return original(window, event, cx);
+            return dispatch();
         }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -650,13 +656,7 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
             return crate::components::gpui::release_user_area_drag(window, || original(window, event, cx));
         }
     }
-    let result = original(window, event, cx);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    // SAFETY: dispatch still owns the live Window and App after the event returns.
-    unsafe {
-        super::instant_screenshare::dispatch(window, cx)
-    };
-    result
+    dispatch()
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -277,7 +277,6 @@ fn on_attach() {
         status.push(patches::better_folders::install(host));
         status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::instant_screenshare::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));

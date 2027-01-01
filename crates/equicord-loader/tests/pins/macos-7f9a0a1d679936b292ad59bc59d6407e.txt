@@ -436,6 +436,7 @@ image.typing_location.lea = 0xbd6327c
 image.typing_location.location = 0x1a56dd90
 incoming_call.actions = 0x7a52de0
 incoming_call.key = 0x7a2fe04
+instant_screenshare.open_go_live = 0x3f23790
 limitless_screenshare.can_use_stream_quality = 0xdec29fc
 loading_quotes.selector = 0x6e127f4
 mac_keyboard.dispatch_event = 0xaa02080

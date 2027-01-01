@@ -128,7 +128,8 @@ const settings = definePluginSettings({
             return { type: "card", gap: 8, padding: 10, bordered: true, children };
         },
         onAction: (action, value) => {
-            if (action === "draftText") draftText = value ?? "";
+            if (action === "keepDraft" && value) keepStatus(JSON.parse(value));
+            else if (action === "draftText") draftText = value ?? "";
             else if (action === "draftEmoji") draftEmoji = (value ?? "").trim();
             else if (action === "draftClearAfter" && value) draftClearAfter = value;
             else if (action === "save" && (draftText.trim() || draftEmoji)) {

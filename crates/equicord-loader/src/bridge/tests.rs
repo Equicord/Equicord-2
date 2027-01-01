@@ -13848,6 +13848,14 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     );
     assert!(settings_model::value(key).unwrap().get("Lunch").is_none());
     assert!(settings_model::value(key).unwrap().get("").is_some());
+    let draft = json!({"text":"New status","clearAfter":14_400_000,"emojiInfo":{"name":"wave","id":"123456789012345678","animated":true}});
+    rig.ui_action(plugin, "StatusPresets", "keepDraft", Some(&draft.to_string()));
+    assert_eq!(settings_model::value(key).unwrap()["New status"], draft);
+    assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
+    let moon = json!({"text":"","clearAfter":null,"emojiInfo":{"name":"🌕","id":null,"animated":false}});
+    rig.ui_action(plugin, "StatusPresets", "keepDraft", Some(&moon.to_string()));
+    assert_eq!(settings_model::value(key).unwrap()[""], moon);
+    assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
     settings_model::write_quiet(key, None);
 }
 

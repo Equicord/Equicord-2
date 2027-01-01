@@ -984,6 +984,7 @@ declare namespace Equicord {
         profileBanners?(): Record<string, { banner: string; fetchedAt: number; }>;
         listPluginSettings?(): Record<string, string[]>;
         openEquicordSettings?(title: string): boolean;
+        openAccountStanding?(): boolean;
         openSettingsFolder?(): void;
         checkForUpdates?(): void;
         getDebugInfo?(): {

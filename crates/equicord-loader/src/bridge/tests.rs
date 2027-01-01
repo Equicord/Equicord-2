@@ -25503,6 +25503,52 @@ fn declutter_updates_boost_and_account_rows_independently() {
 }
 
 #[test]
+fn equi_tweaks_opens_account_standing_before_falling_back_to_the_summary() {
+    let mut rig = Rig::new();
+    let plugin = "EquiTweaks";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name EquiTweaks\n"))
+        .unwrap();
+    settings_model::set("plugins.EquiTweaks.enabled", true);
+    settings_model::set("plugins.EquiTweaks.accountStandingButton", true);
+    rig.load(
+        plugin,
+        &[
+            "let opens = 0, requests = 0; ((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord,
+            native:{...equicord.native,openAccountStanding() {
+                equicord.storage.set("opens", ++opens);
+                return opens === 1;
+            }},
+            RestAPI:{...equicord.RestAPI,get:async () => {
+                equicord.storage.set("requests", ++requests);
+                return {body:{account_standing:{state:100}}};
+            }},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,alert(title) {
+                equicord.storage.set("summary", title);
+            }}}
+        });
+        "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    rig.after("equicord:render-header-bar", "{}");
+    rig.click("header_bar", plugin, plugin, json!({}));
+    assert_eq!(rig.storage(plugin)["opens"], 1);
+    assert_eq!(rig.storage(plugin)["requests"], 1);
+    assert!(rig.storage(plugin)["summary"].is_null());
+    rig.click("header_bar", plugin, plugin, json!({}));
+    assert_eq!(rig.storage(plugin)["requests"], 2);
+    assert_eq!(rig.storage(plugin)["summary"], "Account Standing");
+    rig.disable(plugin);
+    settings_model::set("plugins.EquiTweaks.accountStandingButton", false);
+}
+
+#[test]
 fn equi_tweaks_types_only_while_the_gif_picker_is_open_in_the_original_channel() {
     use crate::plugin_api::surface_classes;
 

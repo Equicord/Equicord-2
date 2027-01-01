@@ -1,8 +1,6 @@
 use std::cell::Cell;
 use std::ffi::c_void;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::locate::functions_referencing;
@@ -19,7 +17,6 @@ static PLATFORM_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static DISPATCH_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 const MOUSE_DOWN: u32 = 10;
@@ -415,7 +412,7 @@ fn text_focus_offset(image: &Image) -> Result<usize, String> {
 
 type DispatchEvent = extern "Rust" fn(*mut c_void, *const u8, *mut c_void) -> (bool, bool);
 
-extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
+extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
     window: *mut c_void,
     event: *const u8,
     cx: *mut c_void,
@@ -436,7 +433,7 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         };
         crate::plugin_api::badges::full_profile::mouse_input(position, released);
     }
-    if KEYBOARD_ONLY {
+    if PASSIVE && !matches!(kind, MOUSE_DOWN | MOUSE_UP) {
         let name = match kind {
             KEY_DOWN => "equicord:keydown",
             KEY_UP => "equicord:keyup",
@@ -565,7 +562,7 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
                 data["code"] = code.into();
             }
             let data = data.to_string();
-            if KEYBOARD_ONLY
+            if PASSIVE
                 && !(key.eq_ignore_ascii_case("f1") && settings_model::get_or("plugins.NoF1.enabled", false))
             {
                 gateway::emit("equicord:keydown", &data);
@@ -597,12 +594,10 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         };
         crate::api::gateway::emit("equicord:wheel", &data.to_string());
     }
-    #[cfg(target_arch = "x86_64")]
     // SAFETY: a mouse_down or mouse_up keeps its button at BUTTON.
     let mouse_button = matches!(kind, MOUSE_DOWN | MOUSE_UP).then(|| unsafe { event.add(BUTTON).read() });
     #[cfg(target_arch = "x86_64")]
-    let _dispatch = MouseDispatch::new(mouse_button == Some(MIDDLE), kind == MOUSE_UP);
-    #[cfg(target_arch = "x86_64")]
+    let _dispatch = (!PASSIVE).then(|| MouseDispatch::new(mouse_button == Some(MIDDLE), kind == MOUSE_UP));
     if let Some(button) = mouse_button {
         use crate::api::gateway::{self, Verdict};
 
@@ -615,7 +610,7 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         } else {
             let held = HELD_BUTTONS.fetch_and(!bit, Ordering::AcqRel) & !bit;
             let aux = button != 2;
-            let listens = |event: &str| gateway::has_before(event) || gateway::has_after(event);
+            let listens = |event: &str| gateway::has_after(event) || !PASSIVE && gateway::has_before(event);
             if listens("equicord:mouseup") || aux && listens("equicord:auxclick") {
                 // SAFETY: a mouse_up keeps its window position in logical pixels at 0x08, its click count at 0x10
                 // and its modifiers right after the button.
@@ -632,11 +627,14 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
                     })
                     .to_string()
                 };
-                let mut prevented = matches!(gateway::local("equicord:mouseup", data.clone()), Some(Verdict::Drop));
-                gateway::emit("equicord:mouseup", &data);
+                let emit = |event: &str| {
+                    let prevented = !PASSIVE && matches!(gateway::local(event, data.clone()), Some(Verdict::Drop));
+                    gateway::emit(event, &data);
+                    prevented
+                };
+                let mut prevented = emit("equicord:mouseup");
                 if aux {
-                    prevented |= matches!(gateway::local("equicord:auxclick", data.clone()), Some(Verdict::Drop));
-                    gateway::emit("equicord:auxclick", &data);
+                    prevented |= emit("equicord:auxclick");
                 }
                 if prevented {
                     return (false, true);
@@ -919,6 +917,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passive_dispatch_reports_mouse_releases_without_preventing_them() {
+        use crate::api::gateway::{self, Owner, Verdict};
+        use std::ptr::null_mut;
+
+        extern "Rust" fn original(_: *mut c_void, _: *const u8, _: *mut c_void) -> (bool, bool) {
+            (true, false)
+        }
+
+        let owner = Owner::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        let before = gateway::before(owner, "equicord:mouseup", |_, _| Verdict::Drop);
+        let after = gateway::after(owner, "equicord:mouseup", move |_, data| {
+            send.send(data.to_owned()).unwrap()
+        });
+        let previous = DISPATCH_EVENT_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let mut event = [0_u32; 18];
+        event[2] = 37.5f32.to_bits();
+        event[3] = 82f32.to_bits();
+        event[4] = 1;
+        let mut results = Vec::new();
+        for (kind, button) in [(MOUSE_DOWN, RIGHT), (MOUSE_DOWN, 2), (MOUSE_UP, 2), (MOUSE_UP, RIGHT)] {
+            event[0] = kind;
+            event[6] = u32::from_ne_bytes([button, 0, 0, 1]);
+            results.push(dispatch_event_detour::<true>(
+                null_mut(),
+                event.as_ptr().cast(),
+                null_mut(),
+            ));
+        }
+        DISPATCH_EVENT_TRAMP.store(previous, Ordering::Release);
+        gateway::remove(before);
+        gateway::remove(after);
+        let releases: Vec<serde_json::Value> = receive
+            .try_iter()
+            .map(|data| serde_json::from_str(&data).unwrap())
+            .collect();
+        assert_eq!(results, [(true, false); 4]);
+        assert_eq!(releases.len(), 2);
+        assert_eq!(
+            releases[0],
+            serde_json::json!({
+                "button": 0, "buttons": 2, "clientX": 37.5, "clientY": 82.0, "detail": 1,
+                "ctrl": false, "alt": false, "shift": true, "meta": false
+            })
+        );
+        assert_eq!(releases[1]["button"], 2);
+        assert_eq!(releases[1]["buttons"], 0);
+    }
+
+    #[test]
     fn appkit_keyboard_distinguishes_right_modifiers_and_keypad_events() {
         use serde_json::json;
         for (left, right, flag) in [
@@ -1026,6 +1074,29 @@ mod tests {
         };
         let entry = passive_keyboard_entry(&image).unwrap();
         crate::utils::pins::Pins::open(&image, "mac_keyboard").address("dispatch_event", entry);
+        if image.arm64 {
+            use crate::utils::arm64::{self, Ins};
+            let (_, end) = image.function_bounds(entry).unwrap();
+            let code = (entry..end)
+                .step_by(4)
+                .map(|at| arm64::decode(crate::patches::locate::read_u32(&image, at).unwrap(), at));
+            let input = code
+                .clone()
+                .take(24)
+                .find_map(|ins| match ins {
+                    Ins::MovReg { rd, rm: 1 } if (19..=28).contains(&rd) => Some(rd),
+                    _ => None,
+                })
+                .unwrap();
+            for (offset, size) in [(8, 8), (16, 8), (BUTTON, 1), (BUTTON + 1, 4)] {
+                assert!(
+                    code.clone()
+                        .any(|ins| matches!(ins, Ins::Load { rn, offset: at, size: width, .. }
+                        if rn == input && at == offset as i64 && width == size)),
+                    "missing mouse field at {offset}"
+                );
+            }
+        }
     }
 
     #[test]

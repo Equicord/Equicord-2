@@ -349,7 +349,6 @@ fn on_attach() {
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::voice_messages_in_background::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whos_watching::install(host));

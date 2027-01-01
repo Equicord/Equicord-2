@@ -869,6 +869,7 @@ declare namespace Equicord {
         emojiForShortcode?(name: string): string | undefined;
         shortcodeForEmoji?(emoji: string): string | undefined;
         searchEmoji?(query: string): string[];
+        emojiCategory?(index: number): string[];
         nativePollCounts?(): boolean;
         setMutualServerDetails?(userId: string | null, details?: Record<string, string>): boolean;
         /** Opens your profile popout above `trigger`, your server profile when a guild is given. */

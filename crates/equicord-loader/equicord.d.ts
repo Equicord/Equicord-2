@@ -1648,6 +1648,7 @@ declare const equicord: {
         /** Buttons in the native composer action row. */
         readonly chatBox: Equicord.UiSlotRegistry;
         readonly chatPanel: Equicord.UiSlotRegistry;
+        readonly addFriend: Equicord.UiSlotRegistry;
         readonly expressionPicker: Equicord.UiSlotRegistry;
         readonly gifPicker: Equicord.UiSlotRegistry;
         /** @deprecated Use chatBox. */

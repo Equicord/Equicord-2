@@ -7,6 +7,7 @@
 //! a horizontal `flex` row and prepends Phoenix's own toolbar buttons whose
 //! clicks dispatch `equicord:extension-click`.
 
+mod add_friend;
 pub mod registry;
 pub mod title_bar;
 
@@ -747,8 +748,11 @@ pub fn install(image: &Image) -> String {
     let friends = friends
         .err()
         .map_or_else(|| "Friends toolbar".to_owned(), |err| format!("Friends toolbar: {err}"));
+    let form = add_friend::install(image)
+        .err()
+        .map_or_else(|| "Add Friend form".to_owned(), |err| format!("Add Friend form: {err}"));
     format!(
-        "header_bar: hooked channel header toolbar at {:#x}{toolbar}, {friends}",
+        "header_bar: hooked channel header toolbar at {:#x}{toolbar}, {friends}, {form}",
         target - image.base
     )
 }

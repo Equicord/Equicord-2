@@ -3,6 +3,8 @@
 # First written at unix time 1797932599.
 account_panel_server_profile.handler = 0x11efd32c
 account_panel_server_profile.toggle_tag = 24
+add_friend.form = 0xce2979f
+add_friend.into_any = 0x167605d0
 advanced_permissions.advanced_header = 0x102df714
 advanced_permissions.advanced_page = 0xc998d61
 advanced_permissions.append_child = 0x101c38ef

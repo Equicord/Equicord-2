@@ -1675,6 +1675,7 @@
                         children: menuItems(item.children).map(child => encodeItem(child, false)),
                     } : {}),
                     ...(typeof item.icon === "string" ? { icon: item.icon } : {}),
+                    ...(slot === "window_menu" && root && item.editRole ? { editRole: item.editRole } : {}),
                     ...(item.danger ? { danger: true } : {}),
                     ...(typeof item.checked === "boolean" ? { checked: item.checked } : {}),
                     ...(item.disabled ? { disabled: true } : {}),

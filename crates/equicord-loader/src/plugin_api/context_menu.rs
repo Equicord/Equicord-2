@@ -2634,6 +2634,28 @@ const OUTSIDE_CODE_CALLS: Callees = Callees {
 static ROLE_CALLBACKS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 static EDIT_ROLE_CALLBACK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+pub(super) fn role_editor(target: &serde_json::Value) -> Option<impl FnOnce()> {
+    let guild = target["guildId"].as_str()?.parse().ok()?;
+    let role = target["roleId"].as_str()?.parse().ok()?;
+    if !extensions::is_snowflake(guild) || !extensions::is_snowflake(role) {
+        return None;
+    }
+    let &vtable = EDIT_ROLE_CALLBACK.get()?;
+    Some(move || {
+        let window = gpui::CLICK_WINDOW.get();
+        let app = gpui::click_app();
+        if window.is_null() || app.is_null() {
+            return;
+        }
+        // SAFETY: locate_edit_role_callback verifies the Fn slot and both captures. The click owns Window and App until it returns.
+        unsafe {
+            let call: extern "C-unwind" fn(&[u64; 2], *mut c_void, *mut c_void) =
+                std::mem::transmute((vtable as *const usize).add(5).read());
+            call(&[guild, role], window, app);
+        }
+    })
+}
+
 fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, String> {
     use crate::patches::locate::functions_referencing;
 

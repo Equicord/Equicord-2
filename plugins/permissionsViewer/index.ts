@@ -3,9 +3,9 @@ import { addGatewayListener, sendGatewayPayload } from "@api/Gateway";
 import { addProfileSection } from "@api/ProfileSections";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
-import { Devs } from "@utils/constants";
+import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal, showAlert } from "@utils/modal";
 import { formatRoleColor, getRoleMemberIds, viewRoleIcon } from "@utils/roleContext";
 import definePlugin, { OptionType } from "@utils/types";
@@ -285,6 +285,10 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
                 if (!id) return;
                 const { role } = entry;
                 const items: Equicord.UiMenuItem[] = [];
+                if (role && PermissionStore.can(PermissionsBits.MANAGE_ROLES, GuildStore.getGuild(guildId))) items.push({
+                    id: `vc-edit-role:${guildId}:${id}`, label: "Edit Role", icon: "icons/Pencil.svg",
+                    editRole: { guildId, roleId: id },
+                });
                 const color = role && formatRoleColor(role);
                 if (color && copyToClipboard) items.push({
                     id: "vc-copy-role-color", label: "Copy Role Color", icon: "icons/PaintPalette.svg",

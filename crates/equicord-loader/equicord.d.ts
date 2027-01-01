@@ -1285,6 +1285,7 @@ declare namespace Equicord {
         id: string;
         label: string;
         children?: UiMenuItem[];
+        editRole?: { guildId: string; roleId: string; };
         icon?: string;
         danger?: boolean;
         /** Makes it a checkbox item. Clicking one keeps the menu open. */

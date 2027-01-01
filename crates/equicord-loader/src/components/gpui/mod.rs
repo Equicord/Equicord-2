@@ -335,9 +335,11 @@ unsafe extern "C-unwind" fn on_button_for(
     struct ClickAppGuard;
     impl Drop for ClickAppGuard {
         fn drop(&mut self) {
+            CLICK_WINDOW.set(std::ptr::null_mut());
             CLICK_APP.store(0, Ordering::Relaxed);
         }
     }
+    CLICK_WINDOW.set(_window);
     CLICK_APP.store(app as usize, Ordering::Relaxed);
     let _guard = ClickAppGuard;
     // SAFETY: our GPUI closure captures a click handler and the text it is called with, which lives as long as the
@@ -386,6 +388,7 @@ const HOVER_TINT: [f32; 4] = [0.0, 0.0, 1.0, 0.10];
 static ICON_SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
+    pub(crate) static CLICK_WINDOW: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static IMAGE_APP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 static DIV_VTABLE: AtomicUsize = AtomicUsize::new(0);

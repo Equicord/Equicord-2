@@ -37640,6 +37640,26 @@ fn permission_rows_copy_the_clicked_role_or_member_id() {
         rows[1]["children"][1],
         json!({"type":"user_mention","userId":"12","name":"Mod Ada"})
     );
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"1","username":"test"},"guilds":[{"id":"123456789012345678","owner_id":"1","roles":[{"id":"234567890123456789","name":"Staff","position":1,"permissions":"8"}]}]}"#,
+    );
+    let guild = "123456789012345678";
+    let menu = json!({"navId":"guild-context","navIds":["guild-context"],"guildId":guild,"children":[[{"id":"privacy","native":0}]]});
+    rig.before("equicord:context-menu-patch", &menu.to_string());
+    rig.click(
+        "context_menu",
+        "PermissionsViewer",
+        "perm-viewer-permissions",
+        json!({"target":"guild-context","guildId":guild}),
+    );
+    rig.pump();
+    let menu = visible_for_slot("window_menu").pop().unwrap();
+    assert_eq!(
+        menu.meta["menu"][0]["editRole"],
+        json!({"guildId":guild,"roleId":"234567890123456789"})
+    );
+    assert_eq!(menu.meta["menu"][0]["label"], "Edit Role");
     rig.disable("PermissionsViewer");
     state::reset();
 }

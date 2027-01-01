@@ -89,7 +89,11 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
         } else {
             item_mark(g, item)
         };
-        let row = if item["disabled"].as_bool() == Some(true) {
+        let row = if item["disabled"].as_bool() == Some(true)
+            || item
+                .get("editRole")
+                .is_some_and(|target| super::context_menu::role_editor(target).is_none())
+        {
             rows.push(None);
             g.disabled_menu_row(label, mark)
         } else if let Some(id) = row_id(index) {
@@ -373,6 +377,15 @@ fn on_item(row: &'static str) {
         && item["children"].as_array().is_some_and(|rows| !rows.is_empty())
     {
         extensions::update(owner, slot, target, id, json!({ "submenu": item_id, "popout": null }));
+        return;
+    }
+    if slot == "window_menu"
+        && let Some(role) = item.get("editRole")
+    {
+        if let Some(edit) = super::context_menu::role_editor(role) {
+            extensions::update(owner, slot, target, id, json!({"menu":null,"submenu":null}));
+            edit();
+        }
         return;
     }
     if slot == "window_menu" && owner.is_empty() && id == GIF_MENU {

@@ -108,6 +108,7 @@ fn render(source: &str, color: u32, format: &str) -> Result<Vec<u8>, Box<dyn std
         "jpeg" => ImageFormat::Jpeg,
         "webp" => ImageFormat::WebP,
         "gif" => ImageFormat::Gif,
+        "avif" => ImageFormat::Avif,
         _ => return Err("Unsupported icon format.".into()),
     };
     let resolvers = usvg::Resolvers {
@@ -119,16 +120,63 @@ fn render(source: &str, color: u32, format: &str) -> Result<Vec<u8>, Box<dyn std
     let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)?;
     let mut pixels = tiny_skia::Pixmap::new(32, 32).ok_or("Cannot allocate icon pixels.")?;
     resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());
-    let image = if kind == ImageFormat::Jpeg {
-        let black = RgbaImage::from_raw(32, 32, pixels.take()).ok_or("Invalid icon size.")?;
-        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(black).into_rgb8())
-    } else {
-        DynamicImage::ImageRgba8(RgbaImage::from_fn(32, 32, |x, y| {
-            let pixel = pixels.pixels()[(y * 32 + x) as usize].demultiply();
-            image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
-        }))
+    let image = RgbaImage::from_fn(32, 32, |x, y| {
+        let pixel = pixels.pixels()[(y * 32 + x) as usize].demultiply();
+        image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
+    });
+    let opaque = || {
+        let [r, g, b, _] = color.to_be_bytes();
+        let bg = if r.max(g).max(b) < 128 { 255 } else { 0 };
+        let mut canvas = RgbaImage::from_pixel(32, 32, image::Rgba([bg, bg, bg, 255]));
+        image::imageops::overlay(&mut canvas, &image, 0, 0);
+        canvas
     };
     let mut bytes = Vec::new();
+    if kind == ImageFormat::Avif {
+        use crate::utils::process::{run, temporary_file};
+        use std::io::{Read, Write};
+        use std::process::Command;
+
+        let ffmpeg = crate::utils::find_ffmpeg().ok_or("Add FFmpeg to PATH to export AVIF.")?;
+        for alpha in [true, false] {
+            let mut input = temporary_file()?;
+            let mut encoder = Command::new(&ffmpeg);
+            encoder.args([
+                "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "32x32", "-i", "pipe:0",
+            ]);
+            if alpha {
+                input.write_all(image.as_raw())?;
+                encoder.args([
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:v",
+                    "-filter:v:1",
+                    "alphaextract",
+                    "-c:v",
+                    "libaom-av1",
+                    "-still-picture",
+                    "1",
+                ]);
+            } else {
+                input.write_all(opaque().as_raw())?;
+            }
+            encoder.args(["-frames:v", "1", "-f", "avif", "-fd", "1", "fd:"]);
+            if let Ok(mut output) = run(&mut encoder, input, 10) {
+                output.read_to_end(&mut bytes)?;
+                if bytes.get(4..12) == Some(b"ftypavif") {
+                    return Ok(bytes);
+                }
+                bytes.clear();
+            }
+        }
+        return Err("FFmpeg could not encode an AVIF icon.".into());
+    }
+    let image = if kind == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(opaque()).into_rgb8())
+    } else {
+        DynamicImage::ImageRgba8(image)
+    };
     image.write_to(&mut std::io::Cursor::new(&mut bytes), kind)?;
     Ok(bytes)
 }
@@ -170,6 +218,19 @@ mod tests {
         );
         assert!(render(source, 0, "zip").is_err());
         assert!(encode("not-an-icon", 0, "png").is_err());
+    }
+
+    #[test]
+    fn avif_icons_use_a_seekable_output() {
+        if crate::utils::find_ffmpeg().is_none() {
+            return;
+        }
+        let source =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="8"/></svg>"#;
+        let bytes = render(source, 0xff0033ff, "avif").unwrap();
+        assert_eq!(&bytes[4..12], b"ftypavif");
+        let dimensions = bytes.windows(4).position(|s| s == b"ispe").unwrap();
+        assert_eq!(&bytes[dimensions + 8..dimensions + 16], &[0, 0, 0, 32, 0, 0, 0, 32]);
     }
 
     #[test]

@@ -1965,7 +1965,7 @@ declare const equicord: {
             flipY?: boolean;
             smooth?: boolean;
         }[]): Promise<Equicord.ImageFrame>;
-        exportIcon(path: string, color: number, format: "svg" | "png" | "jpeg" | "webp" | "gif"): Promise<Uint8Array>;
+        exportIcon(path: string, color: number, format: "svg" | "png" | "jpeg" | "webp" | "gif" | "avif"): Promise<Uint8Array>;
         encodePng(image: Equicord.ImageFrame): Promise<Uint8Array>;
         encodeGif(frames: Equicord.ImageFrame[]): Promise<Uint8Array>;
     };

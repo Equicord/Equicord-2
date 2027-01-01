@@ -8,7 +8,7 @@ import { openModal } from "@utils/modal";
 import { searchIconSource, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const formats = ["png", "svg", "jpeg", "webp", "gif"] as const;
+const formats = ["png", "svg", "jpeg", "webp", "gif", "avif"] as const;
 
 let search = "";
 let bySource = false;

@@ -452,14 +452,6 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 type: "button", id: `${label}-${review.id}`, label, action: `${label}:${review.id}`,
                 size: "small", variant: label === "Delete" ? "danger" : "secondary",
             }));
-            if (pending?.review === review) {
-                controls.length = 0;
-                controls.push(
-                    { type: "text", text: pending.action === "Block" ? "Prevent future reviews on your profile?" : `${pending.action}?`, size: 12 },
-                    { type: "button", id: "cancel", action: "cancel", label: "Cancel", size: "small", variant: "secondary" },
-                    { type: "button", id: "confirm", action: "confirm", label: pending.action, size: "small", variant: "danger" },
-                );
-            }
             const collapsed = review.comment?.length > 200 && !expanded.has(review.id);
             const children: Equicord.UiNode[] = [
                 {
@@ -533,12 +525,13 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 { type: "stack", borderTop: true, paddingY: 10, gap: 8, children: footer },
             ],
         };
-        if (modal) modal.update({ title, body });
+        if (modal) modal.update({ title, size: "lg", body, footer: [] });
         else modal = openModal({ title, size: "lg", body, onAction, onClose() { closed = true; } });
     }
 
     async function onAction(action: string, value?: string) {
         if (!running || closed || viewer !== currentUserId()) return;
+        if (pending && action !== "cancel" && action !== "confirm") return;
         if (action === "draft") {
             draft = value ?? "";
             return;
@@ -622,7 +615,18 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 if (author && actions(review).includes(direction)) {
                     if (!getToken()) throw new Error("Authorize ReviewDB in the plugin settings first.");
                     pending = { review, action: direction };
-                    render();
+                    const name = review.sender?.username || author;
+                    const text = direction === "Block"
+                        ? `Block ${name} from leaving reviews on your profile? You can unblock them in ReviewDB settings.`
+                        : `${direction} the review by ${name}?`;
+                    modal?.update({
+                        title: direction === "Block" ? "Block user" : `${direction} review`,
+                        size: "sm", body: { type: "text", text },
+                        footer: [
+                            { label: "Cancel", variant: "secondary", action: "cancel" },
+                            { label: direction, variant: "danger", action: "confirm" },
+                        ],
+                    });
                     return;
                 }
                 if (!["up", "down"].includes(direction)) return;

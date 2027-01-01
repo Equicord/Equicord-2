@@ -34191,13 +34191,17 @@ fn reviewdb_checks_moderation_actions_and_unblocks_from_settings() {
                         await options.onAction("20");
                         return;
                     }
-                    for (const action of ["Delete:3","confirm","Report:4","confirm","Report:1","cancel","confirm","Report:1","confirm",
+                    await options.onAction("draft", "unfinished");
+                    for (const action of ["Delete:3","confirm","Report:4","confirm","Report:1","Delete:2","cancel","confirm","Report:1","confirm",
                         "Delete:4","confirm","Block:1","confirm","Delete:2"]) await options.onAction(action);
                     viewer = "99";
                     await options.onAction("confirm");
                     viewer = "10";
                 });
-                return {update: ({body}) => equicord.storage.set(name+"Updated",body)};
+                return {update: ({body,footer}) => {
+                    if (footer?.length) equicord.storage.set(footer[1].label, {body,footer});
+                    else equicord.storage.set(name+"Updated",body);
+                }};
             }}}
         }, async (url,options = {}) => {
             const path = String(url).split("/reviewdb")[1].split("?")[0];
@@ -34233,10 +34237,17 @@ fn reviewdb_checks_moderation_actions_and_unblocks_from_settings() {
             ["PATCH","/blocks",{"action":"block","discordId":"20"}]
         ])
     );
+    for action in ["Report", "Block", "Delete"] {
+        assert_eq!(saved[action]["footer"][0]["action"], "cancel");
+        assert_eq!(saved[action]["footer"][1]["action"], "confirm");
+        assert_eq!(saved[action]["body"]["type"], "text");
+    }
+    assert!(saved["Block"]["body"]["text"].as_str().unwrap().contains("Other"));
     let updated = saved["reviewsUpdated"].to_string();
     assert!(
         updated.contains("remaining")
-            && updated.contains("confirm")
+            && updated.contains("unfinished")
+            && !updated.contains("confirm")
             && !updated.contains("other")
             && !updated.contains("mine")
     );

@@ -362,7 +362,9 @@ fn js_patch_menu(
             if is_separator(entry) {
                 groups.push(Vec::new());
             } else if let Some(group) = groups.last_mut() {
-                group.push(json!({ "id": child.id, "label": child.label, "native": index }));
+                group.push(json!({
+                    "id": child.id, "label": child.label, "native": index, "canAddSubmenu": entry.can_add_submenu()
+                }));
             }
         }
         let mut navs = vec![target];
@@ -450,6 +452,14 @@ fn js_patch_menu(
                             .write_unaligned(gpui::menu_label::label(text, row));
                     }
                 }
+                if entry.can_add_submenu()
+                    && row["children"].as_array().is_some_and(|rows| !rows.is_empty())
+                    && let (Some(owner), Some(id)) = (row["owner"].as_str(), row["id"].as_str())
+                {
+                    let shift = SUBMENU_ITEM_OFFSET - ITEM_OFFSET;
+                    entry.0.copy_within(8..ENTRY_LIMIT - shift, 8 + shift);
+                    entry.write_submenu_callback(submenu_callback_for(target, owner, id, "", 0));
+                }
                 rows.push(entry);
                 continue;
             }
@@ -495,6 +505,19 @@ struct RawVecMenuEntry {
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 struct MenuEntry([u8; ENTRY_LIMIT]);
+
+impl MenuEntry {
+    fn can_add_submenu(&self) -> bool {
+        self.0[..8] == 2u64.to_ne_bytes()
+            && (self.0[8..16] == 0u64.to_ne_bytes() || self.0[8..16] == 1u64.to_ne_bytes())
+    }
+
+    fn write_submenu_callback(&mut self, callback: *const RcSubmenuCallback) {
+        self.0[..8].copy_from_slice(&1u64.to_ne_bytes());
+        self.0[8..16].copy_from_slice(&(callback as usize).to_ne_bytes());
+        self.0[16..24].copy_from_slice(&(std::ptr::addr_of!(SUBMENU_CALLBACK_VTABLE) as usize).to_ne_bytes());
+    }
+}
 
 unsafe extern "C" fn noop_drop(_: *mut c_void) {}
 
@@ -1331,12 +1354,8 @@ unsafe fn build_submenu_entry(
     label: &str,
     meta: &serde_json::Value,
 ) -> MenuEntry {
-    let sub_ptr = submenu_callback_for(cb_target, owner, id, path, depth);
     let mut entry = MenuEntry([0u8; ENTRY_LIMIT]);
-    entry.0[0..8].copy_from_slice(&1u64.to_le_bytes()); // MenuEntry::Submenu (disc=1: App-only Fn(&mut App) -> Vec<MenuEntry>; disc=0 re-enters Workspace::update!)
-    entry.0[8..16].copy_from_slice(&(sub_ptr as usize as u64).to_le_bytes());
-    entry.0[16..24]
-        .copy_from_slice(&(&SUBMENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64).to_le_bytes());
+    entry.write_submenu_callback(submenu_callback_for(cb_target, owner, id, path, depth));
     let action = if path.is_empty() {
         id
     } else {
@@ -5292,6 +5311,10 @@ mod tests {
             }
             let mut groups = data["children"].take();
             groups[0][0]["label"] = json!("Answer");
+            if groups[0][0]["canAddSubmenu"] == true {
+                groups[0][0]["owner"] = json!("test");
+                groups[0][0]["children"] = json!([{ "id": "more", "label": "More" }]);
+            }
             data["children"] = json!([[groups[1][1]], [groups[0][0], { "native": 99 }]]);
             Verdict::Replace(data.to_string())
         });
@@ -5303,6 +5326,9 @@ mod tests {
             separator_entry(),
             row("delete"),
         ];
+        let mut callback = [0x57; 24];
+        callback[..8].copy_from_slice(&1u64.to_ne_bytes());
+        entries[0].0[8..32].copy_from_slice(&callback);
         let ctx = extensions::LiveUiContext::default();
         assert!(js_patch_menu(
             "ts-test-menu",
@@ -5312,6 +5338,9 @@ mod tests {
         ));
         assert_eq!(ids(&entries), ["copy-id", "-", "reply"]);
         assert_eq!(MenuChild::read(entries[2]).label.as_deref(), Some("Answer"));
+        assert_eq!(entries[2].0[..8], 1u64.to_ne_bytes());
+        assert_eq!(entries[2].0[24..48], callback);
+        let submenu = entries[2];
         assert!(js_patch_menu(
             "ts-test-menu",
             &mut entries,
@@ -5319,7 +5348,7 @@ mod tests {
             &MenuDetails::default()
         ));
         assert_eq!(ids(&entries), ["copy-id", "-", "reply"]);
-        assert_eq!(MenuChild::read(entries[2]).label.as_deref(), Some("Answer"));
+        assert_eq!(entries[2].0, submenu.0);
         gateway::remove(handler);
     }
 

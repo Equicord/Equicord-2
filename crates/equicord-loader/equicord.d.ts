@@ -281,9 +281,10 @@ declare namespace Equicord {
         userId?: string;
     }
 
-    /** A row as a patch sees it. Rows already in the menu carry `native`, they can be moved or removed but not changed. */
+    /** Rows with `canAddSubmenu` keep their native click when a patch sets `children`. */
     interface ContextMenuRow extends ContextMenuChildItem {
         readonly native?: number;
+        readonly canAddSubmenu?: boolean;
     }
 
     /** The menu's rows in groups, a separator between each group. Push a group, or a row into a group, to add one. */

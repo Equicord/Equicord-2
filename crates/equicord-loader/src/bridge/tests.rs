@@ -37129,6 +37129,7 @@ fn a_context_menu_patch_moves_and_removes_rows_and_gets_the_clicks_of_rows_it_ad
                     const group = equicord.ui.contextMenus.findGroupChildrenByChildId("copy", children, true);
                     group.splice(group.findIndex(row => row.id === "copy-link"), 1);
                     group.push({ id: "mark", label: "Mark", onClick: e => equicord.storage.set("mark", e.channelId) });
+                    children[0][0].children = [{ id: "hour", label: "One hour", onClick: () => equicord.storage.set("hour", true) }];
                     children.unshift(children.pop());
                 },
             },
@@ -37140,7 +37141,7 @@ fn a_context_menu_patch_moves_and_removes_rows_and_gets_the_clicks_of_rows_it_ad
             "navIds": [nav],
             "channelId": "2",
             "children": [
-                [{ "id": "mute", "label": "Mute", "native": 0 }],
+                [{ "id": "mute", "label": "Mute", "native": 0, "canAddSubmenu": true }],
                 [{ "id": "copy-link", "label": "Copy Link", "native": 2 }, { "id": "copy-id", "label": "Copy ID", "native": 3 }],
             ],
         })
@@ -37159,7 +37160,7 @@ fn a_context_menu_patch_moves_and_removes_rows_and_gets_the_clicks_of_rows_it_ad
         serde_json::from_str::<Value>(&json).unwrap()["children"],
         json!([
             [{ "id": "copy-id", "label": "Copy ID", "native": 3 }, { "id": "mark", "label": "Mark", "owner": "CtxMenuPatchTest" }],
-            [{ "id": "mute", "label": "Mute", "native": 0 }],
+            [{ "id": "mute", "label": "Mute", "native": 0, "canAddSubmenu": true, "owner": "CtxMenuPatchTest", "children": [{"id":"hour","label":"One hour"}] }],
         ])
     );
     rig.click(
@@ -37169,6 +37170,13 @@ fn a_context_menu_patch_moves_and_removes_rows_and_gets_the_clicks_of_rows_it_ad
         json!({ "target": "channel-context", "channelId": "2" }),
     );
     assert_eq!(rig.storage("CtxMenuPatchTest")["mark"], json!("2"));
+    rig.click(
+        "context_menu",
+        "CtxMenuPatchTest",
+        "hour",
+        json!({ "target": "channel-context" }),
+    );
+    assert_eq!(rig.storage("CtxMenuPatchTest")["hour"], true);
     rig.disable("CtxMenuPatchTest");
 }
 

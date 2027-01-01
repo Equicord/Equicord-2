@@ -2294,9 +2294,9 @@
                 for (const patch of globalPatches) guard(`contextMenu:${data.navId}`, () => patch(data.navId, children, context));
                 const rowHandlers = new Map();
                 data.children = children.filter(Boolean).map(group => [group].flat().filter(child => child && typeof child === "object").map(child => {
-                    if (child.native !== undefined || child.owner !== undefined) return child;
+                    if (child.owner !== undefined || child.native !== undefined && !(child.canAddSubmenu && child.children?.length)) return child;
                     const row = { ...child, owner: manifest.name, id: String(child.id ?? child.label ?? "") };
-                    if (typeof child.onClick === "function") {
+                    if (child.native === undefined && typeof child.onClick === "function") {
                         rowHandlers.set(row.id, child.onClick);
                         if (child.children?.length) row.submenuClick = true;
                     }

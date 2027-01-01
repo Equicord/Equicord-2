@@ -11341,6 +11341,8 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     let mut rig = Rig::new();
     crate::api::state::reset();
     let plugin = "VoiceMessagesInBackground";
+    let blocked = host::call_native("Other", "restoreVoicePlayback", "[]");
+    assert!(blocked.contains("Only VoiceMessagesInBackground"), "{blocked}");
     settings_model::set("plugins.VoiceMessagesInBackground.enabled", true);
     let (_, code) = BUILTIN
         .iter()

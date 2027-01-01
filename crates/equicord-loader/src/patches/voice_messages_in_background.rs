@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -21,20 +22,181 @@ struct Layout {
     playing: usize,
     position: usize,
     rate: Option<(usize, usize)>,
+    controls: Option<(usize, usize)>,
 }
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 static LAST: Mutex<Option<(u64, f64)>> = Mutex::new(None);
+static RESTORE: Mutex<Option<Restore>> = Mutex::new(None);
+
+struct Restore {
+    channel: u64,
+    message: u64,
+    position: f64,
+    playing: bool,
+    requested: Instant,
+}
+
+impl Restore {
+    fn parse(request: &serde_json::Value) -> Option<Self> {
+        let id = |key: &str| {
+            request[key]
+                .as_str()?
+                .parse()
+                .ok()
+                .filter(|&n| crate::plugin_api::extensions::is_snowflake(n))
+        };
+        let position = request["position"].as_f64()?;
+        if !position.is_finite() || position < 0.0 {
+            return None;
+        }
+        Some(Self {
+            channel: id("channelId")?,
+            message: id("messageId")?,
+            position,
+            playing: request["playing"].as_bool()?,
+            requested: Instant::now(),
+        })
+    }
+
+    unsafe fn apply(self, player: *mut u8, cx: usize, playing: bool, (toggle, seek): (usize, usize)) {
+        if playing {
+            return;
+        }
+        // SAFETY: the player's event handler passes this same view and context to seek and toggle.
+        unsafe {
+            let seek: extern "C-unwind" fn(*mut u8, f64, usize) = std::mem::transmute(seek);
+            let toggle: extern "C-unwind" fn(*mut u8, usize) = std::mem::transmute(toggle);
+            seek(player, self.position, cx);
+            if self.playing {
+                toggle(player, cx);
+            }
+        }
+    }
+
+    fn take(pending: &mut Option<Self>, channel: u64, message: u64) -> Option<Self> {
+        let request = pending.as_ref()?;
+        if request.requested.elapsed() >= Duration::from_secs(2) {
+            *pending = None;
+            return None;
+        }
+        if request.channel != channel || request.message != message {
+            return None;
+        }
+        pending.take()
+    }
+}
+
+fn callee(image: &Image, op: Op) -> Option<usize> {
+    match op {
+        Op::Call(Target::Direct(target)) => Some(target),
+        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    }
+}
+
+fn is_seek(image: &Image, seek: usize, playing: i64, position: i64, context: usize) -> bool {
+    let Some((_, end)) = image.function_bounds(seek) else {
+        return false;
+    };
+    let mut writes_position = false;
+    let mut marks_seek = false;
+    let notifies = flow::walk(image, seek, end, |ins, state| {
+        if let Op::Store { mem, src, size, .. } = ins.op
+            && let Value::Offset {
+                from: Holder::Argument(0),
+                offset,
+            } = state.address(mem, 0)
+        {
+            writes_position |= offset == position && size == 8 && src == Operand::Reg(Reg(32));
+            marks_seek |= offset == playing + 1 && size == 1 && state.operand(src) == Value::Constant(1);
+        }
+        if let Op::Jump(_) = ins.op
+            && state.argument(0)
+                == (Value::Loaded {
+                    from: Holder::Argument(context as u8),
+                    offset: 0,
+                    size: 8,
+                })
+        {
+            return ControlFlow::Break(writes_position && marks_seek);
+        }
+        ControlFlow::Continue(())
+    });
+    notifies == Some(true) && arguments::forwards(image, seek, 3).is_ok()
+}
+
+fn controls(image: &Image, pause: usize, playing: i64, position: i64) -> Option<(usize, usize)> {
+    let context = if arguments::abi(image).ok()? == Abi::Win64 {
+        2
+    } else {
+        1
+    };
+    let mut found = BTreeSet::new();
+    for site in image.callers(pause) {
+        let Some((toggle, end)) = image.function_bounds(site) else {
+            continue;
+        };
+        let mut tests_playing = false;
+        let pauses = flow::walk(image, toggle, end, |ins, state| {
+            if let Some(test) = state.test(ins)
+                && test.lhs
+                    == (Value::Loaded {
+                        from: Holder::Argument(0),
+                        offset: playing,
+                        size: 1,
+                    })
+            {
+                tests_playing = true;
+            }
+            if ins.at == site {
+                return ControlFlow::Break(
+                    tests_playing
+                        && matches!(ins.op, Op::Jump(_))
+                        && state.argument(0) == Value::Argument(0)
+                        && state.argument(1) == Value::Argument(1),
+                );
+            }
+            ControlFlow::Continue(())
+        });
+        if pauses != Some(true) || arguments::forwards(image, toggle, 2).is_err() {
+            continue;
+        }
+        for caller in image.callers(toggle) {
+            let Some((start, stop)) = image.function_bounds(caller) else {
+                continue;
+            };
+            let mut calls = Vec::new();
+            let mut cx = None;
+            flow::walk::<()>(image, start, stop, |ins, state| {
+                if state.argument(0) != Value::Argument(1) {
+                    return ControlFlow::Continue(());
+                }
+                if ins.at == caller && matches!(state.argument(1), Value::Stack(_)) {
+                    cx = Some(state.argument(1));
+                } else if let Some(target) = callee(image, ins.op) {
+                    calls.push((target, state.argument(context)));
+                }
+                ControlFlow::Continue(())
+            });
+            for (target, slot) in calls {
+                if cx != Some(slot) {
+                    continue;
+                }
+                if is_seek(image, target, playing, position, context) {
+                    found.insert((toggle, target));
+                }
+            }
+        }
+    }
+    let only = found.pop_first()?;
+    found.is_empty().then_some(only)
+}
 
 fn locate(image: &Image) -> Option<Layout> {
     let abi = arguments::abi(image).ok()?;
     let first = usize::from(abi != Abi::Arm64);
     let output = flow::output_register(abi);
-    let callee = |op| match op {
-        Op::Call(Target::Direct(target)) => Some(target),
-        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
-        _ => None,
-    };
     let players = image.functions_in_file(b"discord-desktop-chat/src/voice_messages/player.rs");
     let mut matches = Vec::new();
     for view in functions_referencing(image, b"voice-message-rate") {
@@ -48,7 +210,7 @@ fn locate(image: &Image) -> Option<Layout> {
             let mut pauses = BTreeSet::new();
             let mut fields = BTreeSet::new();
             flow::walk_with_output::<()>(image, render, end, |ins, state| {
-                if let Some(target) = callee(ins.op)
+                if let Some(target) = callee(image, ins.op)
                     && state.argument(0) == Value::Argument(0)
                     && state.argument(1) == Value::Argument(2)
                 {
@@ -83,7 +245,7 @@ fn locate(image: &Image) -> Option<Layout> {
                     {
                         playing = Some(offset);
                     }
-                    if let Some(report) = callee(ins.op)
+                    if let Some(report) = callee(image, ins.op)
                         && let Some(playing) = playing
                         && let Value::Loaded {
                             from: Holder::Argument(0),
@@ -121,7 +283,7 @@ fn locate(image: &Image) -> Option<Layout> {
                                 && image.read(end, 17) == Some(b"end_duration_secs")
                         });
                         if found {
-                            matches.push((render, message, playing, position));
+                            matches.push((render, message, playing, position, pause));
                         }
                     }
                     ControlFlow::Continue(())
@@ -129,7 +291,7 @@ fn locate(image: &Image) -> Option<Layout> {
             }
         }
     }
-    let [(render, message, playing, position)] = <[_; 1]>::try_from(matches).ok()?;
+    let [(render, message, playing, position, pause)] = <[_; 1]>::try_from(matches).ok()?;
     let [site] = <[_; 1]>::try_from(image.callers(render)).ok()?;
     arguments::forwards(image, render, first + 3).ok()?;
     let (_, end) = image.function_bounds(render)?;
@@ -145,7 +307,7 @@ fn locate(image: &Image) -> Option<Layout> {
     let mut rates = Vec::new();
     let mut accessor = None;
     let copy = flow::walk_with_output(image, render, end, |ins, state| {
-        let Some(target) = callee(ins.op) else {
+        let Some(target) = callee(image, ins.op) else {
             return ControlFlow::Continue(());
         };
         let arg = state.argument(0);
@@ -220,7 +382,7 @@ fn locate(image: &Image) -> Option<Layout> {
         } else if let Some(slot) = slot
             && matches!(ins.op, Op::Call(_))
         {
-            return ControlFlow::Break(callee(ins.op) == Some(copy) && state.argument(first) == slot);
+            return ControlFlow::Break(callee(image, ins.op) == Some(copy) && state.argument(first) == slot);
         }
         ControlFlow::Continue(())
     })?;
@@ -230,6 +392,7 @@ fn locate(image: &Image) -> Option<Layout> {
         message: message as usize,
         playing: playing as usize,
         position: position as usize,
+        controls: controls(image, pause, playing, position),
         rate: match rates[..] {
             [a, b] if a == b && arguments::forwards(image, a.0, 1).is_ok() => Some(a),
             _ => None,
@@ -240,7 +403,7 @@ fn locate(image: &Image) -> Option<Layout> {
 #[repr(C)]
 struct Element([u64; 4]);
 
-extern "C-unwind" fn render(player: *const u8, window: usize, cx: usize) -> Element {
+extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Element {
     let layout = LAYOUT.get().unwrap();
     type Render = extern "C-unwind" fn(*const u8, usize, usize) -> Element;
     // SAFETY: the renderer and caller both move a four-word AnyElement through the hidden output pointer.
@@ -252,7 +415,7 @@ extern "C-unwind" fn render(player: *const u8, window: usize, cx: usize) -> Elem
         return result;
     }
     // SAFETY: the view and its pause handler read these fields on the same borrowed player.
-    let (id, playing, position) = unsafe {
+    let (id, mut playing, mut position) = unsafe {
         (
             player.add(layout.message).cast::<u64>().read_unaligned(),
             player.add(layout.playing).read() == 1,
@@ -291,13 +454,23 @@ extern "C-unwind" fn render(player: *const u8, window: usize, cx: usize) -> Elem
     if !track || !position.is_finite() || position < 0.0 {
         return result;
     }
+    let request = Restore::take(&mut RESTORE.lock().unwrap_or_else(|e| e.into_inner()), channel, id);
+    let restored = request.is_some();
+    if let (Some(request), Some(controls)) = (request, layout.controls) {
+        // SAFETY: the render borrow still owns this player and its context across both calls.
+        unsafe {
+            request.apply(player, cx, playing, controls);
+            playing = player.add(layout.playing).read() == 1;
+            position = player.add(layout.position).cast::<f64>().read_unaligned();
+        }
+    }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if playing {
-        if last.is_some_and(|(message, time)| message == id && (time - position).abs() < 0.1) {
+        if !restored && last.is_some_and(|(message, time)| message == id && (time - position).abs() < 0.1) {
             return result;
         }
         *last = Some((id, position));
-    } else if last.is_some_and(|(message, _)| message == id) {
+    } else if restored || last.is_some_and(|(message, _)| message == id) {
         *last = None;
     } else {
         return result;
@@ -312,7 +485,7 @@ extern "C-unwind" fn render(player: *const u8, window: usize, cx: usize) -> Elem
     });
     crate::bridge::dispatch_event(
         EVENT,
-        json!({"messageId":id.to_string(),"channelId":channel.to_string(),"playing":playing,"position":position,"rate":rate}),
+        json!({"messageId":id.to_string(),"channelId":channel.to_string(),"playing":playing,"position":position,"rate":rate,"restored":restored}),
     );
     result
 }
@@ -329,9 +502,81 @@ pub fn install(image: &Image) -> String {
             crate::plugins::natives::register("hasVoicePlayerButton", |_| {
                 Ok(serde_json::Value::Bool(gpui::is_ready()))
             });
+            if LAYOUT.get().is_some_and(|layout| layout.controls.is_some()) {
+                crate::plugins::natives::register("restoreVoicePlayback", |args| {
+                    let request = Restore::parse(&args[0]);
+                    let queued = request.is_some();
+                    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = request;
+                    if queued {
+                        let _ = crate::plugin_api::notifications::on_app(Gpui::notify_current_view);
+                    }
+                    Ok(json!(queued))
+                });
+            }
             format!("voice playback at {site:#x}")
         }
         Err(e) => format!("voice playback: {e}"),
+    }
+}
+
+#[test]
+fn voice_restore_seeks_before_starting_a_paused_player() {
+    static CALLS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    extern "C-unwind" fn seek(player: *mut u8, position: f64, cx: usize) {
+        assert_eq!((player.addr(), position, cx), (19, 5.5, 73));
+        CALLS.lock().unwrap().push("seek");
+    }
+    extern "C-unwind" fn toggle(player: *mut u8, cx: usize) {
+        assert_eq!((player.addr(), cx), (19, 73));
+        CALLS.lock().unwrap().push("play");
+    }
+    let controls = (toggle as *const () as usize, seek as *const () as usize);
+    for (playing, resume, calls) in [
+        (false, true, &["seek", "play"][..]),
+        (false, false, &["seek"][..]),
+        (true, true, &[][..]),
+        (true, false, &[][..]),
+    ] {
+        let request = Restore {
+            channel: 1,
+            message: 2,
+            position: 5.5,
+            playing: resume,
+            requested: Instant::now(),
+        };
+        // SAFETY: these test controls check the opaque player address without dereferencing it.
+        unsafe { request.apply(std::ptr::without_provenance_mut(19), 73, playing, controls) };
+        assert_eq!(std::mem::take(&mut *CALLS.lock().unwrap()), calls);
+    }
+}
+
+#[test]
+fn voice_restore_only_reaches_the_requested_row_once() {
+    let channel = 234567890123456789;
+    let message = 123456789012345678;
+    let mut data =
+        json!({"channelId":"234567890123456789", "messageId":"123456789012345678", "position":5.5,"playing":true});
+    let mut pending = Restore::parse(&data);
+    assert!(Restore::take(&mut pending, channel + 1, message).is_none());
+    assert!(Restore::take(&mut pending, channel, message + 1).is_none());
+    let request = Restore::take(&mut pending, channel, message).unwrap();
+    assert_eq!(request.position, 5.5);
+    assert!(request.playing);
+    assert!(Restore::take(&mut pending, channel, message).is_none());
+    pending = Restore::parse(&data);
+    pending.as_mut().unwrap().requested -= Duration::from_secs(3);
+    assert!(Restore::take(&mut pending, channel, message).is_none());
+    assert!(pending.is_none());
+    for (field, value) in [
+        ("position", json!(-1)),
+        ("playing", json!(1)),
+        ("messageId", json!("0")),
+        ("channelId", json!("")),
+    ] {
+        let saved = data[field].take();
+        data[field] = value;
+        assert!(Restore::parse(&data).is_none());
+        data[field] = saved;
     }
 }
 
@@ -352,5 +597,21 @@ fn locates_background_voice_player() {
         let (rate, settings) = layout.rate.unwrap_or_else(|| panic!("{variable}: missing voice rate"));
         pins.address("rate", rate);
         pins.pin("settings_offset", Some(Offset(settings)));
+        let (toggle, seek) = layout
+            .controls
+            .unwrap_or_else(|| panic!("{variable}: missing voice controls"));
+        pins.address("toggle", toggle);
+        pins.address("seek", seek);
+        let playing = layout.playing as i64;
+        let position = layout.position as i64;
+        let context = if arguments::abi(&image).unwrap() == Abi::Win64 {
+            2
+        } else {
+            1
+        };
+        assert!(!is_seek(&image, seek, playing + 1, position, context));
+        assert!(!is_seek(&image, seek, playing, position + 8, context));
+        assert!(!is_seek(&image, toggle, playing, position, context));
+        assert!(controls(&image, toggle, playing, position).is_none());
     }
 }

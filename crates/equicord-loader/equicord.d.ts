@@ -894,6 +894,7 @@ declare namespace Equicord {
         requestSpeechVoices?(): void;
         voiceModelCache?(action: "size" | "clear"): number;
         hasVoicePlayerButton?(): boolean;
+        restoreVoicePlayback?(request?: { channelId: string; messageId: string; position: number; playing: boolean }): boolean;
         cancelVoiceTranscription?(id: string): boolean;
         transcribeVoiceMessage?(request: {
             id: string;

@@ -1370,6 +1370,9 @@ pub(super) fn natives() -> Vec<&'static str> {
 }
 
 pub(super) fn call_native(owner: &str, name: &str, args: &str) -> String {
+    if name == "restoreVoicePlayback" && owner != "VoiceMessagesInBackground" {
+        return json!({"error": "Only VoiceMessagesInBackground can resume a voice message"}).to_string();
+    }
     if name == "messageLoggerFiles" && owner != "MessageLogger" {
         return json!({"error": "Only MessageLogger can manage its archive"}).to_string();
     }

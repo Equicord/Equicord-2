@@ -20,6 +20,7 @@ export const transcribeVoiceMessage = equicord.native.transcribeVoiceMessage?.bi
 export const cancelVoiceTranscription = equicord.native.cancelVoiceTranscription?.bind(equicord.native);
 export const voiceModelCache = equicord.native.voiceModelCache?.bind(equicord.native);
 export const hasVoicePlayerButton = equicord.native.hasVoicePlayerButton?.bind(equicord.native);
+export const restoreVoicePlayback = equicord.native.restoreVoicePlayback?.bind(equicord.native);
 export const openExternal = equicord.native.openExternal?.bind(equicord.native);
 export const spawnMpv = equicord.native.spawnMpv?.bind(equicord.native);
 export const downloadToDownloads = equicord.native.downloadToDownloads?.bind(equicord.native);

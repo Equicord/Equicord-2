@@ -7273,6 +7273,7 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
     assert!(tree.to_string().contains("Recent Matches (1)"), "{tree}");
     let page = inbox();
     assert!(page.contains("Discord PHOENIX is fast") && !page.contains("Keyword Entries"));
+    assert!(page.contains(r#""highlight":"PHOENIX""#) && page.contains(r#""userId":"200""#));
     action(&mut rig, "jumpLog:k1");
     assert_eq!(*JUMP.lock().unwrap(), json!(["c1", null, "k1"]));
 
@@ -7293,7 +7294,9 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
         preview["type"] == "markdown" && preview["text"] == "Phoenix build 10"
     }));
     assert!(!recent.to_string().contains("Phoenix build 01"));
-    assert!(inbox().contains("Phoenix build 10"));
+    let page = inbox();
+    assert!(page.contains("Phoenix build 10") && page.contains(r#""highlight":"Phoenix""#));
+    assert!(page.contains("<t:1704880800:f>"));
     action(&mut rig, "older");
     assert!(inbox().contains("Phoenix build 01"));
     let older = rig.render_ui("KeywordNotify", "keywords").unwrap().to_string();

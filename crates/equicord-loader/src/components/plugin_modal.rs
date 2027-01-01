@@ -488,6 +488,25 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
 #[cfg(test)]
 pub(crate) static OPENED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
+fn highlighted_lines<'a>(text: &'a str, highlight: Option<&str>) -> impl Iterator<Item = [&'a str; 3]> {
+    let hit = highlight
+        .filter(|s| !s.is_empty())
+        .and_then(|s| text.find(s).map(|i| i..i + s.len()));
+    let mut offset = 0;
+    text.split_inclusive('\n').map(move |part| {
+        let line = part.lines().next().unwrap_or_default();
+        let start = offset;
+        offset += part.len();
+        let Some(hit) = &hit else { return [line, "", ""] };
+        let from = hit.start.saturating_sub(start).min(line.len());
+        let to = hit.end.saturating_sub(start).min(line.len());
+        if from == to {
+            return [line, "", ""];
+        }
+        [&line[..from], &line[from..to], &line[to..]]
+    })
+}
+
 pub(super) fn timestamp_text(text: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1521,11 +1540,26 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let raw = node["color"].as_str();
             let color = node_text_color(g, raw, parse_color(raw, TEXT));
             let mut lines = g.stack(0.0);
-            for line in text.lines() {
-                lines = g.child(
-                    lines,
-                    g.text(if line.is_empty() { " " } else { line }, size, weight, color),
-                );
+            for [before, hit, after] in highlighted_lines(&text, node["highlight"].as_str()) {
+                if hit.is_empty() {
+                    lines = g.child(
+                        lines,
+                        g.text(if before.is_empty() { " " } else { before }, size, weight, color),
+                    );
+                    continue;
+                }
+                let mut row = g.style(g.flex(g.div()), |s| s.put(s.layout.flex_wrap, 1u8));
+                if !before.is_empty() {
+                    row = g.child(row, g.text(before, size, weight, color));
+                }
+                let mark = g.style(g.text(hit, size, 600.0, color), |s| {
+                    s.background([0.12, 0.9, 0.5, 0.25]);
+                });
+                row = g.child(row, mark);
+                if !after.is_empty() {
+                    row = g.child(row, g.text(after, size, weight, color));
+                }
+                lines = g.child(lines, row);
             }
             lines
         }
@@ -1900,6 +1934,20 @@ mod tests {
             Some(CONFIRM_PLACE)
         );
         forget_places();
+    }
+
+    #[test]
+    fn markdown_highlights_only_the_first_match_across_line_breaks() {
+        assert_eq!(
+            highlighted_lines("前🐈\r\nhello!\nhello!", Some("🐈\r\nhello")).collect::<Vec<_>>(),
+            [["前", "🐈", ""], ["", "hello", "!"], ["hello!", "", ""]]
+        );
+        for keyword in [None, Some(""), Some("missing")] {
+            assert_eq!(
+                highlighted_lines("one\n\ntwo", keyword).collect::<Vec<_>>(),
+                [["one", "", ""], ["", "", ""], ["two", "", ""]]
+            );
+        }
     }
 
     #[test]

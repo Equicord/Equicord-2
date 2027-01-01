@@ -194,7 +194,7 @@ declare namespace Equicord {
         /** Monospace lines on a code background. */
         | { type: "code"; text: string; size?: number; language?: "json"; selectable?: boolean; }
         /** Text with Discord's `<t:seconds:style>` timestamp tags shown as the client shows them. */
-        | { type: "markdown"; text: string; size?: number; weight?: number; color?: string; }
+        | { type: "markdown"; text: string; highlight?: string; size?: number; weight?: number; color?: string; }
         | { type: "notice"; icon?: string; color?: "info" | "warn" | "danger"; text: string; }
         | { type: "input"; id: string; value: string; placeholder?: string; sensitive?: boolean; multiline?: boolean; action: string; }
         /** `onAction` gets the marker or the typed number as text. `stickToMarkers` defaults to true. */

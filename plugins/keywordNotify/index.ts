@@ -21,7 +21,9 @@ interface KeywordEntry {
 interface LoggedMessage {
     id: string;
     author: string;
+    authorId?: string;
     content: string;
+    highlight?: string;
     channelId: string;
     guildId?: string;
     timestamp: string;
@@ -119,7 +121,7 @@ function validateRegex(regex: string): string | null {
     }
 }
 
-function findMatch(msg: Record<string, any>, entries: KeywordEntry[]): string | undefined {
+function findMatch(msg: Record<string, any>, entries: KeywordEntry[]) {
     if (entries.length === 0) return;
 
     const guildId = resolveGuildId(msg);
@@ -159,8 +161,11 @@ function findMatch(msg: Record<string, any>, entries: KeywordEntry[]): string | 
 
         try {
             const regex = new RegExp(entry.regex, entry.ignoreCase ? "i" : "");
-            const match = texts.find(text => typeof text === "string" && regex.test(text));
-            if (match !== undefined) return match;
+            for (const text of texts) {
+                if (typeof text !== "string") continue;
+                const match = regex.exec(text);
+                if (match) return { text, highlight: match[0] || undefined };
+            }
         } catch {
             continue;
         }
@@ -187,14 +192,16 @@ function processIncomingMessage(data: Record<string, any>, history?: { entries: 
     if (!currentUserId || authorId !== currentUserId) {
         const author = authorObj?.global_name || authorObj?.username || "Unknown";
         const content = typeof data.content === "string" ? data.content : cached?.content ?? "";
-        const preview = content && match !== content ? `${content}\n${match}` : match;
+        const preview = content && match.text !== content ? `${content}\n${match.text}` : match.text;
         const logs = history?.logs ?? loadLog();
         const msgId = String(data.id ?? Date.now());
         if (!logs.some(l => l.id === msgId)) {
             logs.unshift({
                 id: msgId,
                 author,
+                authorId: authorId || undefined,
                 content: preview,
+                highlight: match.highlight,
                 channelId: String(data.channel_id ?? ""),
                 guildId: resolveGuildId(data),
                 timestamp: String(data.timestamp ?? cached?.timestamp ?? new Date().toISOString()),
@@ -384,6 +391,7 @@ function renderLog(logs: LoggedMessage[]): Equicord.UiNode[] {
             });
         }
         for (const item of logs.slice(start, start + PAGE_SIZE)) {
+            const seconds = Math.floor(Date.parse(item.timestamp) / 1000);
             children.push({
                 type: "card",
                 gap: 4,
@@ -395,7 +403,8 @@ function renderLog(logs: LoggedMessage[]): Equicord.UiNode[] {
                         gap: 8,
                         justify: "between",
                         children: [
-                            { type: "text", text: item.author, size: 12, weight: 700, color: "text" },
+                            ...(item.authorId ? [{ type: "avatar" as const, userId: item.authorId, name: item.author, size: 24 }] : []),
+                            { type: "text", text: item.author, size: 12, weight: 700, color: "text", flexGrow: 1 },
                             {
                                 type: "row",
                                 gap: 4,
@@ -424,7 +433,8 @@ function renderLog(logs: LoggedMessage[]): Equicord.UiNode[] {
                             },
                         ],
                     },
-                    { type: "markdown", text: item.content || "(embed match)", size: 12, color: "muted" },
+                    { type: "markdown", text: item.content || "(embed match)", highlight: item.highlight, size: 13 },
+                    ...(Number.isFinite(seconds) ? [{ type: "markdown" as const, text: `<t:${seconds}:f>`, size: 12, color: "muted" }] : []),
                 ],
             });
         }

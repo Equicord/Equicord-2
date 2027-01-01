@@ -17053,7 +17053,20 @@ fn message_searches_open_only_the_clicked_image_or_selection() {
         assert_eq!(search["id"] == "search-image", available);
         if available {
             assert_eq!(search["icon"], "icons/MagnifyingGlass.svg");
-            assert_eq!(search["children"][0]["icon"], "icons/GoogleNeutral.svg");
+            let engines = search["children"].as_array().unwrap();
+            assert_eq!(engines.len(), 8);
+            for (item, host) in engines.iter().zip([
+                "lens.google.com",
+                "yandex.com",
+                "saucenao.com",
+                "iqdb.org",
+                "www.bing.com",
+                "www.tineye.com",
+                "imgops.com",
+            ]) {
+                assert_eq!(item["icon"], format!("https://icons.duckduckgo.com/ip3/{host}.ico"));
+            }
+            assert_eq!(engines[7]["icon"], "icons/LinkExternalMedium.svg");
         }
     }
     rig.click(

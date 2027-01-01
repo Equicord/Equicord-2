@@ -14,14 +14,14 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Decoration {
     Color([f32; 4]),
-    Emoji(u64, &'static str),
+    Image(&'static str, &'static str),
 }
 
 fn decoration(bytes: &[u8]) -> Option<Decoration> {
     DECORATIONS.lock().ok()?.get(&(bytes.as_ptr() as usize)).copied()
 }
 
-pub(crate) fn colored(text: &str, meta: &serde_json::Value) -> Option<SharedString> {
+fn colored(text: &str, meta: &serde_json::Value) -> Option<SharedString> {
     let name = meta["color"].as_str()?;
     if matches!(name, "" | "default" | "danger") || meta["danger"] == true {
         return None;
@@ -39,21 +39,48 @@ pub(crate) fn colored(text: &str, meta: &serde_json::Value) -> Option<SharedStri
     Some(SharedString::new(label))
 }
 
-pub(crate) fn label(text: &str, meta: &serde_json::Value) -> SharedString {
-    if let Some(id) = meta["emojiId"]
+pub(crate) fn decorated(text: &str, meta: &serde_json::Value) -> Option<SharedString> {
+    let (url, skip) = if let Some(id) = meta["emojiId"]
         .as_str()
         .and_then(|id| id.parse::<std::num::NonZeroU64>().ok())
         && let Some((name, _)) = text.strip_prefix(':').and_then(|s| s.split_once(':'))
         && !name.is_empty()
-        && let Ok(key) = LABELS.get(&format!("emoji:{id}:{text}"))
-        && let Ok(mut labels) = DECORATIONS.lock()
     {
-        let label = &key[key.len() - text.len()..];
-        let suffix = label[name.len() + 2..].trim_start();
-        labels.insert(label.as_ptr() as usize, Decoration::Emoji(id.get(), suffix));
-        return SharedString::new(label);
-    }
-    colored(text, meta).unwrap_or_else(|| SharedString::owned(text))
+        (
+            format!("https://cdn.discordapp.com/emojis/{id}.webp?size=64"),
+            name.len() + 2,
+        )
+    } else if let Some(url) = meta["icon"].as_str()
+        && let Some(host) = url
+            .strip_prefix("https://icons.duckduckgo.com/ip3/")
+            .and_then(|s| s.strip_suffix(".ico"))
+        && matches!(
+            host,
+            "lens.google.com"
+                | "yandex.com"
+                | "saucenao.com"
+                | "iqdb.org"
+                | "www.bing.com"
+                | "www.tineye.com"
+                | "imgops.com"
+        )
+    {
+        (url.to_owned(), 0)
+    } else {
+        return colored(text, meta);
+    };
+    let key = LABELS.get(&format!("{url}:{text}")).ok()?;
+    let label = &key[url.len() + 1..];
+    let suffix = if skip == 0 { label } else { label[skip..].trim_start() };
+    DECORATIONS
+        .lock()
+        .ok()?
+        .insert(label.as_ptr() as usize, Decoration::Image(&key[..url.len()], suffix));
+    Some(SharedString::new(label))
+}
+
+pub(crate) fn label(text: &str, meta: &serde_json::Value) -> SharedString {
+    decorated(text, meta).unwrap_or_else(|| SharedString::owned(text))
 }
 
 pub(super) fn install(target: usize) -> Result<(), String> {
@@ -100,12 +127,10 @@ unsafe extern "C-unwind" fn add(div: usize, text: usize, out: usize) -> ResultWo
                 style.put(style.layout.text_color, 1u32);
                 style.put(style.layout.text_color + 4, color);
             }
-            Decoration::Emoji(id, suffix) => {
+            Decoration::Image(url, suffix) => {
                 if let Ok(raster) = &controls.builders.raster
                     && (raster.last != RasterArg::App || IMAGE_APP.get() != 0)
-                    && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(&format!(
-                        "https://cdn.discordapp.com/emojis/{id}.webp?size=64"
-                    ))
+                    && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(url)
                 {
                     let image = Gpui.image(asset, 16.0);
                     row = Some(if suffix.is_empty() {
@@ -157,7 +182,11 @@ mod tests {
             let bytes = label_bytes(&value);
             assert_eq!(bytes, text.as_bytes());
             let suffix = text.trim_start_matches(":wave:").trim_start();
-            assert_eq!(decoration(bytes), Some(Decoration::Emoji(id.parse().unwrap(), suffix)));
+            let Some(Decoration::Image(url, label)) = decoration(bytes) else {
+                panic!()
+            };
+            assert_eq!(url, format!("https://cdn.discordapp.com/emojis/{id}.webp?size=64"));
+            assert_eq!(label, suffix);
             keys.push(bytes.as_ptr());
         }
         assert_ne!(keys[0], keys[1]);
@@ -165,6 +194,24 @@ mod tests {
             let value = label(":wave:", &serde_json::json!({"emojiId":id}));
             let bytes = label_bytes(&value);
             assert_eq!(decoration(bytes), None);
+        }
+    }
+
+    #[test]
+    fn engine_icons_only_use_known_favicons_and_keep_plain_labels() {
+        let url = "https://icons.duckduckgo.com/ip3/iqdb.org.ico";
+        let title = label("IQDB", &serde_json::json!({"icon": url}));
+        let bytes = label_bytes(&title);
+        assert_eq!(bytes, b"IQDB");
+        assert_eq!(decoration(bytes), Some(Decoration::Image(url, "IQDB")));
+        for icon in [
+            "icons/GoogleNeutral.svg",
+            "https://example.org/ip3/iqdb.org.ico",
+            "https://icons.duckduckgo.com/ip3/other.test.ico",
+            "https://icons.duckduckgo.com/ip3/iqdb.org.ico?image=other",
+        ] {
+            let title = label("IQDB", &serde_json::json!({"icon": icon}));
+            assert_eq!(decoration(label_bytes(&title)), None);
         }
     }
 

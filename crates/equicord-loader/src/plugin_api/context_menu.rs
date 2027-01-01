@@ -4541,7 +4541,7 @@ fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &
     let id = leyline_id(action);
     let mut row = LeylineRow([0; LEYLINE_ROW_LIMIT]);
     static LABEL_OFFSET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let colored = gpui::menu_label::colored(label, meta).and_then(|text| {
+    let decorated = gpui::menu_label::decorated(label, meta).and_then(|text| {
         let offset = LABEL_OFFSET.get_or_init(|| {
             let mut probe = LeylineRow([0; LEYLINE_ROW_LIMIT]);
             let sample = b"equicord-menu-label";
@@ -4554,7 +4554,7 @@ fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &
         });
         offset.map(|at| (at, text))
     });
-    let initial = if colored.is_some() { "" } else { label };
+    let initial = if decorated.is_some() { "" } else { label };
     row_new(
         row.0.as_mut_ptr(),
         id.as_ptr(),
@@ -4562,7 +4562,7 @@ fn push_leyline_row(leyline: &Leyline, out: usize, row: Option<(LeylineAction, &
         initial.as_ptr(),
         initial.len(),
     );
-    if let Some((at, text)) = colored {
+    if let Some((at, text)) = decorated {
         unsafe { row.0.as_mut_ptr().add(at).cast::<SharedString>().write_unaligned(text) };
     }
     if meta["danger"].as_bool() == Some(true) || meta["color"].as_str() == Some("danger") {

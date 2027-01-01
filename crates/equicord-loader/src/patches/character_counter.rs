@@ -7,6 +7,7 @@ use iced_x86::{Mnemonic, Register};
 use super::locate::{functions_referencing, read_u32, x86_code, x86_has_immediate};
 use crate::components::gpui::{self, Gpui};
 use crate::components::plugin_modal::{MUTED, parse_color};
+use crate::plugin_api::{sret_entry, sret_target};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::replace_direct_call;
@@ -193,7 +194,7 @@ unsafe extern "C-unwind" fn measure(out: *mut usize, text: usize, bytes: usize, 
         unsafe { out.write(2) };
         return out;
     }
-    let original: Build = unsafe { std::mem::transmute(MEASURE.load(Ordering::Acquire)) };
+    let original: Build = unsafe { std::mem::transmute(sret_target!(MEASURE)) };
     unsafe { original(out, text, bytes, limit) }
 }
 
@@ -212,7 +213,7 @@ fn color(length: usize, limit: usize, effects: bool) -> &'static str {
 }
 
 unsafe extern "C-unwind" fn render(out: *mut usize, pane: usize, data: usize, cx: usize) -> *mut usize {
-    let original: Build = unsafe { std::mem::transmute(RENDER.load(Ordering::Acquire)) };
+    let original: Build = unsafe { std::mem::transmute(sret_target!(RENDER)) };
     let result = unsafe { original(out, pane, data, cx) };
     let Some(Count {
         length,
@@ -261,8 +262,8 @@ unsafe extern "C-unwind" fn render(out: *mut usize, pane: usize, data: usize, cx
 pub(crate) fn install(image: &Image, composer: usize) -> Result<(), String> {
     let sites = locate(image, composer)?;
     for ((site, target), detour, original) in [
-        (sites.measure, measure as *const () as usize, &MEASURE),
-        (sites.render, render as *const () as usize, &RENDER),
+        (sites.measure, sret_entry!(measure), &MEASURE),
+        (sites.render, sret_entry!(render), &RENDER),
     ] {
         replace_direct_call(image, site, target, detour, || {
             original.store(target, Ordering::Release);
@@ -286,7 +287,7 @@ fn character_counter_only_replaces_measurements_in_an_active_composer() {
         out
     }
 
-    let previous = MEASURE.swap(phoenix as *const () as usize, Ordering::AcqRel);
+    let previous = MEASURE.swap(sret_entry!(phoenix), Ordering::AcqRel);
     let mut output = [0usize, 17];
     let ptr = output.as_mut_ptr();
     assert_eq!(unsafe { measure(ptr, 0, 3, 4000) }, ptr);

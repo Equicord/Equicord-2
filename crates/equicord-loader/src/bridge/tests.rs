@@ -9303,6 +9303,51 @@ fn vc_narrator_groups_installed_voices_and_warns_when_english_is_missing() {
 }
 
 #[test]
+fn exit_sounds_uses_the_selected_sounds_guild_across_servers() {
+    let mut rig = Rig::new();
+    rig.builtin("ExitSounds");
+    let select = |rig: &mut Rig, guild: &str| {
+        let menu = json!({
+            "navId":"sound-button-context","navIds":["sound-button-context"],
+            "soundId":"444444444444444444","guildId":"111111111111111111","children":[]
+        });
+        rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            "ExitSounds",
+            "set-global-exit-sound",
+            json!({"target":"sound-button-context"}),
+        );
+        assert_eq!(
+            settings_model::value("plugins.ExitSounds.soundGuildId"),
+            Some(json!(guild))
+        );
+    };
+    rig.after(
+        "READY",
+        r#"{"guilds":[{"id":"222222222222222222","soundboard_sounds":[{"sound_id":"444444444444444444"}]}]}"#,
+    );
+    select(&mut rig, "222222222222222222");
+    rig.after(
+        "GUILD_SOUNDBOARD_SOUNDS_UPDATE",
+        r#"{"guild_id":"222222222222222222","soundboard_sounds":[]}"#,
+    );
+    select(&mut rig, "111111111111111111");
+    let sound = r#"{"guild_id":"333333333333333333","sound_id":"444444444444444444"}"#;
+    rig.after("GUILD_SOUNDBOARD_SOUND_CREATE", sound);
+    select(&mut rig, "333333333333333333");
+    rig.after("GUILD_SOUNDBOARD_SOUND_DELETE", sound);
+    select(&mut rig, "111111111111111111");
+    rig.after(
+        "SOUNDBOARD_SOUNDS",
+        r#"{"guild_id":"222222222222222222","soundboard_sounds":[{"sound_id":"444444444444444444"}]}"#,
+    );
+    select(&mut rig, "222222222222222222");
+    rig.after("READY", r#"{"guilds":[]}"#);
+    select(&mut rig, "111111111111111111");
+}
+
+#[test]
 fn exit_sounds_waits_for_playback_and_cancels_stale_disconnects() {
     let mut rig = Rig::new();
     let plugin = "ExitSounds";

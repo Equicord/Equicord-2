@@ -6,9 +6,10 @@ use serde_json::json;
 
 use super::locate::functions_referencing;
 use crate::components::gpui::{self, Gpui};
+use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Image, Slots};
-use crate::utils::ops::{Op, Operand, Target};
+use crate::utils::ops::{Op, Operand, Reg, Target};
 
 const EVENT: &str = "equicord:voice-playback";
 const TRANSCRIBE: &str = "equicord:transcribe-voice";
@@ -26,6 +27,14 @@ static LAYOUT: OnceLock<Layout> = OnceLock::new();
 static LAST: Mutex<Option<(u64, f64)>> = Mutex::new(None);
 
 fn locate(image: &Image) -> Option<Layout> {
+    let abi = arguments::abi(image).ok()?;
+    let first = usize::from(abi != Abi::Arm64);
+    let output = flow::output_register(abi);
+    let callee = |op| match op {
+        Op::Call(Target::Direct(target)) => Some(target),
+        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    };
     let players = image.functions_in_file(b"discord-desktop-chat/src/voice_messages/player.rs");
     let mut matches = Vec::new();
     for view in functions_referencing(image, b"voice-message-rate") {
@@ -38,23 +47,23 @@ fn locate(image: &Image) -> Option<Layout> {
             }
             let mut pauses = BTreeSet::new();
             let mut fields = BTreeSet::new();
-            flow::walk::<()>(image, render, end, |ins, state| {
-                match ins.op {
-                    Op::Call(Target::Direct(target))
-                        if state.argument(0) == Value::Argument(1) && state.argument(1) == Value::Argument(3) =>
-                    {
-                        pauses.insert(target);
+            flow::walk_with_output::<()>(image, render, end, |ins, state| {
+                if let Some(target) = callee(ins.op)
+                    && state.argument(0) == Value::Argument(0)
+                    && state.argument(1) == Value::Argument(2)
+                {
+                    pauses.insert(target);
+                }
+                if let Op::Load { mem, size, pair, .. } = ins.op
+                    && let Value::Offset {
+                        from: Holder::Argument(0),
+                        offset,
+                    } = state.address(mem, 0)
+                {
+                    fields.insert((offset, size));
+                    if pair.is_some() {
+                        fields.insert((offset + i64::from(size), size));
                     }
-                    Op::Load { mem, size, .. } => {
-                        if let Value::Offset {
-                            from: Holder::Argument(1),
-                            offset,
-                        } = state.address(mem, 0)
-                        {
-                            fields.insert((offset, size));
-                        }
-                    }
-                    _ => {}
                 }
                 ControlFlow::Continue(())
             });
@@ -64,12 +73,8 @@ fn locate(image: &Image) -> Option<Layout> {
                 };
                 let mut playing = None;
                 flow::walk::<()>(image, pause, limit, |ins, state| {
-                    if let Op::Store {
-                        src: Operand::Imm(0),
-                        mem,
-                        size: 1,
-                        ..
-                    } = ins.op
+                    if let Op::Store { src, mem, size: 1, .. } = ins.op
+                        && state.operand(src) == Value::Constant(0)
                         && let Value::Offset {
                             from: Holder::Argument(0),
                             offset,
@@ -78,7 +83,7 @@ fn locate(image: &Image) -> Option<Layout> {
                     {
                         playing = Some(offset);
                     }
-                    if let Op::Call(Target::Direct(report)) = ins.op
+                    if let Some(report) = callee(ins.op)
                         && let Some(playing) = playing
                         && let Value::Loaded {
                             from: Holder::Argument(0),
@@ -89,31 +94,31 @@ fn locate(image: &Image) -> Option<Layout> {
                             from: Holder::Argument(0),
                             offset: position,
                             size: 8,
-                        } = state.argument(5)
+                        } = (if abi == Abi::Win64 {
+                            state.argument(5)
+                        } else {
+                            state.value(Reg(33))
+                        })
                         && [playing, message, position].into_iter().all(|n| n >= 0)
                         && fields.contains(&(position, 8))
                         && let Some((_, stop)) = image.function_bounds(report)
                     {
-                        let mut found = false;
-                        flow::walk::<()>(image, report, stop, |i, _| {
-                            if let Op::Address { target, .. } = i.op
-                                && let Some(serialize) = image.slot(target + 24, Slots::InImage)
-                                && let Some((start, finish)) = image.function_bounds(serialize)
-                                && start == serialize
-                            {
-                                let mut names = Vec::new();
-                                flow::walk::<()>(image, start, finish, |op, _| {
-                                    if let Op::Address { target, .. } = op.op {
-                                        names.push(target)
-                                    }
-                                    ControlFlow::Continue(())
-                                });
-                                found |= names.len() >= 3
-                                    && image.read(names[0], 10) == Some(b"message_id")
-                                    && image.read(names[1], 19) == Some(b"total_duration_secs")
-                                    && image.read(names[2], 17) == Some(b"end_duration_secs");
-                            }
-                            ControlFlow::Continue(())
+                        let found = flow::addresses(image, report, stop).into_iter().any(|(_, target)| {
+                            let Some(serialize) = image.slot(target + 24, Slots::InImage) else {
+                                return false;
+                            };
+                            let Some((start, finish)) =
+                                image.function_bounds(serialize).filter(|&(s, _)| s == serialize)
+                            else {
+                                return false;
+                            };
+                            let names = flow::addresses(image, start, finish);
+                            let [(_, message), (_, total), (_, end), ..] = names[..] else {
+                                return false;
+                            };
+                            image.read(message, 10) == Some(b"message_id")
+                                && image.read(total, 19) == Some(b"total_duration_secs")
+                                && image.read(end, 17) == Some(b"end_duration_secs")
                         });
                         if found {
                             matches.push((render, message, playing, position));
@@ -126,44 +131,45 @@ fn locate(image: &Image) -> Option<Layout> {
     }
     let [(render, message, playing, position)] = <[_; 1]>::try_from(matches).ok()?;
     let [site] = <[_; 1]>::try_from(image.callers(render)).ok()?;
-    crate::utils::arguments::forwards(image, render, 4).ok()?;
+    arguments::forwards(image, render, first + 3).ok()?;
     let (_, end) = image.function_bounds(render)?;
-    let copy = flow::walk(image, render, end, |ins, state| {
-        if let Op::Call(Target::Direct(target)) = ins.op
-            && state.argument(0) == Value::Argument(0)
-            && matches!(state.argument(1), Value::Stack(_))
+    let copy = flow::walk_with_output(image, render, end, |ins, state| {
+        if let Some(target) = callee(ins.op)
+            && state.value(output) == Value::Output
+            && matches!(state.argument(first), Value::Stack(_))
         {
             return ControlFlow::Break(target);
         }
         ControlFlow::Continue(())
     });
     let player_element = copy.is_some_and(|copy| {
-        let mut halves = [None; 2];
         let mut stored = [false; 2];
-        let copied = flow::walk(image, copy, copy + 64, |ins, state| {
+        let copied = flow::walk_with_output(image, copy, copy + 64, |ins, state| {
             match ins.op {
-                Op::Load { dst, mem, size: 16, .. } => match state.address(mem, 0) {
-                    Value::Argument(1) => halves[0] = Some(dst),
-                    Value::Offset {
-                        from: Holder::Argument(1),
-                        offset: 16,
-                    } => halves[1] = Some(dst),
-                    _ => return ControlFlow::Break(false),
-                },
                 Op::Store {
                     src: Operand::Reg(reg),
+                    pair,
                     mem,
                     size: 16,
-                    ..
-                } => match state.address(mem, 0) {
-                    Value::Argument(0) => stored[0] = halves[0] == Some(reg),
-                    Value::Offset {
-                        from: Holder::Argument(0),
-                        offset: 16,
-                    } => stored[1] = halves[1] == Some(reg),
-                    _ => return ControlFlow::Break(false),
-                },
-                Op::Move { .. } => {}
+                } => {
+                    for (index, reg) in [Some(reg), pair].into_iter().flatten().enumerate() {
+                        let offset = match state.address(mem, index as i64 * 16) {
+                            Value::Output => 0,
+                            Value::Offset {
+                                from: Holder::Output,
+                                offset: 16,
+                            } => 16,
+                            _ => return ControlFlow::Break(false),
+                        };
+                        stored[offset as usize / 16] = state.value(reg)
+                            == Value::Loaded {
+                                from: Holder::Argument(0),
+                                offset,
+                                size: 16,
+                            };
+                    }
+                }
+                Op::Load { size: 16, .. } | Op::Move { .. } => {}
                 Op::Return => return ControlFlow::Break(stored == [true, true]),
                 _ => return ControlFlow::Break(false),
             }
@@ -172,15 +178,15 @@ fn locate(image: &Image) -> Option<Layout> {
         let Some((start, end)) = image.function_bounds(site) else {
             return false;
         };
-        let mut output = None;
+        let mut slot = None;
         copied == Some(true)
             && flow::walk(image, start, end, |ins, state| {
-                if ins.at == site && matches!(state.argument(0), Value::Stack(_)) {
-                    output = Some(state.argument(0));
-                } else if let Some(slot) = output
-                    && let Op::Call(target) = ins.op
+                if ins.at == site && matches!(state.value(output), Value::Stack(_)) {
+                    slot = Some(state.value(output));
+                } else if let Some(slot) = slot
+                    && matches!(ins.op, Op::Call(_))
                 {
-                    return ControlFlow::Break(target == Target::Direct(copy) && state.argument(1) == slot);
+                    return ControlFlow::Break(callee(ins.op) == Some(copy) && state.argument(first) == slot);
                 }
                 ControlFlow::Continue(())
             }) == Some(true)
@@ -289,15 +295,17 @@ pub fn install(image: &Image) -> String {
 #[test]
 fn locates_background_voice_player() {
     use crate::utils::pins::{Offset, Pins};
-    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let layout = locate(&image).unwrap();
-    assert!(layout.player_element);
-    let mut pins = Pins::open(&image, "voice_playback");
-    pins.address("site", layout.site);
-    pins.address("render", layout.render);
-    pins.pin("message_offset", Some(Offset(layout.message)));
-    pins.pin("playing_offset", Some(Offset(layout.playing)));
-    pins.pin("position_offset", Some(Offset(layout.position)));
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let layout = locate(&image).unwrap_or_else(|| panic!("{variable}: missing voice player"));
+        assert!(layout.player_element, "{variable}");
+        let mut pins = Pins::open(&image, "voice_playback");
+        pins.address("site", layout.site);
+        pins.address("render", layout.render);
+        pins.pin("message_offset", Some(Offset(layout.message)));
+        pins.pin("playing_offset", Some(Offset(layout.playing)));
+        pins.pin("position_offset", Some(Offset(layout.position)));
+    }
 }

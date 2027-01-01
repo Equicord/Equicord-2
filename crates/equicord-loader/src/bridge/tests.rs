@@ -4265,6 +4265,10 @@ fn message_click_actions_cancel_on_press_and_continue_after_a_failed_reaction() 
 #[test]
 fn message_click_actions_choose_reactions_and_open_existing_threads() {
     let mut rig = Rig::new();
+    plugins::natives::register("emojiCategory", |args| {
+        assert_eq!(args[0], 1);
+        Ok(json!((0..25).map(|i| format!("animal{i}")).collect::<Vec<_>>()))
+    });
     plugins::natives::register("searchEmoji", |args| {
         assert_eq!(args[0], "fire");
         Ok(json!(["🔥"]))
@@ -4304,6 +4308,22 @@ fn message_click_actions_choose_reactions_and_open_existing_threads() {
     assert_eq!(
         rig.render_ui(plugin, "additionalReactEmojis").unwrap()["children"][1]["value"],
         ""
+    );
+    rig.ui_action(plugin, "reactEmoji", "category", Some("Animals & Nature"));
+    let page = rig.render_ui(plugin, "reactEmoji").unwrap();
+    assert_valid_ui_node(&page, plugin);
+    assert_eq!(page["children"][0]["children"].as_array().unwrap().len(), 24);
+    assert_eq!(page["children"][0]["children"][0]["label"], "animal0");
+    rig.ui_action(plugin, "reactEmoji", "next", None);
+    let page = rig.render_ui(plugin, "reactEmoji").unwrap();
+    assert_eq!(page["children"][0]["children"][0]["label"], "animal24");
+    assert_eq!(page["children"][3]["children"][3]["disabled"], true);
+    rig.ui_action(plugin, "additionalReactEmojis", "category", Some("Server emoji"));
+    let server = rig.render_ui(plugin, "additionalReactEmojis").unwrap();
+    assert_eq!(server["children"][0]["children"][0]["action"], "pick:firecat:60");
+    assert_eq!(
+        rig.render_ui(plugin, "reactEmoji").unwrap()["children"][0]["children"][0]["label"],
+        "animal24"
     );
     rig.ui_action(plugin, "reactEmoji", "search", Some(":Fire:"));
     let results = rig.render_ui(plugin, "reactEmoji").unwrap();

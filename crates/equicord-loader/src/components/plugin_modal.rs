@@ -30,6 +30,7 @@ static PLACE_IDS: Places<MOST_PLACES> = Places::new();
 /// The place each node of the open modal holds, by its kind, its id (or action) and which occurrence of that it is.
 static PLACE_KEYS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static PLACES_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+static AUTO_FOCUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_ACTIONS: Mutex<BTreeMap<&'static str, String>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
@@ -440,19 +441,20 @@ fn button_place(kind: PlaceKind, name: &str, action: &str) -> Option<&'static st
     }
 }
 
-fn input_place(id: &str, action: &str) -> Option<&'static str> {
+fn input_place(id: &str, action: &str, auto_focus: bool) -> Option<(&'static str, bool)> {
     let place = place(PlaceKind::Input, id)?;
     INPUT_ACTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(place, action.to_owned());
-    Some(place)
+    Some((place, auto_focus && !AUTO_FOCUSED.swap(true, Ordering::Relaxed)))
 }
 
 /// Forget the places, typed text and input actions of the modal that was open, so the next one starts afresh.
 fn forget_places() {
     super::settings::tabs::plugins::mask_component_input();
     *PLACE_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    AUTO_FOCUSED.store(false, Ordering::Relaxed);
     forget_text_inputs(MODAL_PLACE_PREFIX);
     INPUT_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -1670,7 +1672,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let placeholder =
                 interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
-            let Some(place) = input_place(id, action) else {
+            let Some((place, focus)) = input_place(id, action, node["autoFocus"] == true) else {
                 return g.text(value, 13.0, 0.0, MUTED);
             };
             let holder = || {
@@ -1682,6 +1684,11 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 .then(|| g.text_area(holder, place, value, placeholder, on_modal_input))
                 .flatten()
                 .or_else(|| g.text_input(holder, place, value, placeholder, on_modal_input))
+                .inspect(|_| {
+                    if focus {
+                        g.focus_text_input(place);
+                    }
+                })
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "slider" => {
@@ -1996,12 +2003,15 @@ mod tests {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let a = input_place("a", "save a").unwrap();
-        let b = input_place("b", "save b").unwrap();
+        let (a, focus) = input_place("a", "save a", false).unwrap();
+        assert!(!focus);
+        let (b, focus) = input_place("b", "save b", true).unwrap();
+        assert!(focus);
+        assert!(!input_place("c", "save c", true).unwrap().1);
         begin_render();
         let button = button_place(PlaceKind::Button, "nobody", "click").unwrap();
-        assert_eq!(input_place("a", "save a"), Some(a));
-        assert_eq!(input_place("b", "save b"), Some(b));
+        assert_eq!(input_place("a", "save a", false), Some((a, false)));
+        assert_eq!(input_place("b", "save b", true), Some((b, false)));
         assert!(![a, b].contains(&button));
         assert_eq!(input_action(a).as_deref(), Some("save a"));
     }
@@ -2192,10 +2202,14 @@ mod tests {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let a = input_place("a", "save a").unwrap();
+        let (a, focus) = input_place("a", "save a", true).unwrap();
+        assert!(focus);
         super::super::gpui::remember_text_input(a);
         open_custom(2, "nobody".to_owned(), "Second".to_owned(), None, json!({}), Vec::new());
         assert!(!super::super::gpui::has_text_input(a));
         assert_eq!(input_action(a), None);
+        begin_render();
+        assert!(input_place("a", "save a", true).unwrap().1);
+        forget_places();
     }
 }

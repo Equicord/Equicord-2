@@ -67,7 +67,7 @@ function buildBody(): Equicord.UiNode {
         type: "stack",
         gap: 12,
         children: [
-            { type: "input", id: "draft-search", value: search, placeholder: "Search channels, servers, or draft text", action: "search" },
+            { type: "input", id: "draft-search", autoFocus: true, value: search, placeholder: "Search channels, servers, or draft text", action: "search" },
             { type: "text", text: `${count} ${drafts.length === 1 ? "draft" : "drafts"}`, size: 12, color: "muted" },
             results.length
                 ? {

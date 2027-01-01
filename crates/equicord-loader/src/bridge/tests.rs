@@ -28061,6 +28061,7 @@ fn draft_navigator_refreshes_channel_names_and_closes_on_account_switch() {
     rig.ui_action(plugin, "", "open", None);
     rig.pump();
     assert!(rig.storage(plugin)["body"].to_string().contains("#before"));
+    assert_eq!(rig.storage(plugin)["body"]["children"][0]["autoFocus"], true);
     rig.after("test:switch", r#"{"id":"1","name":"after"}"#);
     rig.after("CHANNEL_UPDATE", r#"{"id":"42","name":"after"}"#);
     rig.pump();

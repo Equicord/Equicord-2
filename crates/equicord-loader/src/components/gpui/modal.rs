@@ -181,6 +181,7 @@ struct Inputs {
     input_child: usize,
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+static FIELD_FOCUS: OnceLock<usize> = OnceLock::new();
 struct PasswordInput {
     editor_at: usize,
     set_masked: usize,
@@ -2304,7 +2305,6 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
-#[cfg(test)]
 fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
     let release = image
         .function_start(anchor(image, b"focus handle missing")?)
@@ -4027,6 +4027,27 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         }
         Err(err) => crate::log(&format!("settings: multiline inputs unavailable: {err}")),
     }
+    let editor = inputs.value_at + size_of::<SharedString>();
+    match image.cached_locate(
+        "gpui::field_focus",
+        |&focus, w| {
+            w.proof_code(lookup.function);
+            w.usize(lookup.entities);
+            w.usize(editor);
+            w.code(focus);
+        },
+        |r| {
+            (r.usize()? == lookup.entities && r.usize()? == editor)
+                .then(|| r.code())
+                .flatten()
+        },
+        || field_focus(image, lookup, editor),
+    ) {
+        Ok(focus) => {
+            let _ = FIELD_FOCUS.set(focus);
+        }
+        Err(err) => crate::log(&format!("settings: input autofocus unavailable: {err}")),
+    }
     match prepare_password_input(image, &inputs) {
         Ok(password) => {
             let _ = PASSWORD_INPUT.set(password);
@@ -4402,6 +4423,39 @@ impl Gpui {
         }
         self.text_input(|| self.div(), id, value, "", edited)
             .map(|input| (input, false))
+    }
+
+    pub(crate) fn focus_text_input(&self, id: &str) {
+        let (Some(inputs), Some(&focus)) = (INPUTS.get(), FIELD_FOCUS.get()) else {
+            return;
+        };
+        let app = RENDER_APP.load(Ordering::Relaxed);
+        let window = RENDER_WINDOW.load(Ordering::Relaxed);
+        if app == 0 || window == 0 {
+            return;
+        }
+        let Some(handle) = FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|field| field.handle)
+        else {
+            return;
+        };
+        let [generation, slot] = [0, 4].map(|at| u32::from_le_bytes(handle[at..at + 4].try_into().unwrap()));
+        // SAFETY: The live FieldState owns the editor. Its focus method borrows the render window and Context.
+        unsafe {
+            let lookup: extern "C" fn(usize, u32, u32) -> *mut u8 = transmute(inputs.lookup.function);
+            let state = lookup(app + inputs.lookup.entities, generation, slot);
+            if state.is_null() {
+                return;
+            }
+            let mut context = [0usize; 5];
+            context[0] = app;
+            std::ptr::copy_nonoverlapping(handle.as_ptr(), context.as_mut_ptr().add(1).cast(), handle.len());
+            let focus: extern "C-unwind" fn(*mut u8, usize, *mut usize) = transmute(focus);
+            focus(state, window, context.as_mut_ptr());
+        }
     }
 
     pub fn text_input(

@@ -8899,6 +8899,80 @@ fn dearrow_shares_pending_requests_and_skips_replaced_videos_with_the_button_hid
 }
 
 #[test]
+fn fix_images_quality_resumes_only_the_animations_it_paused() {
+    let mut rig = Rig::new();
+    let plugin = "FixImagesQuality";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FixImagesQuality\n"))
+        .unwrap();
+    settings_model::set("plugins.FixImagesQuality.enabled", true);
+    let key = "plugins.FixImagesQuality.originalImagesInChat";
+    settings_model::set(key, false);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let tick, focused = true, channel = "70";
+        equicord.gateway.on("test:focus", value => { focused = value; tick?.(); });
+        equicord.gateway.on("equicord:channel-select", ({channelId}) => channel = channelId);
+        ((equicord, setInterval, clearInterval) => {
+        "#,
+            code,
+            r#"
+        })({...equicord,
+            stores: {...equicord.stores, windowFocused: () => focused, activeChannelId: () => channel},
+        }, fn => (tick = fn, 1), () => tick = undefined);
+        "#,
+        ]
+        .concat(),
+    );
+    crate::api::state::reset();
+    let gif = "https://media.discordapp.net/attachments/1/2/pic.gif?hm=abc";
+    let message = json!({"id":"704", "channel_id":"70", "attachments":[
+        {"content_type":"image/gif","proxy_url":gif},
+        {"content_type":"image/gif","proxy_url":format!("{gif}&animated=false&format=webp")},
+        {"content_type":"image/webp","proxy_url":"https://media.discordapp.net/attachments/1/3/a.webp?format=webp"},
+        {"content_type":"video/mp4","proxy_url":gif}
+    ]});
+    crate::api::state::ingest("MESSAGE_CREATE", &message.to_string());
+    let urls = || {
+        let message: Value = serde_json::from_str(&crate::api::state::query_json("message", "70", "704")).unwrap();
+        message["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["proxy_url"].clone())
+            .collect::<Vec<_>>()
+    };
+    rig.after("equicord:messages-loaded", r#"{"channelId":"70"}"#);
+    let playing = urls();
+    assert_eq!(playing[0], format!("{gif}&animated=true"));
+    rig.after("test:focus", "false");
+    let paused = urls();
+    assert_eq!(paused[0], format!("{gif}&animated=false&format=webp"));
+    assert_eq!(paused[1], playing[1]);
+    assert!(paused[2].as_str().unwrap().contains("animated=false"));
+    assert_eq!(paused[3], gif);
+    rig.after("equicord:channel-select", r#"{"channelId":"71"}"#);
+    rig.after("test:focus", "true");
+    assert_eq!(urls(), playing);
+    rig.after("equicord:channel-select", r#"{"channelId":"70"}"#);
+    rig.after("test:focus", "false");
+    assert_eq!(urls(), paused);
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    let originals = urls();
+    assert_eq!(
+        originals[0],
+        "https://cdn.discordapp.com/attachments/1/2/pic.gif?hm=abc&animated=true"
+    );
+    assert!(originals[1].as_str().unwrap().contains("animated=false"));
+    settings_model::remove(key);
+    crate::api::state::reset();
+}
+
+#[test]
 fn fix_images_quality_updates_history_once_and_keeps_frozen_gifs() {
     use crate::plugin_api::{extensions, message_accessories};
 
@@ -8916,10 +8990,12 @@ fn fix_images_quality_updates_history_once_and_keeps_frozen_gifs() {
             "((equicord) => {\n",
             code,
             r#"
-        })({...equicord, messages: {...equicord.messages, updateMessage(channel, id, patch) {
-            equicord.storage.set(id, patch);
-            return true;
-        }}});"#,
+        })({...equicord, stores: {...equicord.stores, windowFocused: () => true},
+            messages: {...equicord.messages, updateMessage(channel, id, patch) {
+                equicord.storage.set(id, patch);
+                return true;
+            }}
+        });"#,
         ]
         .concat(),
     );

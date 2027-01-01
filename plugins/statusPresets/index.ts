@@ -175,25 +175,27 @@ definePlugin({
                     keepStatus({ text, emojiInfo, clearAfter });
                 },
             });
-            const remove: Equicord.ContextMenuRow[] = [];
-            for (const [key, status] of Object.entries(settings.store.StatusPresets)) {
+            const nitro = hasNitro();
+            for (const [index, [key, status]] of Object.entries(settings.store.StatusPresets).entries()) {
                 if (!status) continue;
-                const label = statusLabel(status);
                 items.push({
-                    id: "status-presets-apply-" + remove.length, label,
-                    disabled: status.emojiInfo?.id != null && !hasNitro(),
+                    id: "status-presets-apply-" + index,
+                    label: statusLabel(status),
+                    disabled: status.emojiInfo?.id != null && !nitro,
                     onClick: () => setStatus(status),
-                });
-                remove.push({
-                    id: "status-presets-delete-" + remove.length, label,
-                    onClick() {
-                        const next = { ...settings.store.StatusPresets };
-                        delete next[key];
-                        settings.store.StatusPresets = next;
-                    },
+                    children: [{
+                        id: "status-presets-delete-" + index,
+                        label: "Delete Preset",
+                        icon: "icons/Trash.svg",
+                        danger: true,
+                        onClick() {
+                            const next = { ...settings.store.StatusPresets };
+                            delete next[key];
+                            settings.store.StatusPresets = next;
+                        },
+                    }],
                 });
             }
-            if (remove.length) items.push({ id: "status-presets-remove", label: "Delete Preset", children: remove });
             if (!items.length) return;
             const presets = { id: "status-presets", label: "Status Presets", children: items };
             const groups = children.filter(Array.isArray);

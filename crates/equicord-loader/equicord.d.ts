@@ -229,6 +229,7 @@ declare namespace Equicord {
 
     interface ContextMenuChildItem {
         type?: "separator";
+        icon?: string;
         separator?: boolean;
         id?: string;
         label?: string;
@@ -281,7 +282,6 @@ declare namespace Equicord {
 
     /** A row as a patch sees it. Rows already in the menu carry `native`, they can be moved or removed but not changed. */
     interface ContextMenuRow extends ContextMenuChildItem {
-        icon?: string;
         readonly native?: number;
     }
 

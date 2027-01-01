@@ -13754,10 +13754,16 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
             panic!("missing preset menu")
         };
         assert!(rows.contains(action), "{rows}");
-        assert_eq!(
-            serde_json::from_str::<Value>(&rows).unwrap()["children"][0][0]["native"],
-            0
-        );
+        let group = &serde_json::from_str::<Value>(&rows).unwrap()["children"][0];
+        assert_eq!(group[0]["native"], 0);
+        if action == "status-presets-apply-0" {
+            let preset = &group[1]["children"][1];
+            assert_eq!(preset["id"], action);
+            assert_eq!(preset["submenuClick"], true);
+            assert_eq!(preset["children"][0]["id"], "status-presets-delete-0");
+            assert_eq!(preset["children"][0]["danger"], true);
+            assert!(!rows.contains("status-presets-remove"));
+        }
         rig.click("context_menu", plugin, action, json!({"target":"account"}));
         if action == "status-presets-keep" {
             assert_eq!(settings_model::value(key).unwrap()["Focus"]["clearAfter"], 60000);
@@ -13826,8 +13832,20 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     assert_eq!(row["children"][1]["children"][0]["disabled"], true);
     rig.ui_action(plugin, "StatusPresets", "apply:Lunch", None);
     assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
-    rig.ui_action(plugin, "StatusPresets", "delete:Lunch", None);
+    let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu) else {
+        panic!("missing custom emoji preset")
+    };
+    let lunch = &serde_json::from_str::<Value>(&rows).unwrap()["children"][0][1]["children"][2];
+    assert_eq!(lunch["disabled"], true);
+    assert_eq!(lunch["children"][0]["id"], "status-presets-delete-1");
+    rig.click(
+        "context_menu",
+        plugin,
+        "status-presets-delete-1",
+        json!({"target":"account"}),
+    );
     assert!(settings_model::value(key).unwrap().get("Lunch").is_none());
+    assert!(settings_model::value(key).unwrap().get("").is_some());
     settings_model::write_quiet(key, None);
 }
 

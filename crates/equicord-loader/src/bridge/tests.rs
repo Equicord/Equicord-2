@@ -8951,6 +8951,88 @@ fn scheduled_attachments_stay_with_the_sender_and_survive_a_failed_post() {
 }
 
 #[test]
+fn scheduled_messages_reattach_matching_files_before_an_explicit_retry() {
+    let mut rig = Rig::new();
+    let plugin = "ScheduledMessages";
+    settings_model::set("plugins.ScheduledMessages.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ScheduledMessages\n"))
+        .unwrap();
+    rig.load(plugin,&[r#"
+        equicord.storage.set("scheduledQueue",[{id:"m",channelId:"55",authorId:"100",content:"caption",sendAt:1,failedStatus:400,
+            attachments:[{id:"0",filename:"SPOILER_a.png",uploaded_filename:"old/a",description:"alt"},
+                {id:"1",filename:"b.txt",uploaded_filename:"old/b"}]}]);
+        let modal, names=[], posts=[], puts=[];
+        equicord.gateway.on("test:action",({action,files})=>{names=files;return modal.onAction(action);});
+        ((equicord,fetch)=>{
+    "#,code,r#"
+        })({...equicord,
+            stores:{...equicord.stores, me:()=>({id:"100"}),channel:id=>({id,type:0,name:"chat"})},
+            files:{...equicord.files,pickFiles:async()=>names?.map(name=>({name,bytes:new Uint8Array([name.charCodeAt(0)])}))},
+            native:{...equicord.native,showToast(){}},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts){
+                modal=opts;
+                equicord.storage.set("view",opts.body);
+                return {native:true,update(){},close(){}};
+            }}},
+            RestAPI:{...equicord.RestAPI,post:async({url,body})=>{
+                posts.push(url);
+                equicord.storage.set("posts",posts);
+                if(url.endsWith("/attachments")){
+                    equicord.storage.set("requested",body.files);
+                    return {body:{attachments:[1,0].map(id=>({id,upload_url:"https://example.invalid/"+id,upload_filename:"new/"+id}))}};
+                }
+                equicord.storage.set("sent",body);
+                return {body:{id:"42"}};
+            }}
+        },async(url,opts)=>{
+            puts.push([url,opts.method,opts.body[0]]);
+            equicord.storage.set("puts",puts);
+            return {ok:true};
+        });
+    "#].concat());
+    rig.pump();
+    rig.after(
+        "equicord:extension-context",
+        r#"{"slot":"chat_button","owner":"ScheduledMessages","id":"scheduled-messages-toggle","channelId":"55"}"#,
+    );
+    assert!(rig.storage(plugin)["view"].to_string().contains("reattach:m"));
+    for files in [json!(null), json!(["a.png"]), json!(["wrong.png", "b.txt"])] {
+        rig.after("test:action", &json!({"action":"reattach:m","files":files}).to_string());
+        rig.pump();
+        assert!(rig.storage(plugin)["posts"].is_null());
+    }
+    rig.after("test:action", r#"{"action":"reattach:m","files":["b.txt","a.png"]}"#);
+    rig.pump();
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["posts"], json!(["/channels/55/attachments"]));
+    assert_eq!(saved["requested"][0]["filename"], "SPOILER_a.png");
+    assert_eq!(
+        saved["puts"],
+        json!([
+            ["https://example.invalid/0", "PUT", 97],
+            ["https://example.invalid/1", "PUT", 98]
+        ])
+    );
+    assert_eq!(
+        saved["scheduledQueue"][0]["attachments"][0]["uploaded_filename"],
+        "new/0"
+    );
+    rig.after("test:action", r#"{"action":"retry:m"}"#);
+    rig.pump();
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["sent"]["content"], "caption");
+    assert_eq!(
+        saved["sent"]["attachments"],
+        json!([
+            {"id":"0","filename":"SPOILER_a.png","uploaded_filename":"new/0","description":"alt"},
+            {"id":"1","filename":"b.txt","uploaded_filename":"new/1"}
+        ])
+    );
+}
+
+#[test]
 fn scheduled_messages_delete_one_pending_item_while_another_is_sending() {
     let mut rig = Rig::new();
     let plugin = "ScheduledMessages";

@@ -1,5 +1,6 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
 import { sendBotMessage } from "@api/Commands";
+import { pickFiles, uploadAttachments } from "@api/Files";
 import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -362,8 +363,12 @@ function openViewScheduledModal(): void {
                             { type: "text", text: preview(item, 200) },
                         ],
                     },
+                    ...(item.failedStatus && item.attachments?.length ? [{
+                        type: "button" as const, id: "reattach-" + item.id, action: "reattach:" + item.id,
+                        label: "Reattach", variant: "secondary" as const, size: "small" as const, disabled: inFlightIds.has(item.id),
+                    }] : []),
                     ...(item.failedStatus ? [{
-                        type: "button" as const, id: "retry-" + item.id, action: "retry:" + item.id,
+                        type: "button" as const, id: "retry-" + item.id, action: "retry:" + item.id, disabled: inFlightIds.has(item.id),
                         label: "Retry", variant: "secondary" as const, size: "small" as const,
                     }] : []),
                     {
@@ -388,7 +393,7 @@ function openViewScheduledModal(): void {
         onClose() {
             if (refreshScheduled === refresh) refreshScheduled = undefined;
         },
-        onAction(action) {
+        async onAction(action) {
             if (!running || refreshScheduled !== refresh) return;
             if (action === "close") {
                 refreshScheduled = undefined;
@@ -413,6 +418,41 @@ function openViewScheduledModal(): void {
                         { label: "Clear All", variant: "danger", action: "confirm" },
                     ],
                 });
+                return;
+            } else if (action.startsWith("reattach:")) {
+                const item = queue.find(m => m.id === action.slice(9));
+                if (!item?.failedStatus || !item.attachments?.length || !forCurrentUser(item) || inFlightIds.has(item.id)) return;
+                const files = item.attachments;
+                const active = () => running && refreshScheduled === refresh && forCurrentUser(item);
+                inFlightIds.add(item.id);
+                try {
+                    refresh();
+                    const picked = await pickFiles({ multiple: true });
+                    if (!picked?.length || !active()) return;
+                    const ordered = [];
+                    for (const { filename } of files) {
+                        const index = picked.findIndex(file => file.name === filename || "SPOILER_" + file.name === filename);
+                        if (index < 0) break;
+                        ordered.push({ name: filename, bytes: picked.splice(index, 1)[0].bytes });
+                    }
+                    if (picked.length || ordered.length !== files.length) {
+                        showToast?.("Choose the files listed in this message.", "warning");
+                        return;
+                    }
+                    const uploaded = await uploadAttachments(item.channelId, ordered, active);
+                    if (!uploaded || !active()) return;
+                    const latest = loadQueue();
+                    const current = latest.find(m => m.id === item.id);
+                    if (!current?.failedStatus || !forCurrentUser(current)) return;
+                    current.attachments = files.map((file, i) => ({ ...file, uploaded_filename: uploaded[i].uploaded_filename }));
+                    saveQueue(latest);
+                    showToast?.("Files replaced. Select Retry to send.", "success");
+                } catch {
+                    if (active()) showToast?.("Could not replace the attachments.", "danger");
+                } finally {
+                    inFlightIds.delete(item.id);
+                    if (active()) refresh();
+                }
                 return;
             } else if (action.startsWith("retry:")) {
                 const item = queue.find(m => m.id === action.slice(6));

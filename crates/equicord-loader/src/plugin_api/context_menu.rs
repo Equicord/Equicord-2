@@ -1692,6 +1692,8 @@ fn transform_menu_slice(
         let submenu_vt = &SUBMENU_CALLBACK_VTABLE as *const MenuCallbackVtable as usize as u64;
         let mut already_injected = false;
         let mut has_custom_header = false;
+        let edit = EDIT_ROLE_CALLBACK.get().copied();
+        let mut edit_row = None;
         let stride = ENTRY_STRIDE.load(Ordering::Relaxed);
         for i in 0..entries_len {
             // SAFETY: `i < entries_len` and each `MenuEntry` is `stride` bytes.
@@ -1700,9 +1702,13 @@ fn transform_menu_slice(
             if disc == 5 {
                 has_custom_header = true;
             }
-            if (disc == 2 && unsafe { entry.add(24).cast::<u64>().read_unaligned() } == action_vt)
-                || (disc == 1 && unsafe { entry.add(16).cast::<u64>().read_unaligned() } == submenu_vt)
-            {
+            if disc == 2 {
+                let vtable = unsafe { entry.add(24).cast::<u64>().read_unaligned() };
+                already_injected |= vtable == action_vt;
+                if edit == Some(vtable as usize) && edit_row.replace(i).is_some() {
+                    return None;
+                }
+            } else if disc == 1 && unsafe { entry.add(16).cast::<u64>().read_unaligned() } == submenu_vt {
                 already_injected = true;
             }
         }
@@ -1713,6 +1719,8 @@ fn transform_menu_slice(
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
         let classified = if search.is_some() || is_message_menu(&ids) {
             Some("message")
+        } else if edit_row.is_some() {
+            Some("guild-settings-role-context")
         } else {
             classify_menu(&labels)
         };
@@ -1777,20 +1785,24 @@ fn transform_menu_slice(
             }
             buf.push(raw);
         }
-        let localized = if classified.is_none() {
-            Some(("roleId", localized_role(&buf[0], callbacks, ctx.guild_id)?))
-        } else {
-            None
-        };
         harvest_native_styles(&buf);
 
         if is_deleted_message {
             strip_menu_entries(&mut buf, DELETED_MESSAGE_ACTIONS, true);
         }
+        let mut subject = menu_subject(target, &buf, callbacks);
+        if classified.is_none() || (target == "guild-settings-role-context" && edit_row.is_some()) {
+            let row = &buf[edit_row.unwrap_or(0)];
+            let role = ("roleId", localized_role(row, callbacks, edit, ctx.guild_id)?);
+            if subject.is_some_and(|other| other != role) {
+                return None;
+            }
+            subject = Some(role);
+        }
         let details = MenuDetails {
             search_result: search.is_some(),
             selection: take_selection(target, &ctx, &buf),
-            subject: localized.or_else(|| menu_subject(target, &buf, callbacks)),
+            subject,
         };
         if target == "image-context" && matches!(details.subject, Some(("attachmentId", _))) {
             target = "attachment-link-context";
@@ -2019,8 +2031,22 @@ fn copy_callback_id(entry: &MenuEntry, callbacks: &[usize]) -> Option<String> {
     unsafe { read_string((rc + 24) as *const usize, 20) }
 }
 
-fn localized_role(entry: &MenuEntry, callbacks: &[usize], guild_id: u64) -> Option<u64> {
-    let raw = copy_callback_id(entry, callbacks)?;
+fn localized_role(entry: &MenuEntry, callbacks: &[usize], edit: Option<usize>, guild_id: u64) -> Option<u64> {
+    let vt = usize::from_ne_bytes(entry.0[24..32].try_into().ok()?);
+    let raw = if edit == Some(vt) && entry.0[..8] == 2u64.to_ne_bytes() {
+        let rc = usize::from_ne_bytes(entry.0[16..24].try_into().ok()?);
+        if !crate::utils::sys::is_plausible_ptr(rc) {
+            return None;
+        }
+        // SAFETY: the Edit Role vtable verifies two u64 captures after the live Rc counts.
+        let [guild, role] = unsafe { ((rc + 16) as *const [u64; 2]).read_unaligned() };
+        if guild != guild_id {
+            return None;
+        }
+        role.to_string()
+    } else {
+        copy_callback_id(entry, callbacks)?
+    };
     let id = raw.parse().ok()?;
     if !extensions::is_snowflake(id) || id == guild_id || raw != id.to_string() {
         return None;
@@ -5147,7 +5173,7 @@ mod tests {
     }
 
     #[test]
-    fn localized_copy_id_requires_a_cached_role_in_the_current_guild() {
+    fn localized_role_actions_require_a_cached_role_in_the_current_guild() {
         let _lock = crate::api::settings_model::tests::LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner());
@@ -5163,10 +5189,21 @@ mod tests {
             "GUILD_CREATE",
             &json!({ "id": guild.to_string(), "roles": [{"id": text}] }).to_string(),
         );
-        assert_eq!(localized_role(&entry, &[123], guild), Some(role));
-        assert_eq!(localized_role(&entry, &[456], guild), None);
-        assert_eq!(localized_role(&entry, &[123], guild + 1), None);
-        assert_eq!(localized_role(&entry, &[123], role), None);
+        assert_eq!(localized_role(&entry, &[123], Some(456), guild), Some(role));
+        assert_eq!(localized_role(&entry, &[456], None, guild), None);
+        assert_eq!(localized_role(&entry, &[123], None, guild + 1), None);
+        assert_eq!(localized_role(&entry, &[123], None, role), None);
+
+        let edit = [1, 1, guild, role];
+        entry.0[16..24].copy_from_slice(&(edit.as_ptr() as usize).to_ne_bytes());
+        entry.0[24..32].copy_from_slice(&456usize.to_ne_bytes());
+        assert_eq!(localized_role(&entry, &[], Some(456), guild), Some(role));
+        assert_eq!(localized_role(&entry, &[], Some(456), guild + 1), None);
+        assert_eq!(localized_role(&entry, &[], Some(789), guild), None);
+        assert_eq!(localized_role(&entry, &[], None, guild), None);
+        let other = [1, 1, guild, role + 1];
+        entry.0[16..24].copy_from_slice(&(other.as_ptr() as usize).to_ne_bytes());
+        assert_eq!(localized_role(&entry, &[], Some(456), guild), None);
         crate::api::state::reset();
     }
 

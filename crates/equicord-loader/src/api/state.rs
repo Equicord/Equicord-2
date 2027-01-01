@@ -1688,7 +1688,6 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
     }
 }
 
-#[cfg(any(test, target_arch = "x86_64"))]
 pub fn hide_profile_theme(user: u64) -> bool {
     user != 0
         && crate::api::settings_model::get_or("plugins.NoProfileThemes.enabled", false)

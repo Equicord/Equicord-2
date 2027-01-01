@@ -5936,6 +5936,49 @@ fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
 }
 
 #[test]
+fn text_replace_keeps_a_full_channel_page_until_disabled() {
+    use crate::api::{gateway, state};
+    use crate::plugin_api::{extensions, message_accessories};
+
+    let mut rig = Rig::new();
+    state::reset();
+    gateway::enable_local();
+    settings_model::put(
+        "plugins.TextReplace.stringRules",
+        json!([{"find":"hi","replace":"hello","scope":"othersMessages"}]),
+    );
+    rig.builtin("TextReplace");
+    rig.after("READY", r#"{"user":{"id":"100"}}"#);
+    let channel = 100000000000000010u64;
+    let first = 111111111111111123u64;
+    for id in first..first + 100 {
+        state::ingest(
+            "MESSAGE_CREATE",
+            &json!({"id":id.to_string(),"channel_id":channel.to_string(),"author":{"id":"200"},"content":"hi"})
+                .to_string(),
+        );
+        message_accessories::resolve(channel, id, extensions::visible_for_slot("message_accessory"), || None);
+        rig.pump();
+    }
+    let contents = || {
+        std::iter::from_fn(gateway::next_local_frame)
+            .map(|frame| serde_json::from_slice::<Value>(&frame.bytes).unwrap()["d"]["content"].clone())
+            .collect::<Vec<_>>()
+    };
+    let displayed = contents();
+    rig.disable("TextReplace");
+    let restored = contents();
+    gateway::disable_local();
+    state::reset();
+    settings_model::put("plugins.TextReplace.stringRules", json!([]));
+    plugins::unregister("TextReplace");
+    assert_eq!(displayed.len(), 100);
+    assert!(displayed.iter().all(|text| text == "hello"));
+    assert_eq!(restored.len(), 100);
+    assert!(restored.iter().all(|text| text == "hi"));
+}
+
+#[test]
 fn blur_nsfw_native_hover_keeps_attachment_names() {
     let mut rig = Rig::new();
     plugins::natives::register("mediaHoverBlur", |_| Ok(json!(true)));

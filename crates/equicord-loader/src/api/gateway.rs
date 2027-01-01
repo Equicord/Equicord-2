@@ -198,7 +198,7 @@ pub const LOCAL_EVENTS: [&str; 11] = [
     "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
-const DISPLAY_QUEUE: usize = 256;
+const DISPLAY_QUEUE: usize = 600;
 
 pub(crate) enum PatchMode {
     Display,

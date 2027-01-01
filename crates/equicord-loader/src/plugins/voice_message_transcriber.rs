@@ -289,7 +289,7 @@ fn transcribe(
         .current_dir(&work)
         .arg("-m")
         .arg(path)
-        .args(["-l", language, "-nt", "-np", "-otxt", "-f", "-"]);
+        .args(["-l", language, "-nt", "-np", "-of", "transcript", "-f", "-"]);
     if request["gpu"] != true {
         whisper.arg("-ng");
     }
@@ -299,7 +299,7 @@ fn transcribe(
     let mut text = String::new();
     report("Transcribing...");
     let result = run_until(&mut whisper, wav, 600, || cancelled.load(Ordering::Acquire));
-    let _ = std::fs::remove_file(work.join("-.txt"));
+    let _ = std::fs::remove_file(work.join("transcript.txt"));
     let _ = std::fs::remove_dir(work);
     result
         .map_err(|_| "Whisper failed. Check the model and language settings")?

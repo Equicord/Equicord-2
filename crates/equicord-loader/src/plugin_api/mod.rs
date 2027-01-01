@@ -36,6 +36,8 @@ macro_rules! sret_target {
     }};
 }
 
+pub(crate) use {sret_entry, sret_target};
+
 pub mod audio_player;
 pub mod badges;
 pub mod button_menu;

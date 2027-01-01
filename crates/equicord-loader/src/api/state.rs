@@ -504,6 +504,19 @@ fn record_user(state: &mut ClientState, user: &Value) {
     state.users.insert(id.to_owned(), encoded);
 }
 
+fn record_relationship(state: &mut ClientState, relationship: &Value) {
+    let Some(id) = relationship["id"].as_str() else { return };
+    if let Some(user) = relationship.get("user") {
+        record_user(state, user);
+    }
+    let kind = relationship["type"].as_u64();
+    state.relationships.insert(id.to_owned(), (kind, compact(relationship)));
+}
+
+fn array_items(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
 fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
     let Some(id) = ch.get("id").and_then(Value::as_str) else {
         return;
@@ -578,7 +591,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
     let is_partial = guild.get("data_mode").and_then(Value::as_str) == Some("partial");
     let partial = guild.get("partial_updates");
 
-    let has_channels = guild.get("channels").and_then(Value::as_array).is_some();
+    let has_channels = guild["channels"].is_array();
     let mut channel_ids: Vec<Value> = if is_partial || !has_channels {
         existing
             .as_ref()
@@ -594,39 +607,22 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
             }
         }
     }
-    let mut push_channel = |ch: &Value| {
-        if let Some(cid) = ch.get("id").and_then(Value::as_str)
+    for ch in array_items(&guild["channels"])
+        .chain(array_items(&guild["partial_updates"]["channels"]))
+        .chain(array_items(&guild["threads"]))
+    {
+        if let Some(cid) = ch["id"].as_str()
             && !channel_ids.iter().any(|v| v.as_str() == Some(cid))
         {
             channel_ids.push(Value::String(cid.to_owned()));
         }
         record_channel(state, ch, Some(gid));
-    };
-    if let Some(channels) = guild.get("channels").and_then(Value::as_array) {
-        for ch in channels {
-            push_channel(ch);
-        }
     }
-    if let Some(channels) = partial.and_then(|p| p.get("channels")).and_then(Value::as_array) {
-        for ch in channels {
-            push_channel(ch);
-        }
-    }
-    if let Some(threads) = guild.get("threads").and_then(Value::as_array) {
-        for th in threads {
-            push_channel(th);
-        }
-        for th in threads {
-            state.read_states.joined_thread(&th["id"], true);
-        }
+    for thread in array_items(&guild["threads"]) {
+        state.read_states.joined_thread(&thread["id"], true);
     }
     state.read_states.channel_updates(gid, &guild["channel_updates"]);
-    for id in guild["partial_updates"]["deleted_channel_ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for id in array_items(&guild["partial_updates"]["deleted_channel_ids"]).filter_map(Value::as_str) {
         state.read_states.remove(id);
     }
     if let Some(members) = guild.get("members").and_then(Value::as_array) {
@@ -639,15 +635,11 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
             }
         }
     }
-    if let Some(states) = guild.get("voice_states").and_then(Value::as_array) {
-        for vs in states {
-            record_voice_state(state, vs, Some(gid));
-        }
+    for vs in array_items(&guild["voice_states"]) {
+        record_voice_state(state, vs, Some(gid));
     }
-    if let Some(presences) = guild.get("presences").and_then(Value::as_array) {
-        for p in presences {
-            record_presence(state, p);
-        }
+    for presence in array_items(&guild["presences"]) {
+        record_presence(state, presence);
     }
     let props = guild.get("properties");
     let field = |key: &str| {
@@ -1069,42 +1061,28 @@ pub fn ingest(event: &str, data_json: &str) {
                 record_user(state, user);
             }
             record_sessions(state, &data["sessions"]);
-            if let Some(users) = data.get("users").and_then(Value::as_array) {
-                for u in users {
-                    record_user(state, u);
-                }
+            for user in array_items(&data["users"]) {
+                record_user(state, user);
             }
-            if let Some(rels) = data.get("relationships").and_then(Value::as_array) {
-                for r in rels {
-                    if let Some(id) = r.get("id").and_then(Value::as_str) {
-                        if let Some(u) = r.get("user") {
-                            record_user(state, u);
-                        }
-                        let kind = r.get("type").and_then(Value::as_u64);
-                        state.relationships.insert(id.to_owned(), (kind, compact(r)));
-                    }
-                }
+            for relationship in array_items(&data["relationships"]) {
+                record_relationship(state, relationship);
             }
-            if let Some(dms) = data.get("private_channels").and_then(Value::as_array) {
-                for ch in dms {
-                    record_channel(state, ch, None);
-                }
+            for channel in array_items(&data["private_channels"]) {
+                record_channel(state, channel, None);
             }
-            if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
-                for (index, g) in guilds.iter().enumerate() {
-                    let me = state
-                        .me_id
-                        .as_deref()
-                        .and_then(|me_id| ready_self_member(&data, index, me_id));
-                    record_guild(state, g, me);
-                    for member in data["merged_members"][index].as_array().into_iter().flatten() {
-                        record_member_avatar(state, &g["id"], member, None);
-                    }
+            for (index, g) in array_items(&data["guilds"]).enumerate() {
+                let me = state
+                    .me_id
+                    .as_deref()
+                    .and_then(|me_id| ready_self_member(&data, index, me_id));
+                record_guild(state, g, me);
+                for member in array_items(&data["merged_members"][index]) {
+                    record_member_avatar(state, &g["id"], member, None);
                 }
             }
         }
         "READY_SUPPLEMENTAL" => {
-            for channel in data["lazy_private_channels"].as_array().into_iter().flatten() {
+            for channel in array_items(&data["lazy_private_channels"]) {
                 state.read_states.channel(channel, None);
                 if let Some(id) = channel["id"].as_str()
                     && !state.channels.contains_key(id)
@@ -1112,33 +1090,19 @@ pub fn ingest(event: &str, data_json: &str) {
                     cache_channel(state, id, channel, None);
                 }
             }
-            if let Some(mp) = data.get("merged_presences") {
-                if let Some(friends) = mp.get("friends").and_then(Value::as_array) {
-                    for p in friends {
-                        record_presence(state, p);
-                    }
-                }
-                if let Some(guild_pres) = mp.get("guilds").and_then(Value::as_array) {
-                    for list in guild_pres {
-                        if let Some(arr) = list.as_array() {
-                            for p in arr {
-                                record_presence(state, p);
-                            }
-                        }
-                    }
-                }
+            let presences = &data["merged_presences"];
+            for presence in
+                array_items(&presences["friends"]).chain(array_items(&presences["guilds"]).flat_map(array_items))
+            {
+                record_presence(state, presence);
             }
-            if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
-                for (index, g) in guilds.iter().enumerate() {
-                    let gid = g.get("id").and_then(Value::as_str);
-                    for member in data["merged_members"][index].as_array().into_iter().flatten() {
-                        record_member_avatar(state, &g["id"], member, None);
-                    }
-                    if let Some(states) = g.get("voice_states").and_then(Value::as_array) {
-                        for vs in states {
-                            record_voice_state(state, vs, gid);
-                        }
-                    }
+            for (index, guild) in array_items(&data["guilds"]).enumerate() {
+                let gid = guild["id"].as_str();
+                for member in array_items(&data["merged_members"][index]) {
+                    record_member_avatar(state, &guild["id"], member, None);
+                }
+                for vs in array_items(&guild["voice_states"]) {
+                    record_voice_state(state, vs, gid);
                 }
             }
         }
@@ -1180,33 +1144,36 @@ pub fn ingest(event: &str, data_json: &str) {
             }
         }
         "GUILD_MEMBERS_CHUNK" => {
-            if let Some(members) = data.get("members").and_then(Value::as_array) {
-                for m in members {
-                    record_member_avatar(state, &data["guild_id"], m, None);
-                    if let Some(u) = m.get("user") {
-                        record_user(state, u);
-                    }
-                }
-                if let Some(gid) = data.get("guild_id").and_then(Value::as_str)
-                    && let Some(raw) = state.guilds.get_mut(gid)
-                    && let Ok(mut g) = serde_json::from_str::<Value>(raw)
-                    && let Some(existing) = g.get_mut("members").and_then(Value::as_array_mut)
-                {
-                    for m in members {
-                        if existing.len() >= MAX_GUILD_MEMBERS {
-                            break;
-                        }
-                        if let Some(uid) = member_user_id(m) {
-                            if let Some(slot) = existing.iter_mut().find(|e| member_user_id(e) == Some(uid)) {
-                                *slot = m.clone();
-                            } else {
-                                existing.push(m.clone());
-                            }
-                        }
-                    }
-                    *raw = compact(&g);
+            let Some(members) = data["members"].as_array() else {
+                return;
+            };
+            for member in members {
+                record_member_avatar(state, &data["guild_id"], member, None);
+                if let Some(user) = member.get("user") {
+                    record_user(state, user);
                 }
             }
+            let Some(raw) = data["guild_id"].as_str().and_then(|gid| state.guilds.get_mut(gid)) else {
+                return;
+            };
+            let Ok(mut guild) = serde_json::from_str::<Value>(raw) else {
+                return;
+            };
+            let Some(existing) = guild.get_mut("members").and_then(Value::as_array_mut) else {
+                return;
+            };
+            for member in members {
+                if existing.len() >= MAX_GUILD_MEMBERS {
+                    break;
+                }
+                let Some(uid) = member_user_id(member) else { continue };
+                if let Some(slot) = existing.iter_mut().find(|e| member_user_id(e) == Some(uid)) {
+                    *slot = member.clone();
+                } else {
+                    existing.push(member.clone());
+                }
+            }
+            *raw = compact(&guild);
         }
         "GUILD_MEMBER_REMOVE" => {
             if let Some(guild) = data["guild_id"].as_str().and_then(|id| id.parse::<u64>().ok())
@@ -1248,36 +1215,32 @@ pub fn ingest(event: &str, data_json: &str) {
         "USER_GUILD_SETTINGS_UPDATE" => record_guild_settings(state, &data),
         "GUILD_CREATE" | "GUILD_UPDATE" => record_guild(state, &data, None),
         "GUILD_DELETE" => {
-            if let Some(id) = data.get("id").and_then(Value::as_str) {
-                state.read_states.remove_guild(id);
-                state.guilds.remove(id);
-                if data["unavailable"] != true {
-                    state.guild_settings.remove(id);
-                }
-                if let Ok(id) = id.parse() {
-                    state.guild_owners.remove(&id);
-                    state.member_avatars.remove(&id);
-                }
-                let removed_channels: Vec<String> = state
-                    .channels
-                    .iter()
-                    .filter(|(_, (gid, _))| gid.as_deref() == Some(id))
-                    .map(|(cid, _)| cid.clone())
-                    .collect();
-                for cid in &removed_channels {
-                    state.channels.remove(cid);
-                    state.remove_channel_messages(cid);
-                }
-                state.voice_states.retain(|_, (cid, raw)| {
-                    if removed_channels.iter().any(|c| c == cid) {
-                        return false;
-                    }
-                    serde_json::from_str::<Value>(raw)
-                        .ok()
-                        .and_then(|v| v.get("guild_id").and_then(Value::as_str).map(|g| g != id))
-                        .unwrap_or(true)
-                });
+            let Some(id) = data["id"].as_str() else { return };
+            state.read_states.remove_guild(id);
+            state.guilds.remove(id);
+            if data["unavailable"] != true {
+                state.guild_settings.remove(id);
             }
+            if let Ok(id) = id.parse() {
+                state.guild_owners.remove(&id);
+                state.member_avatars.remove(&id);
+            }
+            let removed_channels: Vec<String> = state
+                .channels
+                .iter()
+                .filter(|(_, (gid, _))| gid.as_deref() == Some(id))
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for cid in &removed_channels {
+                state.channels.remove(cid);
+                state.remove_channel_messages(cid);
+            }
+            state.voice_states.retain(|_, (cid, raw)| {
+                if removed_channels.iter().any(|c| c == cid) {
+                    return false;
+                }
+                !serde_json::from_str::<Value>(raw).is_ok_and(|v| v["guild_id"].as_str() == Some(id))
+            });
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
             let mut data = data;
@@ -1320,37 +1283,27 @@ pub fn ingest(event: &str, data_json: &str) {
             }
         }
         "CHANNEL_DELETE" | "THREAD_DELETE" => {
-            if let Some(id) = data.get("id").and_then(Value::as_str) {
-                state.read_states.remove(id);
-                let cached_gid = state.channels.remove(id).and_then(|(gid, _)| gid);
-                state.remove_channel_messages(id);
-                let gid = data
-                    .get("guild_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or(cached_gid);
-                if let Some(gid) = gid
-                    && let Some(raw) = state.guilds.get_mut(&gid)
-                    && let Ok(mut g) = serde_json::from_str::<Value>(raw)
-                    && let Some(cids) = g.get_mut("channel_ids").and_then(Value::as_array_mut)
-                {
-                    let before = cids.len();
-                    cids.retain(|v| v.as_str() != Some(id));
-                    if cids.len() != before {
-                        *raw = compact(&g);
-                    }
-                }
+            let Some(id) = data["id"].as_str() else { return };
+            state.read_states.remove(id);
+            let cached_gid = state.channels.remove(id).and_then(|(gid, _)| gid);
+            state.remove_channel_messages(id);
+            let Some(gid) = data["guild_id"].as_str().or(cached_gid.as_deref()) else {
+                return;
+            };
+            let Some(raw) = state.guilds.get_mut(gid) else { return };
+            let Ok(mut guild) = serde_json::from_str::<Value>(raw) else {
+                return;
+            };
+            let Some(cids) = guild.get_mut("channel_ids").and_then(Value::as_array_mut) else {
+                return;
+            };
+            let before = cids.len();
+            cids.retain(|v| v.as_str() != Some(id));
+            if cids.len() != before {
+                *raw = compact(&guild);
             }
         }
-        "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {
-            if let Some(id) = data.get("id").and_then(Value::as_str) {
-                if let Some(u) = data.get("user") {
-                    record_user(state, u);
-                }
-                let kind = data.get("type").and_then(Value::as_u64);
-                state.relationships.insert(id.to_owned(), (kind, compact(&data)));
-            }
-        }
+        "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => record_relationship(state, &data),
         "RELATIONSHIP_REMOVE" => {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
                 state.relationships.remove(id);
@@ -1359,8 +1312,8 @@ pub fn ingest(event: &str, data_json: &str) {
         "VOICE_STATE_UPDATE" => record_voice_state(state, &data, None),
         "PRESENCE_UPDATE" => record_presence(state, &data),
         "GUILD_MEMBER_LIST_UPDATE" => {
-            for op in data["ops"].as_array().into_iter().flatten() {
-                for item in op["items"].as_array().into_iter().flatten().chain(op.get("item")) {
+            for op in array_items(&data["ops"]) {
+                for item in array_items(&op["items"]).chain(op.get("item")) {
                     let member = &item["member"];
                     record_member_avatar(state, &data["guild_id"], member, None);
                     if member["user"]["bot"].as_bool() == Some(true) {
@@ -1373,7 +1326,7 @@ pub fn ingest(event: &str, data_json: &str) {
         "THREAD_LIST_SYNC" => {
             state.read_states.sync_threads(&data);
             if let Some(guild) = data["guild_id"].as_str() {
-                for thread in data["threads"].as_array().into_iter().flatten() {
+                for thread in array_items(&data["threads"]) {
                     if let Some(id) = thread["id"].as_str()
                         && !state.channels.contains_key(id)
                     {
@@ -1403,19 +1356,12 @@ pub fn ingest(event: &str, data_json: &str) {
             }
         }
         "THREAD_MEMBERS_UPDATE" => {
-            if let Some(me) = state.me_id.as_deref() {
-                if data["removed_member_ids"]
-                    .as_array()
-                    .is_some_and(|members| members.iter().any(|id| id.as_str() == Some(me)))
-                {
-                    state.read_states.joined_thread(&data["id"], false);
-                }
-                if data["added_members"]
-                    .as_array()
-                    .is_some_and(|members| members.iter().any(|member| member["user_id"].as_str() == Some(me)))
-                {
-                    state.read_states.joined_thread(&data["id"], true);
-                }
+            let Some(me) = state.me_id.as_deref() else { return };
+            if array_items(&data["removed_member_ids"]).any(|id| id.as_str() == Some(me)) {
+                state.read_states.joined_thread(&data["id"], false);
+            }
+            if array_items(&data["added_members"]).any(|member| member["user_id"].as_str() == Some(me)) {
+                state.read_states.joined_thread(&data["id"], true);
             }
         }
         "MESSAGE_CREATE" => {
@@ -2509,25 +2455,15 @@ fn parse_edit_lines(val: &Value) -> Vec<EditHistoryLine> {
             .unwrap_or("(edited)")
             .to_owned();
         let mut segments = Vec::new();
-        if let Some(segs) = item.get("segments").and_then(Value::as_array) {
-            for seg in segs.iter().take(256) {
-                let Some(text) = seg.get("text").and_then(Value::as_str) else {
-                    continue;
-                };
-                if text.is_empty() {
-                    continue;
-                }
-                let kind = seg
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unchanged")
-                    .to_owned();
-                segments.push(DiffSegment {
-                    bold: seg["bold"].as_bool().unwrap_or(false),
-                    kind,
-                    text: text.to_owned(),
-                });
-            }
+        for seg in array_items(&item["segments"]).take(256) {
+            let Some(text) = seg["text"].as_str().filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            segments.push(DiffSegment {
+                bold: seg["bold"].as_bool().unwrap_or(false),
+                kind: seg["type"].as_str().unwrap_or("unchanged").to_owned(),
+                text: text.to_owned(),
+            });
         }
         if !segments.is_empty() || (item.get("suffix").is_some_and(Value::is_string) && !suffix.is_empty()) {
             lines.push(EditHistoryLine { segments, suffix });

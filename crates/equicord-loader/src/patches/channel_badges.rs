@@ -392,7 +392,7 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
             badges = g.child(badges, pill);
         }
         if let Some(indicator) = typing {
-            badges = g.child(badges, indicator.render(&g));
+            badges = g.child(badges, indicator.render(&g, id));
         }
         if let Some(count) = unread {
             let color = g.theme_color("brand-500").unwrap_or([0.653, 0.86, 0.65, 1.0]);

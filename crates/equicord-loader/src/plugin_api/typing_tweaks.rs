@@ -227,6 +227,31 @@ fn profile_link(g: &Gpui, node: Div, user: u64) -> Div {
     })
 }
 
+pub(crate) fn avatar(g: &Gpui, user: u64, name: &str, src: Option<&str>) -> Div {
+    let avatar = if let Some((asset, _)) = src.and_then(crate::plugin_api::notifications::loaded_image) {
+        g.rounded_image_with_radius(asset, 16.0, 8.0)
+    } else if user != 0
+        && let Some(avatar) = g.native_avatar(user, name, 0)
+    {
+        avatar
+    } else {
+        let initial = name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        let circle = g.style(g.flex(g.div()), |style| {
+            style.put(style.layout.align_items, 4u8);
+            style.put(style.layout.justify_content, 4u8);
+            style.px::<2>(style.layout.size, 16.0);
+            style.px::<4>(style.layout.corner_radii, 8.0);
+            style.background([0.65, 0.86, 0.65, 1.0]);
+        });
+        g.child(circle, g.text(&initial, 10.0, 700.0, BRIGHT))
+    };
+    g.style(avatar, |style| style.flex_shrink(0.0))
+}
+
 pub(crate) fn render(g: &Gpui, segments: &[TypingSegment]) -> Div {
     let mut row = g.style(g.flex(g.div()), |style| {
         style.put(style.layout.align_items, 4u8);
@@ -234,29 +259,7 @@ pub(crate) fn render(g: &Gpui, segments: &[TypingSegment]) -> Div {
     for (index, segment) in segments.iter().enumerate() {
         match segment {
             TypingSegment::Avatar { user_id, name, src } => {
-                let avatar =
-                    if let Some((asset, _)) = src.as_deref().and_then(crate::plugin_api::notifications::loaded_image) {
-                        g.style(g.rounded_image_with_radius(asset, 16.0, 8.0), |style| {
-                            style.flex_shrink(0.0);
-                        })
-                    } else if let Some(av) = (*user_id != 0).then(|| g.native_avatar(*user_id, name, 0)).flatten() {
-                        g.style(av, |style| style.flex_shrink(0.0))
-                    } else {
-                        let initial = name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().to_string())
-                            .unwrap_or_else(|| "?".to_owned());
-                        let circle = g.style(g.flex(g.div()), |style| {
-                            style.put(style.layout.align_items, 4u8);
-                            style.put(style.layout.justify_content, 4u8);
-                            style.px::<2>(style.layout.size, 16.0);
-                            style.px::<4>(style.layout.corner_radii, 8.0);
-                            style.flex_shrink(0.0);
-                            style.background([0.65, 0.86, 0.65, 1.0]);
-                        });
-                        g.child(circle, g.text(&initial, 10.0, 700.0, BRIGHT))
-                    };
+                let avatar = avatar(g, *user_id, name, src.as_deref());
                 let wrap = g.style(g.flex(g.div()), |style| {
                     style.flex_shrink(0.0);
                     style.px::<1>(style.layout.padding + 8, 4.0);

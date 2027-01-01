@@ -1,4 +1,3 @@
-#[cfg(test)]
 #[path = "status_editor.rs"]
 mod status;
 
@@ -3969,7 +3968,11 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
     }
     INPUTS
         .set(inputs)
-        .map_err(|_| "text inputs already prepared".to_owned())
+        .map_err(|_| "text inputs already prepared".to_owned())?;
+    if let Err(error) = status::install(image, lookup) {
+        crate::log(&format!("StatusPresets: {error}"));
+    }
+    Ok(())
 }
 
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]

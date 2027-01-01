@@ -1,9 +1,12 @@
 use std::ops::ControlFlow;
 
-use super::EntityLookup;
+use serde_json::json;
+
+use super::{BASICS, CONTROLS, Div, EntityLookup, Gpui, INPUTS, SharedString};
 use crate::patches::locate::functions_referencing;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Root, Value};
+use crate::utils::hook::replace_direct_call;
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{Op, Target};
 
@@ -155,4 +158,232 @@ pub(super) fn locate(image: &Image, lookup: EntityLookup, child: usize) -> Resul
         field,
         timer,
     })
+}
+
+static EDITOR: std::sync::OnceLock<Editor> = std::sync::OnceLock::new();
+thread_local! {
+    static DRAFT: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn install(image: &Image, lookup: EntityLookup) -> Result<(), String> {
+    let child = BASICS.get().ok_or("missing row builder")?.div_child;
+    let editor = locate(image, lookup, child)?;
+    let (site, render) = (editor.caller, editor.render);
+    replace_direct_call(image, editor.body, child, body as *const () as usize, || Ok(()))?;
+    replace_direct_call(image, site, render, entry as *const () as usize, || {
+        EDITOR.set(editor).map_err(|_| "status editor already installed")
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn entry() {
+    core::arch::naked_asm!("mov x3, x8", "b {}", sym render);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe extern "C-unwind" fn entry(out: usize, model: usize, window: usize, cx: usize) -> usize {
+    // SAFETY: the render call passes the output first on x86-64.
+    unsafe { render(model, window, cx, out) }
+}
+
+#[cfg(target_arch = "aarch64")]
+type ResultWords = crate::utils::arm64::Pair;
+#[cfg(not(target_arch = "aarch64"))]
+type ResultWords = usize;
+
+unsafe extern "C-unwind" fn render(model: usize, window: usize, cx: usize, out: usize) -> ResultWords {
+    let editor = EDITOR.get().unwrap();
+    let snapshot = if let Some(inputs) = INPUTS.get()
+        && crate::plugins::is_enabled("StatusPresets", false, false)
+        && CONTROLS.get().is_some()
+    {
+        // SAFETY: both editor reads and Save use this FieldState and App map. The editor owns them until render returns.
+        unsafe { editor.snapshot(model as *const u8, cx as *const usize, inputs.lookup, inputs.value_at) }
+    } else {
+        None
+    };
+    struct Previous(Option<String>);
+    impl Drop for Previous {
+        fn drop(&mut self) {
+            DRAFT.set(self.0.take());
+        }
+    }
+    let _previous = Previous(DRAFT.replace(snapshot));
+    // SAFETY: locate checked the render arguments and the original call's output register.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::utils::arm64::call_sret(editor.render, out as *mut u8, [model, window, cx, 0, 0, 0, 0, 0])
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
+                std::mem::transmute(editor.render);
+            original(out, model, window, cx)
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn body(parent: *mut Div, child: *mut Div) -> Div {
+    // SAFETY: the replaced Div::child call moves both Divs and returns a Div through the platform's hidden output pointer.
+    let row = unsafe { Gpui.child(parent.read(), child.read()) };
+    let Some(value) = DRAFT.take() else { return row };
+    Gpui.button_for_icon_owned(row, "equicord-keep-status", &value, "Keep", 1, 1, None, |value| {
+        if crate::plugins::is_enabled("StatusPresets", false, false) {
+            crate::bridge::ui_action("StatusPresets", "StatusPresets", "keepDraft", Some(value.to_owned()));
+        }
+    })
+}
+
+impl Editor {
+    unsafe fn snapshot(
+        &self,
+        model: *const u8,
+        cx: *const usize,
+        map: EntityLookup,
+        value_at: usize,
+    ) -> Option<String> {
+        // SAFETY: locate verified the entity handle and timer reads. The modal input locator checked the string offset.
+        unsafe {
+            let [generation, slot] = model.add(self.field).cast::<[u32; 2]>().read();
+            let lookup: extern "C" fn(usize, u32, u32) -> *const u8 = std::mem::transmute(map.function);
+            let state = lookup(cx.read() + map.entities, generation, slot);
+            if state.is_null() {
+                return None;
+            }
+            let bytes = SharedString::bytes_at(state.add(value_at), 4096).ok()?;
+            draft(model, model.add(self.timer).read(), std::str::from_utf8(bytes).ok()?)
+        }
+    }
+}
+
+unsafe fn draft(model: *const u8, timer: u8, text: &str) -> Option<String> {
+    let clear_after = match timer {
+        0 => json!("TODAY"),
+        1 => json!(14_400_000),
+        2 => json!(3_600_000),
+        3 => json!(1_800_000),
+        4 => serde_json::Value::Null,
+        _ => return None,
+    };
+    let text = text.trim();
+    let emoji = model.cast::<usize>();
+    // SAFETY: the editor owns the optional emoji and its Arc name. Save reads the payload only for tags 0 and 1.
+    let info = unsafe {
+        match emoji.read() {
+            tag @ (0 | 1) => {
+                let id = if tag == 1 {
+                    Some(std::num::NonZeroUsize::new(emoji.add(1).read())?.to_string())
+                } else {
+                    None
+                };
+                let arc = emoji.add(2).read();
+                let name = if arc == 0 && id.is_some() {
+                    ""
+                } else {
+                    if !crate::utils::sys::is_plausible_ptr(arc) {
+                        return None;
+                    }
+                    let name = [usize::from(crate::api::ARC_TAG), arc, emoji.add(3).read()];
+                    std::str::from_utf8(SharedString::bytes_at(name.as_ptr().cast(), 256).ok()?).ok()?
+                };
+                if id.is_none() && name.is_empty() {
+                    return None;
+                }
+                json!({"id":id, "name":name, "animated":tag==1 && model.add(32).read()==1})
+            }
+            2 if !text.is_empty() => serde_json::Value::Null,
+            _ => return None,
+        }
+    };
+    Some(json!({"text":text,"emojiInfo":info,"clearAfter":clear_after}).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_snapshot_copies_the_current_field_and_skips_missing_handles() {
+        extern "C" fn lookup(map: usize, generation: u32, slot: u32) -> *const u8 {
+            if (generation, slot) == (7, 3) {
+                map as *const u8
+            } else {
+                std::ptr::null()
+            }
+        }
+        let editor = Editor {
+            render: 0,
+            caller: 0,
+            body: 0,
+            save: 0,
+            field: 40,
+            timer: 48,
+        };
+        let mut model = [2u64, 0, 0, 0, 0, 7 | (3 << 32), 3];
+        let map = EntityLookup {
+            function: lookup as *const () as usize,
+            entities: 8,
+        };
+        #[repr(C)]
+        struct App(u64, u64, SharedString);
+        let mut app = App(0, 0, SharedString::new("Before"));
+        let snapshot = |model: &[u64; 7], app: &App| {
+            let cx = std::ptr::from_ref(app) as usize;
+            // SAFETY: the mock lookup returns the field at app + 8, with the string another 8 bytes in.
+            unsafe { editor.snapshot(model.as_ptr().cast(), &cx, map, 8) }
+        };
+        let before = snapshot(&model, &app).unwrap();
+        app.2 = SharedString::new("After");
+        assert!(snapshot(&model, &app).unwrap().contains("After"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&before).unwrap(),
+            json!({"text":"Before","clearAfter":1_800_000,"emojiInfo":null})
+        );
+        model[5] = 0;
+        assert!(snapshot(&model, &app).is_none());
+    }
+
+    #[test]
+    fn status_drafts_keep_emoji_and_clear_times() {
+        let mut name = [0u64; 3];
+        let mut model = [2usize, 0, 0, 0, 0];
+        let read = |model: &[usize; 5], timer, text| {
+            // SAFETY: the fixture holds the whole emoji and keeps the name buffer alive through the call.
+            let value = unsafe { draft(model.as_ptr().cast(), timer, text) }?;
+            serde_json::from_str::<serde_json::Value>(&value).ok()
+        };
+        for (timer, expected) in [
+            json!("TODAY"),
+            json!(14_400_000),
+            json!(3_600_000),
+            json!(1_800_000),
+            json!(null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = read(&model, timer as u8, "  Lunch  ").unwrap();
+            assert_eq!(value, json!({"text":"Lunch","emojiInfo":null,"clearAfter":expected}));
+        }
+        assert!(read(&model, 0, " ").is_none());
+        assert!(read(&model, 5, "Lunch").is_none());
+        name[2] = u32::from_ne_bytes(*"🌙".as_bytes().first_chunk().unwrap()) as u64;
+        model = [0, 0, name.as_ptr() as usize, 4, 0];
+        assert_eq!(
+            read(&model, 0, "").unwrap()["emojiInfo"],
+            json!({"id":null,"name":"🌙","animated":false})
+        );
+        name[2] = u32::from_ne_bytes(*b"wave") as u64;
+        model = [1, 123456789012345678, name.as_ptr() as usize, 4, 1];
+        assert_eq!(
+            read(&model, 1, "Hello").unwrap()["emojiInfo"],
+            json!({"id":"123456789012345678","name":"wave","animated":true})
+        );
+        model[3] = 257;
+        assert!(read(&model, 0, "Hello").is_none());
+        model[0] = 3;
+        assert!(read(&model, 0, "Hello").is_none());
+    }
 }

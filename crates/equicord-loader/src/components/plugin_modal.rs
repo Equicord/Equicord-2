@@ -1407,7 +1407,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let height = node["height"].as_f64().filter(|&h| h > 0.0).map(|h| h as f32);
             if node["animated"] == true && src.starts_with("https://") {
                 let Some(asset) = (if node["video"] == true {
-                    super::expression_picker::video_preview(src)
+                    super::expression_picker::video_preview(node)
                 } else {
                     Some(src)
                 }) else {

@@ -1145,51 +1145,44 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
         .flatten()
         .and_then(video::emoji_preview);
     let preview = if entry["folder"] == true {
-        source
-            .or_else(|| entry["video"].as_str().and_then(video::preview))
-            .map_or_else(
-                || g.div(),
-                |src| {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    ("equicord/collection", id, src).hash(&mut hasher);
-                    if src
-                        .split(['?', '#'])
-                        .next()
-                        .is_some_and(|path| path.ends_with(".gif") || path.ends_with(".webp"))
-                    {
-                        refresh_gallery();
-                    }
-                    g.animated_cover_image(src, size - 24.0, 5.0, hasher.finish())
-                },
-            )
+        source.or_else(|| video::preview(entry)).map_or_else(
+            || g.div(),
+            |src| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                ("equicord/collection", id, src).hash(&mut hasher);
+                if src
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|path| path.ends_with(".gif") || path.ends_with(".webp"))
+                {
+                    refresh_gallery();
+                }
+                g.animated_cover_image(src, size - 24.0, 5.0, hasher.finish())
+            },
+        )
     } else {
-        lottie(g, entry, name, media_size).unwrap_or_else(|| {
-            match source
-                .or(emoji)
-                .or_else(|| entry["video"].as_str().and_then(video::preview))
-            {
-                Some(src) if kind == "gif" => {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    ("equicord/favourite-preview", id, src).hash(&mut hasher);
-                    let path = src.split(['?', '#']).next().unwrap_or(src);
-                    if path.ends_with(".gif") || path.ends_with(".webp") {
-                        refresh_gallery();
-                    }
-                    g.animated_cover_image(src, size, 5.0, hasher.finish())
+        lottie(g, entry, name, media_size).unwrap_or_else(|| match source.or(emoji).or_else(|| video::preview(entry)) {
+            Some(src) if kind == "gif" => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                ("equicord/favourite-preview", id, src).hash(&mut hasher);
+                let path = src.split(['?', '#']).next().unwrap_or(src);
+                if path.ends_with(".gif") || path.ends_with(".webp") {
+                    refresh_gallery();
                 }
-                Some(src) => g.image(src, media_size),
-                None if kind == "file" => {
-                    let title = name.chars().take(16).collect::<String>();
-                    let file = g.child(g.stack(4.0), g.text(&title, 12.0, 600.0, TEXT));
-                    g.child(
-                        file,
-                        g.text(entry["fileSize"].as_str().unwrap_or_default(), 11.0, 400.0, MUTED),
-                    )
-                }
-                None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
+                g.animated_cover_image(src, size, 5.0, hasher.finish())
             }
+            Some(src) => g.image(src, media_size),
+            None if kind == "file" => {
+                let title = name.chars().take(16).collect::<String>();
+                let file = g.child(g.stack(4.0), g.text(&title, 12.0, 600.0, TEXT));
+                g.child(
+                    file,
+                    g.text(entry["fileSize"].as_str().unwrap_or_default(), 11.0, 400.0, MUTED),
+                )
+            }
+            None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
         })
     };
     let row = if entry["folder"] == true {
@@ -1347,7 +1340,7 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
         let src = item["src"]
             .as_str()
             .filter(|s| s.starts_with("https://"))
-            .or_else(|| item["video"].as_str().and_then(video_preview));
+            .or_else(|| video::preview(item));
         if let Some(src) = src {
             let mut hash = DefaultHasher::new();
             (id, src).hash(&mut hash);
@@ -1616,7 +1609,7 @@ fn gif_cell(g: &Gpui, item: &Value, index: usize, slot: super::gif_picker::TileS
     let source = item["src"]
         .as_str()
         .filter(|src| src.starts_with("https://"))
-        .or_else(|| item["video"].as_str().and_then(video::preview));
+        .or_else(|| video::preview(item));
     if let Some(src) = source {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();

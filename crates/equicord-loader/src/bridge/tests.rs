@@ -21440,6 +21440,14 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
         .find(|e| e["owner"] == "GifCollections")
         .unwrap();
     assert_eq!(picker["meta"]["onlyCollections"], true);
+    let collection = crate::plugin_api::extensions::visible_for_slot("expression_picker")
+        .into_iter()
+        .find(|entry| entry.owner == "GifCollections")
+        .unwrap();
+    for key in ["categories", "items"] {
+        assert_eq!(collection.meta[key][0]["video"], "https://example.org/a.mp4");
+        assert_eq!(collection.meta[key][0]["thumbnail"], "https://example.org/poster.png");
+    }
     rig.after(
         "equicord:extension-action",
         r#"{"slot":"gif_picker","owner":"GifCollections","id":"gif-collections","action":"collections"}"#,
@@ -21449,6 +21457,7 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
     for key in ["cover", "preview"] {
         assert_eq!(stored[key]["src"], "https://example.org/a.mp4");
         assert_eq!(stored[key]["video"], true);
+        assert_eq!(stored[key]["thumbnail"], "https://example.org/poster.png");
         assert_eq!(stored[key]["animated"], true);
     }
     assert_eq!(

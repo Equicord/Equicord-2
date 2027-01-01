@@ -361,8 +361,7 @@ fn folder_tile(
         return g.div();
     };
     let label = g.text(name, 16.0, 600.0, TEXT);
-    let src =
-        source(&folder["src"]).or_else(|| source(&folder["video"]).and_then(super::expression_picker::video_preview));
+    let src = source(&folder["src"]).or_else(|| super::expression_picker::video_preview(folder));
     let item = if menu == Some(index) {
         let mut menu = g.style(g.stack(4.0), |s| {
             s.width(COLUMN_FRACTION);
@@ -612,8 +611,7 @@ fn results(g: &Gpui, data: &Value, viewport_height: f32) -> (Div, f32, f32) {
             .iter()
             .find(|(key, _)| item["provider"] == *key)
             .map(|(_, label)| g.text(label, 10.0, 600.0, TEXT));
-        let preview = source(&item["preview"])
-            .or_else(|| source(&item["video"]).and_then(super::expression_picker::video_preview));
+        let preview = source(&item["preview"]).or_else(|| super::expression_picker::video_preview(item));
         let action = format!("pick:{id}");
         let preview = match item["favorite"].as_bool() {
             Some(favorite) => {

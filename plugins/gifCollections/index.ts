@@ -367,7 +367,7 @@ function openCollections() {
             for (const [i, gif] of items.entries()) {
                 children.push({
                     type: "row", align: "center", gap: 8, children: [
-                        { type: "image", src: gif.src || gif.thumbnail || gif.url, animated: true, video: getFormat(gif.src) === 2, width: 96, height: 72, radius: 4 },
+                        { type: "image", src: gif.src || gif.thumbnail || gif.url, animated: true, video: getFormat(gif.src) === 2, thumbnail: gif.thumbnail, width: 96, height: 72, radius: 4 },
                         { type: "text", text: `${gif.width} x ${gif.height}`, color: "muted" },
                         { type: "button", id: `send-${i}`, label: paste ? "Insert" : "Send", action: `send:${i}`, disabled: !channel || channel === "0" },
                         { type: "button", id: `copy-${i}`, label: "Copy Link", action: `copy:${i}`, variant: "secondary" },
@@ -381,7 +381,7 @@ function openCollections() {
             for (const [i, col] of targets.entries()) {
                 children.push({
                     type: "row", align: "center", gap: 12, action: `open:${i}`, children: [
-                        { type: "image", src: col.src || col.gifs.at(-1)?.thumbnail || settings.store.defaultEmptyCollectionImage, animated: true, video: getFormat(col.src) === 2, width: 80, height: 56, radius: 4 },
+                        { type: "image", src: col.src || col.gifs.at(-1)?.thumbnail || settings.store.defaultEmptyCollectionImage, animated: true, video: getFormat(col.src) === 2, thumbnail: col.gifs.at(-1)?.thumbnail, width: 80, height: 56, radius: 4 },
                         { type: "text", text: stripPrefix(col.name), weight: 600 },
                         { type: "text", text: String(col.gifs.length), color: "muted" },
                     ],
@@ -640,6 +640,7 @@ function publish() {
             name: stripPrefix(c.name), action: "folder:" + revision + ":" + i,
             src: validLink(c.src) && c.format === 1 ? c.src : undefined,
             video: validLink(c.src) && c.format === 2 ? c.src : undefined,
+            thumbnail: c.gifs.at(-1)?.thumbnail,
         })),
         heading: current ? stripPrefix(current.name) : "GIF Collections",
         emptyLabel: current ? "Add a GIF from the message menu" : "Create a collection to get started",
@@ -652,6 +653,7 @@ function publish() {
                 width: gif?.width, height: gif?.height, favorite: !!gif && !!favorites?.[gif.url],
                 folder: !gif, label: gif ? "GIF " + (index + 1) : stripPrefix(collection.name),
                 src: video ? undefined : src, video: video ? src : undefined,
+                thumbnail: (gif ?? collection.gifs.at(-1))?.thumbnail,
                 manageable: true, removable: !!gif, removeLabel: "Remove from collection",
             };
         }),

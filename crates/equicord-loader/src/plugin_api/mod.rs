@@ -11,6 +11,7 @@ pub mod extensions;
 pub mod frecency;
 pub mod header_bar;
 pub mod images;
+pub(crate) mod incoming_call;
 pub mod local_activity;
 pub(crate) mod localization;
 pub mod member_list_decorators;

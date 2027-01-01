@@ -2452,6 +2452,7 @@
                 chatBox: makeSlot("chat_button"),
                 chatPanel: makeSlot("chat_panel"),
                 addFriend: makeSlot("add_friend"),
+                incomingCall: makeSlot("incoming_call"),
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),

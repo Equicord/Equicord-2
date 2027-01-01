@@ -121,6 +121,7 @@ enum HostedContent {
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     ProfileTabs(crate::plugin_api::profile_sections::tabs::Panel),
     FriendsToolbar,
+    IncomingCall(u64),
     Decorations(HeaderDecorations),
     TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
     Icon(&'static str, f32, [f32; 4]),
@@ -223,6 +224,21 @@ unsafe extern "C-unwind" fn eq_accessory_render(
     let g = Gpui;
     let state = match state {
         HostedContent::Accessory(state) => state,
+        HostedContent::IncomingCall(key) => {
+            let mut row = g.flex(g.div());
+            for entry in crate::plugin_api::incoming_call::actions(*key) {
+                let button = crate::components::settings::tabs::plugins::render_extension_node(
+                    &g,
+                    "incoming_call",
+                    &entry.owner,
+                    &entry.id,
+                    &entry.meta["node"],
+                );
+                row = g.child(row, button);
+            }
+            g.into_any(row, out.cast());
+            return out;
+        }
         HostedContent::FriendsToolbar => {
             use crate::plugin_api::header_bar::{self, registry::Placement};
             let row = header_bar::render(&g, Placement::FriendsToolbar, || g.flex(g.div()));
@@ -464,6 +480,17 @@ pub(crate) extern "C-unwind" fn append_friends_toolbar(parent: usize, toolbar: u
         toolbar
     };
     append(parent, toolbar)
+}
+
+pub(crate) extern "C-unwind" fn append_call_actions(node: usize, label: *const u8, len: usize, key: u64) -> usize {
+    use crate::plugin_api::incoming_call;
+
+    // SAFETY: the keyed builder consumes the action row and returns the owned box used by both buttons.
+    let row = unsafe { incoming_call::ORIGINAL.get().unwrap()(node, label, len, key) };
+    if row == 0 || key == 0 || !gpui::is_ready() || incoming_call::actions(key).is_empty() {
+        return row;
+    }
+    append_view(row, HostedContent::IncomingCall(key))
 }
 
 pub(crate) fn append_popover_buttons(node: usize, entries: Vec<ExtensionEntry>, row: RowIds) -> usize {

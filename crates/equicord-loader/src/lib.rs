@@ -194,6 +194,9 @@ fn on_attach() {
         || "expression_picker: host image not found".to_owned(),
         components::expression_picker::install,
     ));
+    if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::incoming_call::install(image));
+    }
     status.push(host.as_ref().map_or_else(
         || "header_bar: host image not found".to_owned(),
         crate::plugin_api::header_bar::install,

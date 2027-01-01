@@ -1663,6 +1663,7 @@ declare const equicord: {
         readonly chatBox: Equicord.UiSlotRegistry;
         readonly chatPanel: Equicord.UiSlotRegistry;
         readonly addFriend: Equicord.UiSlotRegistry;
+        readonly incomingCall: Equicord.UiSlotRegistry;
         readonly expressionPicker: Equicord.UiSlotRegistry;
         readonly gifPicker: Equicord.UiSlotRegistry;
         /** @deprecated Use chatBox. */

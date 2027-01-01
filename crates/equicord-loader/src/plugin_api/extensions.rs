@@ -133,6 +133,7 @@ pub const VALID_SLOTS: &[&str] = &[
     "chat_button",
     "chat_panel",
     "add_friend",
+    "incoming_call",
     "user_area",
     "header_bar",
     "member_list",
@@ -176,6 +177,7 @@ fn slot_bit(slot: &str) -> u32 {
         "window_menu" => 1 << 13,
         "chat_panel" => 1 << 14,
         "add_friend" => 1 << 15,
+        "incoming_call" => 1 << 16,
         _ => 0,
     }
 }

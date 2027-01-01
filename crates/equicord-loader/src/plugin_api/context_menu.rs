@@ -149,12 +149,16 @@ static PATCH_ACTIONS: Mutex<Vec<(String, MenuRowCallback)>> = Mutex::new(Vec::ne
 #[derive(Clone, Default, PartialEq)]
 struct MenuDetails {
     search_result: bool,
+    voice_recorder: bool,
     selection: Option<String>,
     subject: Option<(&'static str, u64)>,
 }
 
 impl MenuDetails {
     fn add_to(&self, payload: &mut serde_json::Value) {
+        if self.voice_recorder {
+            payload["hasVoiceRecorder"] = json!(true);
+        }
         if self.search_result {
             payload["isSearchResult"] = json!(true);
         }
@@ -1754,10 +1758,13 @@ fn transform_menu_slice(
         let labels = unsafe { read_slice_strings(entries_ptr, entries_len, ITEM_LABEL_OFFSET) };
         let mut ctx = search.unwrap_or_else(extensions::live_context);
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
+        let voice_recorder = ids.iter().any(|id| id == "record-voice-message");
         let classified = if search.is_some() || is_message_menu(&ids) {
             Some("message")
         } else if edit_row.is_some() {
             Some("guild-settings-role-context")
+        } else if voice_recorder || ids.iter().any(|id| id == "upload-file") {
+            Some("channel-attach")
         } else {
             classify_menu(&labels)
         };
@@ -1838,6 +1845,7 @@ fn transform_menu_slice(
         }
         let details = MenuDetails {
             search_result: search.is_some(),
+            voice_recorder,
             selection: take_selection(target, &ctx, &buf),
             subject,
         };

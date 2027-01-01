@@ -264,6 +264,7 @@ declare namespace Equicord {
             height?: number;
         };
         isSearchResult?: boolean;
+        hasVoiceRecorder?: boolean;
         navId: string;
         selectedText?: string;
         folderId?: string;

@@ -11555,6 +11555,24 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
         return {ok:true};
     },fn=>{tick=fn;return 1;},()=>{tick=undefined;});
     "#].concat());
+    for (recorder, label) in [
+        (true, "Send Audio File as Voice Message"),
+        (false, "Send Voice Message"),
+    ] {
+        let menu = json!({
+            "navId": "channel-attach", "channelId": "44", "hasVoiceRecorder": recorder,
+            "rows": [{ "owner": plugin, "target": "channel-attach", "id": "vc-send-vmsg" }],
+            "answers": {},
+        });
+        let Some(Verdict::Replace(raw)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string())
+        else {
+            panic!("missing attachment menu");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["answers"][plugin]["vc-send-vmsg"]["label"],
+            label
+        );
+    }
     for _ in 0..2 {
         rig.click(
             "context_menu",

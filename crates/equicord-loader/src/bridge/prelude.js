@@ -2230,6 +2230,7 @@
                 const answers = data.answers[manifest.name] = {};
                 const context = enrichClick({
                     navId: data.navId,
+                    hasVoiceRecorder: data.hasVoiceRecorder,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
                     folderId: data.folderId,
@@ -2273,6 +2274,7 @@
                     pickerOwner: data.pickerOwner,
                     gif: data.gif,
                     navId: data.navId,
+                    hasVoiceRecorder: data.hasVoiceRecorder,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
                     folderId: data.folderId,

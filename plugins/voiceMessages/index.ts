@@ -48,8 +48,9 @@ definePlugin({
             icon: "icons/Microphone.svg",
             id: "vc-send-vmsg",
             label: "Send Voice Message",
-            render({ channelId }) {
-                return canSend(channelId) ? {} : null;
+            render({ channelId, hasVoiceRecorder }) {
+                if (!canSend(channelId)) return null;
+                return { label: hasVoiceRecorder ? "Send Audio File as Voice Message" : "Send Voice Message" };
             },
             onClick(event) {
                 const channelId = event.channelId;

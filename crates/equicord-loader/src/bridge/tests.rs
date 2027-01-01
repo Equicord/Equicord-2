@@ -9893,6 +9893,36 @@ fn scheduled_messages_better_sessions_and_status_while_active_drive_rest_and_tim
 }
 
 #[test]
+fn status_while_active_restores_the_chosen_status_only_on_the_same_account() {
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    settings_model::put("plugins.StatusWhileActive.statusToSet", json!("dnd"));
+    let proto = json!({ "user_settings_proto": "WgoKCAoGb25saW5l" });
+    crate::plugin_api::user_settings::ingest("READY", &proto);
+    rig.builtin("StatusWhileActive");
+    let statuses = || -> Vec<Value> {
+        rest.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "PATCH")
+            .map(|r| r["body"]["settings"].clone())
+            .collect()
+    };
+    rig.after("READY", r#"{"user":{"id":"100"},"sessions":[{"status":"idle"}]}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1"}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":null}"#);
+    rig.pump();
+    assert_eq!(statuses(), ["WgcKBQoDZG5k", "WgoKCAoGb25saW5l"]);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"100","channel_id":"vc1"}"#);
+    rig.after("READY", r#"{"user":{"id":"200"},"sessions":[{"status":"idle"}]}"#);
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":null}"#);
+    rig.pump();
+    assert_eq!(statuses().len(), 3);
+    rig.disable("StatusWhileActive");
+    crate::plugin_api::user_settings::reset();
+}
+
+#[test]
 fn clean_channel_name_cleans_named_group_dms_at_startup_and_forgets_cleared_names() {
     let mut rig = Rig::new();
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!("333"));

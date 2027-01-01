@@ -1961,6 +1961,17 @@ fn add_plugin_buttons(parent: &mut usize) {
     }
 }
 
+fn build_account_button(build: impl FnOnce() -> usize) -> usize {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BARE_BUTTON.set(self.0);
+        }
+    }
+    let _restore = Restore(BARE_BUTTON.replace(tooltips_removed()));
+    build()
+}
+
 extern "C-unwind" fn control_detour(index: usize, a: usize, b: usize, c: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
@@ -1977,9 +1988,7 @@ extern "C-unwind" fn control_detour(index: usize, a: usize, b: usize, c: usize) 
             );
         }
     }
-    BARE_BUTTON.set(tooltips_removed());
-    let control = original(index, a, b, c);
-    BARE_BUTTON.set(false);
+    let control = build_account_button(|| original(index, a, b, c));
     if index as u8 == 0 {
         MUTE.store(control, Ordering::Release);
     }
@@ -2004,10 +2013,7 @@ extern "C-unwind" fn settings_detour(a: usize, b: usize, c: usize, d: usize) -> 
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
         unsafe { core::mem::transmute(SETTINGS_TRAMP.load(Ordering::Acquire)) };
-    BARE_BUTTON.set(tooltips_removed());
-    let button = original(a, b, c, d);
-    BARE_BUTTON.set(false);
-    button
+    build_account_button(|| original(a, b, c, d))
 }
 
 extern "C-unwind" fn tooltip_detour(element: usize, text: *const [usize; 3], a: usize, b: usize, c: usize) -> usize {
@@ -2346,6 +2352,30 @@ mod tests {
     }
 
     #[test]
+    fn declutter_restores_button_tooltips_after_a_nested_build_or_unwind() {
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let plugin = "plugins.Declutter.enabled";
+        let tooltips = "plugins.Declutter.removeButtonTooltips";
+        settings_model::set(plugin, true);
+        settings_model::set(tooltips, true);
+        let result = std::panic::catch_unwind(|| {
+            build_account_button(|| {
+                build_account_button(|| 0);
+                if BARE_BUTTON.get() {
+                    panic!("button stopped");
+                }
+                0
+            })
+        });
+        settings_model::remove(tooltips);
+        settings_model::remove(plugin);
+        assert!(result.is_err());
+        assert!(!BARE_BUTTON.get());
+    }
+
+    #[test]
     fn locates_user_area_hook() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
@@ -2381,6 +2411,16 @@ mod tests {
                     pins.pin("normal_color_offset", Offset(normal));
                     let (settings, tooltip) =
                         locate_tooltips(&image, inline).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, settings, 4),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, tooltip, 5),
+                        Ok(()),
+                        "{variable}"
+                    );
                     pins.address("settings_button", settings);
                     pins.address("tooltip", tooltip);
                 }
@@ -2422,17 +2462,6 @@ mod tests {
                     );
                     assert_eq!(
                         crate::utils::arguments::forwards(&image, inline.child, 2),
-                        Ok(()),
-                        "{variable}"
-                    );
-                    let (settings, tooltip) = locate_tooltips(&image, inline).unwrap();
-                    assert_eq!(
-                        crate::utils::arguments::forwards(&image, settings, 4),
-                        Ok(()),
-                        "{variable}"
-                    );
-                    assert_eq!(
-                        crate::utils::arguments::forwards(&image, tooltip, 5),
                         Ok(()),
                         "{variable}"
                     );

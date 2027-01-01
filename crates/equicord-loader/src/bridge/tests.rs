@@ -14783,6 +14783,76 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
 }
 
 #[test]
+fn better_forwards_dates_follow_local_midnight_and_locale() {
+    let mut rig = Rig::new();
+    let plugin = "BetterForwards";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name BetterForwards\n"))
+        .unwrap();
+    settings_model::set("plugins.BetterForwards.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        const sent = new Date(2026, 2, 8, 12, 5);
+        let clock = new Date(2026, 2, 8, 23, 59, 59), locale = "en-US", midnight;
+        equicord.storage.set("id", String((BigInt(sent.getTime()) - 1420070400000n) << 22n));
+        equicord.gateway.on("test:day", ({day, language}) => {
+            locale = language;
+            clock = new Date(2026, 2, day, 0, 0);
+            midnight?.();
+        });
+        ((equicord, Date, setTimeout) => {
+        "#,
+            code,
+            r#"
+        })({...equicord,
+            userSettings: {...equicord.userSettings, getSetting: () => locale,
+                nativeLabels: ({nav}) => nav.includes("Yesterday") ? {Today:"Heute", Yesterday:"Gestern"} : {}},
+            ui: {...equicord.ui, messageAccessories: {...equicord.ui.messageAccessories,
+                refresh: () => equicord.storage.set("refreshed", true)}}
+        }, class extends Date {
+            constructor(...args) { super(...(args.length ? args : [clock.getTime()])); }
+            static now() { return clock.getTime(); }
+        }, (fn, delay) => {
+            midnight = fn;
+            equicord.storage.set("delay", delay);
+            return 12;
+        });
+        "#,
+        ]
+        .concat(),
+    );
+    let id = rig.storage(plugin)["id"].clone();
+    for (day, language, expected) in [
+        (8, "en-US", "Today at 12:05 PM"),
+        (9, "en-US", "Yesterday at 12:05 PM"),
+        (9, "de", "Gestern 12:05"),
+        (10, "en-GB", "08/03/2026 12:05"),
+        (10, "en-US", "03/08/2026 12:05 PM"),
+    ] {
+        if day != 8 {
+            rig.after("test:day", &json!({"day":day,"language":language}).to_string());
+            rig.pump();
+        }
+        let footer = rig.message_accessory(
+            plugin,
+            2,
+            day,
+            json!({
+                "message_reference":{"type":1,"channel_id":"3","message_id":id}
+            }),
+        );
+        assert_eq!(footer["children"][1]["children"][0]["text"], expected);
+        if day == 8 {
+            assert_eq!(rig.storage(plugin)["delay"], 1000);
+        }
+    }
+    assert_eq!(rig.storage(plugin)["refreshed"], true);
+}
+
+#[test]
 fn better_forwards_shows_private_channel_icons_and_names() {
     use crate::api::state;
 

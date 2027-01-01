@@ -68,6 +68,7 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
             Job::Text {
                 text: text.to_owned(),
                 font_data,
+                italic: options["italic"] == true,
                 width,
                 font: match options["font"].as_str() {
                     Some("sans-serif") => 0,
@@ -171,6 +172,21 @@ pub(crate) fn run(args: &[Value]) -> Result<Value, String> {
     };
     let (_slot, job) = prepare(op, items, number(width)?, number(height)?)?;
     encode(job.run().map_err(|e| e.to_string())?)
+}
+
+#[test]
+fn image_worker_slants_text_without_changing_the_frame() {
+    let render = |italic| {
+        let request = json!(["text", [{
+            "text":"hello", "font":"sans-serif", "italic":italic, "size":20,
+            "padding":0, "color":255, "background":0
+        }], 100, 0]);
+        run(request.as_array().unwrap()).unwrap()
+    };
+    let plain = render(false);
+    let italic = render(true);
+    assert_eq!(plain[0]["height"], italic[0]["height"]);
+    assert_ne!(plain[0]["data"], italic[0]["data"]);
 }
 
 #[test]

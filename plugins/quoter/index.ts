@@ -275,7 +275,7 @@ function quote(content: string, author: Author, channelId: string) {
                 words = await quoteWords(quoteText, { font, fontData }, size, emojiFrames);
             }
             const credit = await text(520, "- " + (author.global_name || author.username), {
-                fontData: creditFont, size: Math.max(22, Math.round(size * 0.6)), padding: 0, color: 0xffffffff,
+                fontData: creditFont, italic: true, size: Math.max(22, Math.round(size * 0.6)), padding: 0, color: 0xffffffff,
             });
             const username = await text(520, "@" + author.username, {
                 fontData: creditFont, size: Math.max(18, Math.round(size * 0.45)), padding: 0, color: 0x888888ff,

@@ -1405,9 +1405,9 @@
             decode: bytes => imageJob("decode", [bytes]),
             decodeVideo: (bytes, width, height) => imageJob("video", [bytes], width, height),
             thumbnail: (bytes, maxSide) => imageJob("thumbnail", [bytes], maxSide),
-            async text(width, text, { font = "sans-serif", fontData, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
+            async text(width, text, { font = "sans-serif", fontData, italic = false, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
                 if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
-                return (await imageJob("text", [{ text, font, fontData, size, padding, color, background }], width))[0];
+                return (await imageJob("text", [{ text, font, fontData, italic, size, padding, color, background }], width))[0];
             },
             async canvas(width, height, layers = []) {
                 return (await imageJob("canvas", layers, width, height))[0];

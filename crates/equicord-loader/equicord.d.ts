@@ -1918,6 +1918,7 @@ declare const equicord: {
         text(width: number, text: string, options?: {
             font?: "sans-serif" | "serif" | "monospace";
             fontData?: Uint8Array;
+            italic?: boolean;
             size?: number;
             padding?: number;
             color?: number;

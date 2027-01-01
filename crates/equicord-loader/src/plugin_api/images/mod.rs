@@ -63,6 +63,7 @@ pub enum Job {
         width: u32,
         font: usize,
         font_data: Option<Vec<u8>>,
+        italic: bool,
         px: f32,
         padding: u32,
         color: u32,
@@ -144,6 +145,7 @@ impl Job {
                     text,
                     width,
                     font,
+                    italic: options.get::<_, Option<bool>>("italic")?.unwrap_or(false),
                     font_data: options
                         .get::<_, Option<TypedArray<u8>>>("fontData")?
                         .map(|data| copy(ctx, data, 4 << 20))
@@ -409,6 +411,7 @@ impl Job {
                 width,
                 font,
                 font_data,
+                italic,
                 px,
                 padding,
                 color,
@@ -498,6 +501,7 @@ impl Job {
                             (width as f32 - advance) / 2.0,
                             padding as f32 + i as f32 * step + font.ascent(),
                         );
+                        let center = glyph.position.y - px * 0.35;
                         let Some(outline) = font.outline_glyph(glyph) else {
                             continue;
                         };
@@ -506,8 +510,14 @@ impl Job {
                             .checked_sub(bounds.width() as usize * bounds.height() as usize)
                             .ok_or("Too many text pixels.")?;
                         outline.draw(|x, y, coverage| {
-                            let x = (bounds.min.x as i32 + x as i32) as u32;
-                            let y = (bounds.min.y as i32 + y as i32) as u32;
+                            let y = bounds.min.y as i32 + y as i32;
+                            let slant = if italic {
+                                ((center - y as f32) * 0.2).round() as i32
+                            } else {
+                                0
+                            };
+                            let x = (bounds.min.x as i32 + x as i32 + slant) as u32;
+                            let y = y as u32;
                             if let Some(pixel) = image.get_pixel_mut_checked(x, y) {
                                 let mut ink = color.to_be_bytes();
                                 ink[3] = (ink[3] as f32 * coverage).round() as u8;

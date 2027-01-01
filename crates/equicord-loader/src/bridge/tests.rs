@@ -2119,6 +2119,7 @@ fn image_text_wraps_above_transformed_gif_frames() {
                 const { canvas, text, encodeGif, decode } = equicord.images;
                 const strip = await text(80, "hello hello", { size: 20, padding: 10, background: 0xffffffff });
                 const word = await text(80, "hellohello", { size: 20, padding: 10 });
+                const slanted = await text(80, "hellohello", { size: 20, padding: 10, italic: true });
                 const pair = { width: 2, height: 1, data: new Uint8Array([255,0,0,255, 0,0,255,255]) };
                 const image = await canvas(80, strip.height + 2, [
                     { image: strip, x: 0, y: 0, width: 80, height: strip.height },
@@ -2127,6 +2128,7 @@ fn image_text_wraps_above_transformed_gif_frames() {
                 const frames = await decode(await encodeGif([{ ...image, delay: 30 }, { ...image, delay: 70 }]));
                 const { data, height } = frames[1];
                 result = {
+                    italic: slanted.height === word.height && slanted.data.some((v, i) => v !== word.data[i]),
                     height, wrapped: word.height === strip.height, delays: frames.map(f => f.delay), white: data[0],
                     ink: data.subarray(0, 80 * 68 * 4).some(v => v < 64),
                     bottom: [data.at(-638), data.at(-4)],
@@ -2135,7 +2137,7 @@ fn image_text_wraps_above_transformed_gif_frames() {
         });
     "#,
     );
-    for _ in 0..5 {
+    for _ in 0..6 {
         let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
         rig.engine.handle(task);
     }
@@ -2144,7 +2146,7 @@ fn image_text_wraps_above_transformed_gif_frames() {
     };
     assert_eq!(
         serde_json::from_str::<Value>(&json).unwrap(),
-        json!({"height":70, "wrapped":true, "delays":[30,70], "white":255, "ink":true, "bottom":[255,255]})
+        json!({"italic":true,"height":70, "wrapped":true, "delays":[30,70], "white":255, "ink":true, "bottom":[255,255]})
     );
 }
 

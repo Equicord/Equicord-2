@@ -34376,15 +34376,17 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
                     ...equicord.ui,
                     modals: {
                         ...equicord.ui.modals,
-                        confirm(options) {
-                            equicord.storage.set("prompt", options.body);
-                            options.onConfirm();
-                        },
+                        confirm() { equicord.storage.set("replaced", true); },
                         open(options) {
                             equicord.storage.set("body", options.body);
                             Promise.resolve().then(async () => {
                                 await options.onAction("badge:2:3");
+                                await options.onAction("cancel");
                                 await options.onAction("badge:2:1");
+                                await options.onAction("confirm");
+                                equicord.storage.set("premature", !!equicord.storage.get("opened"));
+                                await options.onAction("badge:2:3");
+                                await options.onAction("confirm");
                                 await options.onAction("expand:2");
                                 await options.onAction("draft", "hello");
                                 await options.onAction("emojis");
@@ -34401,7 +34403,10 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
                                 await options.onAction("category", "Server emoji");
                                 await options.onAction("emoji:<a:wave:42>");
                             });
-                            return { update: ({ body }) => equicord.storage.set("updated", body) };
+                            return { update: ({ body, footer }) => {
+                                if (footer?.length) equicord.storage.set("prompt", body.text);
+                                else equicord.storage.set("updated", body);
+                            }};
                         }
                     }
                 }
@@ -34431,7 +34436,13 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
     let body = &result["body"]["children"];
     let rows = body[0]["children"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["children"][0]["src"], "https://example.com/photo.png");
+    assert_eq!(rows[0]["children"][0]["action"], "profile:2");
+    assert_eq!(
+        rows[0]["children"][0]["children"][0]["src"],
+        "https://example.com/photo.png"
+    );
+    assert!(result["replaced"].is_null());
+    assert_eq!(result["premature"], false);
     let meta = &rows[0]["children"][1]["children"][0]["children"];
     assert_eq!(meta[0]["action"], "profile:2");
     assert!(meta[2]["action"].is_null());

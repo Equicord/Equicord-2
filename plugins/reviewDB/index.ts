@@ -410,7 +410,17 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     let data: Awaited<ReturnType<typeof fetchReviews>>;
     let nextOffset = REVIEWS_PER_PAGE;
     const expanded = new Set<number>();
-    let pending: { review: Review; action: string } | undefined;
+    let pending: { review: Review; action: string } | string | undefined;
+
+    function prompt(title: string, text: string, label: string) {
+        modal?.update({
+            title, size: "sm", body: { type: "text", text },
+            footer: [
+                { label: "Cancel", variant: "secondary", action: "cancel" },
+                { label, variant: typeof pending === "string" ? "primary" : "danger", action: "confirm" },
+            ],
+        });
+    }
 
     function actions(review: Review) {
         const author = review.sender?.discordID;
@@ -432,8 +442,9 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
             const system = review.type === ReviewType.System;
             const name = sender?.username || "Anonymous";
             const own = !system && viewer && sender?.discordID === viewer;
+            const profile = !system && sender?.discordID ? `profile:${review.id}` : undefined;
             const meta: Equicord.UiNode[] = [{
-                type: "row", action: !system && sender?.discordID ? `profile:${review.id}` : undefined,
+                type: "row", action: profile,
                 children: [{ type: "text", text: name, size: 12, color: "muted" }],
             }];
             if (system) meta.push({ type: "badge", text: "SYSTEM", color: "#ffffff", bg: "brand" });
@@ -455,8 +466,11 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
             const collapsed = review.comment?.length > 200 && !expanded.has(review.id);
             const children: Equicord.UiNode[] = [
                 {
-                    type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
-                    name: system ? "✓" : name, fallbackColor: system ? "#146321" : undefined,
+                    type: "row", action: profile, flexShrink: 0,
+                    children: [{
+                        type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
+                        name: system ? "✓" : name, fallbackColor: system ? "#146321" : undefined,
+                    }],
                 },
                 {
                     type: "stack", gap: 0, flexGrow: 1, minWidth: 0,
@@ -541,6 +555,12 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         try {
             if (action === "confirm") {
                 if (!pending) return;
+                if (typeof pending === "string") {
+                    openExternal?.(pending);
+                    pending = undefined;
+                    render();
+                    return;
+                }
                 const { review, action: operation } = pending;
                 const author = review.sender?.discordID;
                 if (!author || !data.reviews.includes(review) || !actions(review).includes(operation)) return;
@@ -596,12 +616,8 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 if (direction === "badge") {
                     const url = badgeLink(review?.sender?.badges?.[Number(index)]);
                     if (!url) return;
-                    confirmAction({
-                        title: "Open external link?",
-                        body: url,
-                        confirmText: "Open Link",
-                        onConfirm: () => openExternal?.(url),
-                    });
+                    pending = url;
+                    prompt("Open external link?", url, "Open Link");
                     return;
                 }
                 if (!review || review.type === ReviewType.System) return;
@@ -623,14 +639,8 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     const text = direction === "Block"
                         ? `Block ${name} from leaving reviews on your profile? You can unblock them in ReviewDB settings.`
                         : `${direction} the review by ${name}?`;
-                    modal?.update({
-                        title: direction === "Block" ? "Block user" : `${direction} review`,
-                        size: "sm", body: { type: "text", text },
-                        footer: [
-                            { label: "Cancel", variant: "secondary", action: "cancel" },
-                            { label: direction, variant: "danger", action: "confirm" },
-                        ],
-                    });
+                    prompt(direction === "Block" ? "Block user" : `${direction} review`, text, direction);
+;
                     return;
                 }
                 if (!review.id || !["up", "down"].includes(direction)) return;

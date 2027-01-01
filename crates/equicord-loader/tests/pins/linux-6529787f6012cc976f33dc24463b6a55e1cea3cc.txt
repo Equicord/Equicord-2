@@ -757,6 +757,7 @@ speaking.flags_offset = 0x28
 speaking.handler = 0x18b1d70a
 speaking.kind = 16
 speaking.user_id_offset = 0x8
+stream_presets.collect = 0x1a259090
 streamer_mode.account_key = 0x13491716
 streamer_mode.changed = 0x13491826
 streamer_mode.get = 0x134902a7

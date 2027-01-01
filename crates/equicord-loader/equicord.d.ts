@@ -287,6 +287,7 @@ declare namespace Equicord {
     interface ContextMenuRow extends ContextMenuChildItem {
         readonly native?: number;
         readonly canAddSubmenu?: boolean;
+        readonly accountLabel?: string;
     }
 
     /** The menu's rows in groups, a separator between each group. Push a group, or a row into a group, to add one. */

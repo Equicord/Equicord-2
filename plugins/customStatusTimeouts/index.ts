@@ -103,7 +103,7 @@ definePlugin({
             let attached = 0;
             for (const row of children.flat()) {
                 if (!row?.canAddSubmenu || row.children?.length) continue;
-                const status = statuses.get(row.label?.toLowerCase() ?? "");
+                const status = statuses.get((row.accountLabel ?? row.label)?.toLowerCase() ?? "");
                 if (!status) continue;
                 row.children = durations(status);
                 attached++;

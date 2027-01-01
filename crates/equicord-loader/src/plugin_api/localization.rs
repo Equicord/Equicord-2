@@ -7,6 +7,16 @@ use serde_json::Value;
 
 type Directory = HashMap<String, (usize, usize)>;
 
+pub(super) const ACCOUNT_LABELS: [&str; 7] = [
+    "Switch Accounts",
+    "Add custom status",
+    "Edit custom status",
+    "Online",
+    "Idle",
+    "Do Not Disturb",
+    "Invisible",
+];
+
 // Locate the same path/index directory used by the native asset loader. Different
 // assets can share a payload, so follow the stored index rather than the row number.
 fn directory(image: &Image) -> Option<Directory> {
@@ -151,6 +161,22 @@ mod tests {
         }
         assert!(labels("Save", "{count}", &wanted).is_empty());
         assert!(labels("Save\0Cancel", "Speichern", &wanted).is_empty());
+    }
+
+    #[test]
+    fn account_menu_labels_are_distinct_in_each_locale() {
+        let request = serde_json::json!({"common": ACCOUNT_LABELS});
+        for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
+                continue;
+            };
+            let dir = directory(&image).unwrap_or_else(|| panic!("{fixture}"));
+            for language in dir.keys().filter_map(|path| path.strip_prefix("common/")) {
+                let labels = lookup(&image, &dir, language, &request);
+                let distinct: std::collections::HashSet<_> = labels.as_object().unwrap().values().collect();
+                assert_eq!(distinct.len(), ACCOUNT_LABELS.len(), "{fixture} {language} {labels}");
+            }
+        }
     }
 
     #[test]

@@ -202,7 +202,7 @@ definePlugin({
             const presets = { id: "status-presets", label: "Status Presets", children: items };
             const groups = children.filter(Array.isArray);
             for (const group of groups) {
-                const index = group.findIndex(row => /^(add|set|edit) custom status$/i.test(row.label ?? ""));
+                const index = group.findIndex(row => /^(add|set|edit) custom status$/i.test(row.accountLabel ?? row.label ?? ""));
                 if (index < 0) continue;
                 const row = group[index];
                 if (row.canAddSubmenu && !row.children?.length) row.children = items;

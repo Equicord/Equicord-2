@@ -14003,7 +14003,7 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
     let menu = json!({"navId":"account", "navIds":["account"], "children":[[
         {"label":"Online","native":0,"canAddSubmenu":true},
         {"label":"Idle","native":1,"canAddSubmenu":true},
-        {"label":"Do Not Disturb","native":2,"canAddSubmenu":true},
+        {"label":"Ne pas déranger","accountLabel":"Do Not Disturb","native":2,"canAddSubmenu":true},
         {"label":"Invisible","native":3,"canAddSubmenu":true},
         {"label":"Switch Accounts","native":4,"canAddSubmenu":true}
     ]]});
@@ -14016,6 +14016,7 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
     assert_eq!(choices[4], menu["children"][0][4]);
     for (i, status) in ["online", "idle", "dnd", "invisible"].into_iter().enumerate() {
         assert_eq!(choices[i]["native"], i);
+        assert_eq!(choices[i]["label"], menu["children"][0][i]["label"]);
         let durations = choices[i]["children"].as_array().unwrap();
         assert_eq!(durations.last().unwrap()["label"], "Forever");
         for (index, expected) in [(0, "65000"), (durations.len() - 1, "0")] {
@@ -14139,8 +14140,13 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
         assert_eq!(children[index]["id"], "status-presets", "{rows}");
         assert_eq!(children.as_array().unwrap().len(), labels.len() + 1);
     }
-    for label in ["Add Custom Status", "Edit Custom Status", "Set Custom Status"] {
-        let menu = json!({"navId":"account","navIds":["account"],"children":[[{"label":label,"native":0,"canAddSubmenu":true}]]});
+    for (label, key) in [
+        ("Add Custom Status", None),
+        ("Edit Custom Status", None),
+        ("Set Custom Status", None),
+        ("Personalisierten Status bearbeiten", Some("Edit custom status")),
+    ] {
+        let menu = json!({"navId":"account","navIds":["account"],"children":[[{"label":label,"accountLabel":key,"native":0,"canAddSubmenu":true}]]});
         let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
             panic!("missing status submenu")
         };

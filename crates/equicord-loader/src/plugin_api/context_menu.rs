@@ -148,6 +148,7 @@ static PATCH_ACTIONS: Mutex<Vec<(String, MenuRowCallback)>> = Mutex::new(Vec::ne
 
 #[derive(Clone, Default, PartialEq)]
 struct MenuDetails {
+    account_labels: HashMap<String, String>,
     search_result: bool,
     voice_recorder: bool,
     selection: Option<String>,
@@ -366,9 +367,13 @@ fn js_patch_menu(
             if is_separator(entry) {
                 groups.push(Vec::new());
             } else if let Some(group) = groups.last_mut() {
-                group.push(json!({
+                let mut row = json!({
                     "id": child.id, "label": child.label, "native": index, "canAddSubmenu": entry.can_add_submenu()
-                }));
+                });
+                if let Some(key) = child.label.as_ref().and_then(|s| details.account_labels.get(s)) {
+                    row["accountLabel"] = json!(key);
+                }
+                group.push(row);
             }
         }
         let mut navs = vec![target];
@@ -754,6 +759,16 @@ fn submenu_callback_for(target: &str, owner: &str, id: &str, path: &str, depth: 
     let ptr = Box::into_raw(boxed) as usize;
     map.insert(key, ptr);
     ptr as *const RcSubmenuCallback
+}
+
+fn localized_account(labels: &[String], translations: &serde_json::Value) -> Option<HashMap<String, String>> {
+    let keys: HashMap<_, _> = translations
+        .as_object()?
+        .iter()
+        .filter_map(|(key, label)| Some((label.as_str()?.to_owned(), key.clone())))
+        .collect();
+    let source: Vec<_> = labels.iter().filter_map(|label| keys.get(label).cloned()).collect();
+    (classify_menu(&source) == Some("account")).then_some(keys)
 }
 
 fn classify_menu(labels: &[String]) -> Option<&'static str> {
@@ -1759,6 +1774,7 @@ fn transform_menu_slice(
         let mut ctx = search.unwrap_or_else(extensions::live_context);
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
         let voice_recorder = ids.iter().any(|id| id == "record-voice-message");
+        let mut account_labels = HashMap::new();
         let classified = if search.is_some() || is_message_menu(&ids) {
             Some("message")
         } else if edit_row.is_some() {
@@ -1766,7 +1782,20 @@ fn transform_menu_slice(
         } else if voice_recorder || ids.iter().any(|id| id == "upload-file") {
             Some("channel-attach")
         } else {
-            classify_menu(&labels)
+            let target = classify_menu(&labels);
+            if matches!(target, None | Some("account"))
+                && let Some(keys) = localized_account(
+                    &labels,
+                    &super::localization::native_labels(&json!({
+                        "common": super::localization::ACCOUNT_LABELS
+                    })),
+                )
+            {
+                account_labels = keys;
+                Some("account")
+            } else {
+                target
+            }
         };
         let mut target = match classified {
             Some(target) => target,
@@ -1844,6 +1873,7 @@ fn transform_menu_slice(
             subject = Some(role);
         }
         let details = MenuDetails {
+            account_labels,
             search_result: search.is_some(),
             voice_recorder,
             selection: take_selection(target, &ctx, &buf),
@@ -5408,6 +5438,14 @@ mod tests {
         );
         assert_eq!(classify_menu(&s(&["Switch Accounts", "Copy User ID"])), Some("account"));
         assert_eq!(classify_menu(&s(&["Add custom status"])), Some("account"));
+        let translated = json!({
+            "Online": "En ligne", "Idle": "Inactif", "Do Not Disturb": "Ne pas déranger",
+            "Add custom status": "Ajouter un statut personnalisé"
+        });
+        let labels = s(&["En ligne", "Inactif", "Ne pas déranger"]);
+        assert!(localized_account(&labels[..2], &translated).is_none());
+        assert_eq!(localized_account(&labels, &translated).unwrap()["Inactif"], "Idle");
+        assert!(localized_account(&s(&["Ajouter un statut personnalisé"]), &translated).is_some());
         assert_eq!(
             classify_menu(&s(&["Leave Thread", "Copy Channel ID"])),
             Some("thread-context")

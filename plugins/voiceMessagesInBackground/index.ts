@@ -3,7 +3,7 @@ import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { migratePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { openChannel } from "@utils/native";
+import { openChannel, restoreVoicePlayback } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const id = "VoiceMessagesInBackground";
@@ -18,6 +18,7 @@ interface Playback {
     duration: number;
     paused: boolean;
     attached: boolean;
+    restoreUntil?: number;
     player: Equicord.AudioPlayer;
 }
 
@@ -68,8 +69,15 @@ function syncSpeed(rate: number) {
     refresh();
 }
 
+function cancelRestore(state: Playback) {
+    if (!state.restoreUntil) return;
+    state.restoreUntil = undefined;
+    restoreVoicePlayback?.();
+}
+
 function stopPlayback() {
     if (!active) return;
+    cancelRestore(active);
     const { player } = active;
     active = undefined;
     clearInterval(timer);
@@ -81,9 +89,14 @@ function stopPlayback() {
 function changeChannel(channelId?: string | null) {
     if (!active || !channelId) return;
     if (channelId === active.channelId) {
-        if (!active.attached) stopPlayback();
+        if (active.attached || (active.restoreUntil ?? 0) > Date.now()) return;
+        if (!restoreVoicePlayback?.({ channelId, messageId: active.messageId, position: active.position, playing: !active.paused })) {
+            return stopPlayback();
+        }
+        active.restoreUntil = Date.now() + 2000;
         return;
     }
+    cancelRestore(active);
     if (!active.attached) return;
     active.attached = false;
     active.player.seek(active.position);
@@ -105,6 +118,7 @@ definePlugin({
                 if (!active || active.attached) return;
                 if (action === "stop") return stopPlayback();
                 if (action === "origin") return openChannel?.(active.channelId);
+                cancelRestore(active);
                 if (action === "toggle") {
                     active.paused = !active.paused;
                     if (active.paused) active.player.pause();
@@ -125,8 +139,16 @@ definePlugin({
         "equicord:channel-select"({ channelId }) {
             changeChannel(channelId);
         },
-        "equicord:voice-playback"({ channelId, messageId, playing, position, rate }) {
+        "equicord:voice-playback"({ channelId, messageId, playing, position, rate, restored }) {
             if (!Number.isFinite(position) || position < 0) return;
+            if (restored) {
+                if (!active?.restoreUntil || active.messageId !== messageId || active.channelId !== channelId) return;
+                active.restoreUntil = undefined;
+                active.attached = true;
+                active.player.mute();
+                active.player.pause();
+                updateHeaderBarButton(id, { visible: false, node: null });
+            }
             if (active && active.messageId === messageId) {
                 if (!active.attached) return;
                 syncSpeed(rate);
@@ -165,7 +187,7 @@ definePlugin({
                 changeChannel(SelectedChannelStore.getChannelId());
                 if (active !== state || state.attached || state.paused) return;
                 void player.time?.then(value => {
-                    if (active !== state || state.paused || !Number.isFinite(value)) return;
+                    if (active !== state || state.attached || state.paused || !Number.isFinite(value)) return;
                     state.position = value;
                     refresh();
                 }).catch(() => { if (active === state) stopPlayback(); });

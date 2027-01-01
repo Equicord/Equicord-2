@@ -11354,7 +11354,12 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
             "((equicord)=>{\n",
             code,
             r#"
-        })({...equicord, native:{...equicord.native,openChannel:id=>equicord.storage.set("origin",id)},audio:{...equicord.audio,createAudioPlayer:(src,opts)=>({
+        })({...equicord, native:{...equicord.native,openChannel:id=>equicord.storage.set("origin",id),
+            restoreVoicePlayback(request) {
+                equicord.storage.set("restore", request ?? null);
+                return !!request;
+            }
+        },audio:{...equicord.audio,createAudioPlayer:(src,opts)=>({
             mute(){equicord.storage.set("muted",true);equicord.storage.set("initialSpeed",opts.speed)},unmute(){equicord.storage.set("muted",false)},
             play(){equicord.storage.set("paused",false)},pause(){equicord.storage.set("paused",true)},
             duration:Promise.resolve(15),time:Promise.resolve(3),
@@ -11415,7 +11420,37 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
     playback["rate"] = json!(1.5);
     rig.after("equicord:voice-playback", &playback.to_string());
     assert_eq!(rig.storage(plugin)["speed"], 0.5);
+    let back = json!({"channelId":channel.to_string()}).to_string();
+    rig.after("equicord:channel-select", &back);
+    rig.pump();
+    assert_eq!(
+        rig.storage(plugin)["restore"],
+        json!({
+            "channelId": channel.to_string(), "messageId": id.to_string(), "position": 9.5, "playing": false
+        })
+    );
+    assert!(panel().is_some());
+    rig.after("equicord:channel-select", r#"{"channelId":"1"}"#);
+    assert!(rig.storage(plugin)["restore"].is_null());
+    playback["restored"] = json!(true);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    assert!(panel().is_some());
+    click(&mut rig, "toggle", "");
+    rig.after("equicord:channel-select", &back);
+    assert_eq!(rig.storage(plugin)["restore"]["playing"], true);
+    playback["position"] = json!(9.75);
+    rig.after("equicord:voice-playback", &playback.to_string());
+    rig.pump();
+    assert!(panel().is_none());
+    assert_eq!(rig.storage(plugin)["muted"], true);
+    assert_eq!(rig.storage(plugin)["paused"], true);
+    rig.after("equicord:channel-select", r#"{"channelId":"1"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["position"], 9.75);
+    assert_eq!(rig.storage(plugin)["paused"], false);
+    rig.after("equicord:channel-select", &back);
     click(&mut rig, "stop", "");
+    assert!(rig.storage(plugin)["restore"].is_null());
     assert!(panel().is_none());
     assert_eq!(rig.storage(plugin)["deleted"], true);
     crate::api::state::reset();

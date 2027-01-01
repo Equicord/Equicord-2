@@ -1,11 +1,68 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{Op, Target};
 
-pub(super) fn locate(image: &Image, card_user: usize) -> Result<(usize, [usize; 2], usize), String> {
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn install(image: &Image, card_user: usize) -> Result<(), String> {
+    let (_, sites, target) = locate(image, card_user)?;
+    for site in sites {
+        crate::utils::hook::replace_direct_call(image, site, target, open as *const () as usize, || {
+            ORIGINAL.store(target, Ordering::Release);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dispatch(user: u64) -> bool {
+    if !crate::plugins::is_enabled("ViewIcons", false, false) {
+        return false;
+    }
+    let card = super::view_icon_action(user, false, "avatar");
+    let sidebar = super::view_icon_action(user, true, "avatar");
+    let action = match (card, sidebar) {
+        (Some(a), Some(b)) if a != b => return false,
+        (Some(url), _) | (_, Some(url)) => url,
+        _ => return false,
+    };
+    action.starts_with("https://cdn.discordapp.com/")
+        && crate::bridge::try_dispatch_event(
+            "equicord:extension-click",
+            serde_json::json!({
+                "slot": "profile_section", "owner": "ViewIcons", "id": "ViewIcons",
+                "userId": user.to_string(), "action": action,
+            }),
+        )
+}
+
+extern "C-unwind" fn open(user: u64, a: usize, b: usize, window: usize, app: usize) -> usize {
+    if dispatch(user) {
+        return 0;
+    }
+    // SAFETY: Both verified callbacks pass the same five arguments to the saved target.
+    let original: extern "C-unwind" fn(u64, usize, usize, usize, usize) -> usize =
+        unsafe { core::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    original(user, a, b, window, app)
+}
+
+#[test]
+fn profile_picture_falls_back_to_the_native_action() {
+    extern "C-unwind" fn original(user: u64, a: usize, b: usize, window: usize, app: usize) -> usize {
+        assert_eq!((user, a, b, window, app), (17, 2, 3, 4, 5));
+        41
+    }
+    let before = ORIGINAL.swap(original as *const () as usize, Ordering::AcqRel);
+    let result = open(17, 2, 3, 4, 5);
+    ORIGINAL.store(before, Ordering::Release);
+    assert_eq!(result, 41);
+}
+
+fn locate(image: &Image, card_user: usize) -> Result<(usize, [usize; 2], usize), String> {
     let banner = super::function_using(image, b"profile-banner-host")?;
     let (_, end) = image.function_bounds(banner).ok_or("profile banner has no bounds")?;
     let refs = flow::addresses(image, banner, end);

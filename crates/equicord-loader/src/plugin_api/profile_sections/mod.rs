@@ -21,8 +21,8 @@ use crate::utils::ops::{Mem, Op, Reg};
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod leyline;
-#[cfg(all(test, windows, target_arch = "x86_64"))]
-mod picture;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod picture;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
 mod themes;
@@ -2167,6 +2167,10 @@ pub fn install(image: &Image) -> String {
                 }
                 Ok(())
             }) {
+                crate::log(&format!("profile_sections: {err}"));
+            }
+            #[cfg(windows)]
+            if let Err(err) = picture::install(image, bodies.card_user) {
                 crate::log(&format!("profile_sections: {err}"));
             }
             #[cfg(windows)]

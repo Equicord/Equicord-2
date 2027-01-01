@@ -37763,6 +37763,16 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
     let server = rig.storage(plugin)["image"].clone();
     assert_eq!(server["width"], 640, "{server}");
     assert_eq!(server["height"], 360);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use crate::plugin_api::profile_sections::picture::dispatch;
+        assert!(!dispatch(user + 1));
+        assert!(dispatch(user));
+        rig.pump();
+        assert_eq!(rig.storage(plugin)["image"]["src"], section["children"][0]["action"]);
+        settings_model::set("plugins.ViewIcons.enabled", false);
+        assert!(!dispatch(user));
+    }
     settings_model::remove("plugins.ViewIcons.format");
 }
 

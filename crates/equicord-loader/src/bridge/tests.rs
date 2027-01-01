@@ -32731,15 +32731,17 @@ equicord.definePlugin({
             onClick: () => settings.store.seen += "click ",
         });
         equicord.notifications.show({ title: "Plain", noPersist: true, toast: { opacity: 7, limit: 0 } });
+        equicord.notifications.show({ title: "Centered", noPersist: true, toast: { position: "bottom-center" } });
     },
 });
 "#,
     );
     CARDS.store(false, std::sync::atomic::Ordering::Relaxed);
 
-    let [first, second] = &card::drain()[..] else {
-        panic!("two toasts queued");
+    let [first, second, centered] = &card::drain()[..] else {
+        panic!("three toasts queued");
     };
+    assert_eq!(centered.toast.unwrap().corner, card::Corner::BottomCenter);
     assert_eq!(first.title, "Author in #general");
     assert_eq!(
         first.toast,
@@ -37647,6 +37649,7 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
     settings_model::put("plugins.RecentDMSwitcher.toastDurationMs", json!(800));
     rig.before("equicord:keydown", r#"{"key":"tab","ctrl":true}"#);
     let saved = rig.storage("RecentDMSwitcher");
+    assert_eq!(saved["notice"]["toast"]["position"], "bottom-center");
     assert_eq!(saved["notice"]["toast"]["timeout"], 800);
     assert_eq!(saved["notice"]["noPersist"], true);
     for key in ["overlayRowLength", "visualStyle", "toastDurationMs"] {

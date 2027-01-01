@@ -138,7 +138,7 @@ function stepCycle(direction: 1 | -1 | 0) {
         showNotification({
             body: `Switching to: ${getDisplayName(targetId)}`,
             noPersist: true,
-            toast: { timeout: settings.store.toastDurationMs },
+            toast: { position: "bottom-center", timeout: settings.store.toastDurationMs },
         });
     }
     if (settings.store.visualStyle !== "overlay") return;

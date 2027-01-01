@@ -1068,7 +1068,7 @@ declare namespace Equicord {
 
     interface NotificationToast {
         /** Default "bottom-left". */
-        position?: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+        position?: "top-left" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right";
         /** 0 to 1, default 1. */
         opacity?: number;
         /** Milliseconds, 0 keeps it open. Default the notification timeout setting. */

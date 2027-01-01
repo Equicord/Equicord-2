@@ -21,6 +21,8 @@ use crate::utils::ops::{Mem, Op, Reg};
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod leyline;
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod picture;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
 mod themes;

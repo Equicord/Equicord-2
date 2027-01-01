@@ -3,6 +3,7 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { inlineMarkdown } from "@utils/inlineMarkdown";
 import { linkedChannel, messageLinks } from "@utils/messageLinks";
 import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -15,6 +16,7 @@ interface CachedLinkedMsg {
     authorName: string;
     authorAvatar?: string;
     content: string;
+    mentions: Record<string, any>[];
     timestamp?: string;
     images: string[];
     guildId: string;
@@ -92,6 +94,7 @@ function toCachedMessage(msg: Record<string, any>, fallbackGuildId: string, fall
             ? `https://cdn.discordapp.com/avatars/${author.id}/${author.avatar}.${String(author.avatar).startsWith("a_") ? "gif" : "png"}`
             : undefined,
         content: typeof msg.content === "string" ? msg.content.replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]") : "",
+        mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
         timestamp: typeof msg.timestamp === "string" ? msg.timestamp : undefined,
         images: [...images],
         guildId: typeof msg.guild_id === "string" ? msg.guild_id : fallbackGuildId,
@@ -191,9 +194,14 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
         if (!compact) author.push({ type: "avatar", userId: entry.authorId, name: entry.authorName, src: entry.authorAvatar, size: 24 });
         author.push({ type: "text", text: entry.authorName, weight: 600, size: 14 });
         if (entry.timestamp) author.push({ type: "text", text: entry.timestamp.slice(0, 16).replace("T", " "), color: "muted", size: 12 });
+        const text = entry.content || noContent(entry.attachmentsCount, entry.embedsCount);
+        const size = compact ? 13 : 14;
+        const guildId = entry.guildId === "@me" ? undefined : entry.guildId;
+        const roles = guildId && text.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
+        const { nodes: spans } = inlineMarkdown(text, { guildId, roles, mentions: entry.mentions, size });
         const children: Equicord.UiNode[] = [
             { type: "row", gap: 6, children: author },
-            { type: "text", text: entry.content || noContent(entry.attachmentsCount, entry.embedsCount), size: compact ? 13 : 14 },
+            spans.length === 1 ? spans[0] : { type: "row", gap: 0, wrap: true, children: spans },
         ];
         for (const src of entry.images) children.push({ type: "image", src, width: compact ? 180 : 300 });
         const action = path + key;

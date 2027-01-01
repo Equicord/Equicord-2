@@ -12020,6 +12020,48 @@ fn message_link_tooltips_retry_server_errors_and_follow_compact_mode() {
 }
 
 #[test]
+fn linked_previews_format_the_linked_messages_mentions_code_and_timestamps() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    let plugin = "MessageLinkEmbeds";
+    state::reset();
+    state::ingest("CHANNEL_CREATE", r#"{"id":"100000000000000010","type":1}"#);
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "channel_id":"100000000000000010", "id":"100000000000000101",
+            "author":{"id":"42","username":"Alice"},
+            "mentions":[{"id":"7","username":"Bob"}],
+            "content":"**Hi** <@7> <a:wave:123> `<@7>` at <t:1798000000:t> ||<@8>||"
+        })
+        .to_string(),
+    );
+    rig.builtin(plugin);
+    let view = rig.message_accessory(
+        plugin,
+        100000000000000010,
+        100000000000000100,
+        json!({
+            "author":{"id":"11"}, "mentions":[{"id":"7","username":"Wrong"}],
+            "content":"https://discord.com/channels/@me/100000000000000010/100000000000000101"
+        }),
+    );
+    assert_valid_ui_node(&view, plugin);
+    let body = &view["children"][0]["children"][1];
+    assert_eq!(body["type"], "row");
+    let spans = &body["children"];
+    assert_eq!(spans[0]["text"], "Hi");
+    assert_eq!(spans[0]["weight"], 600);
+    assert_eq!(spans[2]["type"], "user_mention");
+    assert_eq!(spans[2]["name"], "Bob");
+    assert_eq!(spans[4]["src"], "https://cdn.discordapp.com/emojis/123.gif?size=32");
+    assert_eq!(spans[6]["type"], "code");
+    assert_eq!(spans[6]["text"], "<@7>");
+    assert_eq!(spans[7]["type"], "markdown");
+    assert_eq!(spans[7]["text"], " at <t:1798000000:t> [spoiler]");
+}
+
+#[test]
 fn linked_previews_follow_rich_links_only_and_recheck_the_path_on_click() {
     use crate::api::state;
     static OPENED: Mutex<Vec<Value>> = Mutex::new(Vec::new());

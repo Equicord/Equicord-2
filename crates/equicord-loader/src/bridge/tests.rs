@@ -13778,6 +13778,25 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
         panic!("missing emoji preset")
     };
     assert!(rows.contains("🌙"));
+    for (labels, index) in [
+        (vec!["Add custom status", "Switch Accounts"], 1),
+        (vec!["Edit custom status", "Switch Accounts"], 1),
+        (vec!["Online", "Idle", "Do Not Disturb"], 3),
+        (vec!["Switch Accounts", "Copy User ID"], 2),
+    ] {
+        let group = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| json!({"label":label,"native":i}))
+            .collect::<Vec<_>>();
+        let menu = json!({"navId":"account","navIds":["account"],"children":[group]});
+        let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+            panic!("missing account menu")
+        };
+        let children = &serde_json::from_str::<Value>(&rows).unwrap()["children"][0];
+        assert_eq!(children[index]["id"], "status-presets", "{rows}");
+        assert_eq!(children.as_array().unwrap().len(), labels.len() + 1);
+    }
     rig.click(
         "context_menu",
         plugin,

@@ -830,6 +830,7 @@ fn classify_menu(labels: &[String]) -> Option<&'static str> {
         return Some("stream-context");
     }
     if has("Switch Accounts")
+        || has("Add Custom Status")
         || has("Set Custom Status")
         || has("Edit Custom Status")
         || (has("Online") && has("Idle") && has("Do Not Disturb"))
@@ -5332,6 +5333,7 @@ mod tests {
             Some("user-context")
         );
         assert_eq!(classify_menu(&s(&["Switch Accounts", "Copy User ID"])), Some("account"));
+        assert_eq!(classify_menu(&s(&["Add custom status"])), Some("account"));
         assert_eq!(
             classify_menu(&s(&["Leave Thread", "Copy Channel ID"])),
             Some("thread-context")

@@ -161,46 +161,49 @@ definePlugin({
 
     contextMenus: {
         account(children) {
-            for (const group of children) {
-                if (!Array.isArray(group)) continue;
-                const index = group.findIndex(row => row.label === "Set Custom Status" || row.label === "Edit Custom Status");
-                if (index < 0) continue;
-                const current = getUserSettingLazy("status", "customStatus").getSetting();
-                const items: Equicord.ContextMenuRow[] = [];
-                const text = current?.text?.trim() ?? "";
-                const id = current?.emojiId && current.emojiId !== "0" ? current.emojiId : null;
-                if (current && (text || id || current.emojiName)) items.push({
-                    id: "status-presets-keep", label: "Keep Current Status",
+            const current = getUserSettingLazy("status", "customStatus").getSetting();
+            const items: Equicord.ContextMenuRow[] = [];
+            const text = current?.text?.trim() ?? "";
+            const id = current?.emojiId && current.emojiId !== "0" ? current.emojiId : null;
+            if (current && (text || id || current.emojiName)) items.push({
+                id: "status-presets-keep", label: "Keep Current Status",
+                onClick() {
+                    const emojiInfo = id || current.emojiName ? { id, name: current.emojiName || "", animated: false } : null;
+                    const expires = Number(current.expiresAtMs);
+                    const created = Number(current.createdAtMs) || Date.now();
+                    const clearAfter = expires === nextMidnight(created) ? "TODAY" : expires > created ? expires - created : null;
+                    keepStatus({ text, emojiInfo, clearAfter });
+                },
+            });
+            const remove: Equicord.ContextMenuRow[] = [];
+            for (const [key, status] of Object.entries(settings.store.StatusPresets)) {
+                if (!status) continue;
+                const label = statusLabel(status);
+                items.push({
+                    id: "status-presets-apply-" + remove.length, label,
+                    disabled: status.emojiInfo?.id != null && !hasNitro(),
+                    onClick: () => setStatus(status),
+                });
+                remove.push({
+                    id: "status-presets-delete-" + remove.length, label,
                     onClick() {
-                        const emojiInfo = id || current.emojiName ? { id, name: current.emojiName || "", animated: false } : null;
-                        const expires = Number(current.expiresAtMs);
-                        const created = Number(current.createdAtMs) || Date.now();
-                        const clearAfter = expires === nextMidnight(created) ? "TODAY" : expires > created ? expires - created : null;
-                        keepStatus({ text, emojiInfo, clearAfter });
+                        const next = { ...settings.store.StatusPresets };
+                        delete next[key];
+                        settings.store.StatusPresets = next;
                     },
                 });
-                const remove: Equicord.ContextMenuRow[] = [];
-                for (const [key, status] of Object.entries(settings.store.StatusPresets)) {
-                    if (!status) continue;
-                    const label = statusLabel(status);
-                    items.push({
-                        id: "status-presets-apply-" + remove.length, label,
-                        disabled: status.emojiInfo?.id != null && !hasNitro(),
-                        onClick: () => setStatus(status),
-                    });
-                    remove.push({
-                        id: "status-presets-delete-" + remove.length, label,
-                        onClick() {
-                            const next = { ...settings.store.StatusPresets };
-                            delete next[key];
-                            settings.store.StatusPresets = next;
-                        },
-                    });
-                }
-                if (remove.length) items.push({ id: "status-presets-remove", label: "Delete Preset", children: remove });
-                if (items.length) group.splice(index + 1, 0, { id: "status-presets", label: "Status Presets", children: items });
+            }
+            if (remove.length) items.push({ id: "status-presets-remove", label: "Delete Preset", children: remove });
+            if (!items.length) return;
+            const presets = { id: "status-presets", label: "Status Presets", children: items };
+            const groups = children.filter(Array.isArray);
+            for (const group of groups) {
+                const index = group.findIndex(row => /^(add|set|edit) custom status$/i.test(row.label ?? ""));
+                if (index < 0) continue;
+                group.splice(index + 1, 0, presets);
                 return;
             }
+            (groups.at(-1) ?? children).push(presets);
         },
     },
 

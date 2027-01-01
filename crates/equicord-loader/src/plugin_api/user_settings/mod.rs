@@ -13,6 +13,7 @@ use crate::bridge::b64_decode;
 
 #[derive(Default)]
 struct UserSettingsState {
+    account: Option<String>,
     settings: Map<String, Value>,
     proto: Option<String>,
     folder_colors: OnceLock<BTreeMap<u64, u32>>,
@@ -30,8 +31,20 @@ fn with_mut(f: impl FnOnce(&mut UserSettingsState)) {
 
 pub fn ingest(event: &str, data: &Value) {
     match event {
-        "READY" => {
+        "READY" | "USER_UPDATE" => {
+            let user = if event == "READY" { &data["user"] } else { data };
             with_mut(|s| {
+                if let Some(id) = user["id"].as_str()
+                    && s.account.as_deref() != Some(id)
+                {
+                    *s = UserSettingsState {
+                        account: Some(id.to_owned()),
+                        ..Default::default()
+                    };
+                }
+                if event != "READY" {
+                    return;
+                }
                 if let Some(obj) = data.get("user_settings").and_then(Value::as_object) {
                     s.settings = obj.clone();
                 }
@@ -69,9 +82,12 @@ pub fn ingest(event: &str, data: &Value) {
     }
 }
 
-pub fn fill_proto(result: Result<String, String>) -> Result<bool, String> {
+pub fn fill_proto(account: Option<&str>, result: Result<String, String>) -> Result<bool, String> {
     let mut guard = STATE.write().map_err(|_| "User settings are unavailable")?;
     let state = guard.get_or_insert_with(UserSettingsState::default);
+    if state.account.as_deref() != account {
+        return Err("Account changed".to_owned());
+    }
     if state.proto.as_ref().is_some_and(|proto| !proto.is_empty()) {
         return Ok(false);
     }

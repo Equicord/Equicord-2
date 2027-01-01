@@ -31516,6 +31516,80 @@ fn user_settings_load_over_rest_when_ready_leaves_the_proto_out() {
 }
 
 #[test]
+fn user_settings_ignore_late_loads_and_rollbacks_after_switching_accounts() {
+    use crate::api::state;
+    use crate::plugin_api::user_settings;
+
+    let mut rig = Rig::new();
+    state::reset();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sink = calls.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        sink.lock().unwrap().push(req["method"].clone());
+        let text = json!({"settings":"WgoKCAoGb25saW5l"}).to_string();
+        Ok(crate::api::rest::Response {
+            status: if req["method"] == "GET" { 200 } else { 429 },
+            headers: BTreeMap::new(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    let update = r#"equicord.definePlugin({
+        async start() {
+            try {
+                await equicord.userSettings.updateGroup("status", {status:"idle", statusExpiresAtMs:"900000"});
+            } catch (error) {
+                equicord.storage.set("error", error.message);
+            }
+        }
+    })"#;
+    state::ingest("READY", r#"{"user":{"id":"1"},"user_settings":{"theme":"dark"}}"#);
+    rig.load("PendingLoad", update);
+    state::ingest("READY", r#"{"user":{"id":"2"}}"#);
+    rig.pump();
+    assert!(user_settings::get_proto().is_null());
+    assert!(user_settings::get("theme").is_null());
+    assert_eq!(*calls.lock().unwrap(), [json!("GET")]);
+    assert_eq!(rig.storage("PendingLoad")["error"], "Account changed");
+
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"2"},"user_settings_proto":"WgoKCAoGb25saW5l"}"#,
+    );
+    rig.load("PendingPatch", update);
+    assert_eq!(user_settings::get_setting("status", "status"), "idle");
+    state::ingest("READY", r#"{"user":{"id":"3"},"user_settings_proto":"WgcKBQoDZG5k"}"#);
+    rig.pump();
+    assert_eq!(rig.storage("PendingPatch")["error"], "request failed with status 429");
+    assert_eq!(user_settings::get_setting("status", "status"), "dnd");
+    state::ingest("READY", r#"{"user":{"id":"3"}}"#);
+    assert_eq!(user_settings::get_setting("status", "status"), "dnd");
+    state::ingest("READY", r#"{"user":{"id":"4"}}"#);
+    assert!(user_settings::get_proto().is_null());
+
+    rig.load(
+        "Reader",
+        r#"equicord.definePlugin({
+        start() {
+            const read = () => equicord.userSettings.getSetting("status", "status");
+            equicord.gateway.on("test:read", read);
+            read();
+        }
+    })"#,
+    );
+    state::ingest("USER_UPDATE", r#"{"id":"5"}"#);
+    rig.after("test:read", "{}");
+    rig.pump();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [json!("GET"), json!("PATCH"), json!("GET"), json!("GET")]
+    );
+    assert_eq!(user_settings::get_setting("status", "status"), "online");
+    crate::api::rest::clear_test_mock();
+    state::reset();
+}
+
+#[test]
 fn user_settings_group_keeps_unrelated_fields_and_rejects_partial_writes() {
     use crate::plugin_api::user_settings;
 

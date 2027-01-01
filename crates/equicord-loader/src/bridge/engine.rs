@@ -1361,7 +1361,7 @@ impl Engine {
                     });
                 }
             }
-            Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
+            Task::UserSettingsLoaded(account, result) => host::finish_user_settings(&self.shared, account, result),
             Task::Settled { plugin, id, json } => {
                 let is_file = serde_json::from_str::<Value>(&json).is_ok_and(|v| v["file"] == true);
                 let ready = |loaded: &Loaded| loaded.plugin.name == plugin && (loaded.running || is_file);

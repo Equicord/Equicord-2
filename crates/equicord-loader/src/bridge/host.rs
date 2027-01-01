@@ -26,6 +26,8 @@ impl Drop for MessageReply {
     }
 }
 
+type SettingsWaiters = HashMap<Option<String>, Vec<(String, u32)>>;
+
 #[derive(Default)]
 pub(super) struct Shared {
     pub message_replies: Mutex<Option<std::sync::mpsc::Sender<MessageReply>>>,
@@ -36,7 +38,7 @@ pub(super) struct Shared {
     #[allow(clippy::type_complexity)]
     pub subscriptions: Mutex<HashMap<(String, String), (u64, Vec<String>)>>,
     pub settings: Mutex<HashMap<String, Value>>,
-    user_settings_waiters: Mutex<Vec<(String, u32)>>,
+    user_settings_waiters: Mutex<SettingsWaiters>,
     pub audio: Mutex<VecDeque<(String, u32, audio_player::Op, bool)>>,
     pub running: Mutex<HashSet<String>>,
     pub scripted: Mutex<HashSet<String>>,
@@ -1130,13 +1132,18 @@ pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) ->
     .to_string()
 }
 
-pub(super) fn finish_user_settings(shared: &Shared, result: Result<String, String>) {
-    let json = match crate::plugin_api::user_settings::fill_proto(result) {
+pub(super) fn finish_user_settings(shared: &Shared, account: Option<String>, result: Result<String, String>) {
+    let json = match crate::plugin_api::user_settings::fill_proto(account.as_deref(), result) {
         Ok(loaded) => json!({ "value": loaded }),
         Err(error) => json!({ "error": error }),
     }
     .to_string();
-    let waiters = std::mem::take(&mut *shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner()));
+    let waiters = shared
+        .user_settings_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account)
+        .unwrap_or_default();
     for (plugin, id) in waiters {
         super::send(Task::Settled {
             plugin,
@@ -1170,26 +1177,32 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
             let Some(id) = payload.as_u64().and_then(|n| u32::try_from(n).ok()) else {
                 return Value::Null.to_string();
             };
-            let mut waiters = shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner());
-            waiters.push((owner.to_owned(), id));
-            if waiters.len() > 1 {
-                return Value::Null.to_string();
+            let account = crate::api::state::current_user_id();
+            {
+                let mut requests = shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner());
+                let waiters = requests.entry(account.clone()).or_default();
+                waiters.push((owner.to_owned(), id));
+                if waiters.len() > 1 {
+                    return Value::Null.to_string();
+                }
             }
-            drop(waiters);
-            rest::send(r#"{"method":"GET","path":"/users/@me/settings-proto/1"}"#, |result| {
-                let proto = result.and_then(|response| {
-                    if !(200..300).contains(&response.status) {
-                        return Err(format!("request failed with status {}", response.status));
-                    }
-                    let body: Value = serde_json::from_str(&response.text).unwrap_or_default();
-                    body["settings"]
-                        .as_str()
-                        .filter(|proto| !proto.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| "User settings are not loaded yet".to_owned())
-                });
-                super::send(Task::UserSettingsLoaded(proto));
-            });
+            rest::send(
+                r#"{"method":"GET","path":"/users/@me/settings-proto/1"}"#,
+                move |result| {
+                    let proto = result.and_then(|response| {
+                        if !(200..300).contains(&response.status) {
+                            return Err(format!("request failed with status {}", response.status));
+                        }
+                        let body: Value = serde_json::from_str(&response.text).unwrap_or_default();
+                        body["settings"]
+                            .as_str()
+                            .filter(|proto| !proto.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| "User settings are not loaded yet".to_owned())
+                    });
+                    super::send(Task::UserSettingsLoaded(account, proto));
+                },
+            );
             Value::Null
         }
         "applyPatch" => {

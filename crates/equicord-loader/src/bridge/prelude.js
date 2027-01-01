@@ -1284,12 +1284,14 @@
     // Phoenix leaves the user settings proto out of READY, so it is fetched once over REST.
     const userSettingsListeners = new Set();
     const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
-    let userSettingsLoading;
-    let userSettingsFailedAt = 0;
+    let userSettingsLoad = {};
     const loadUserSettings = () => {
         if (userSettingsProto()) return Promise.resolve();
-        if (Date.now() - userSettingsFailedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
-        return userSettingsLoading ??= new Promise((resolve, reject) => {
+        const account = stores.me()?.id;
+        if (userSettingsLoad.account !== account) userSettingsLoad = { account };
+        const load = userSettingsLoad;
+        if (Date.now() - load.failedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
+        return load.pending ??= new Promise((resolve, reject) => {
             const id = host.requestId();
             requests.set(id, { resolve, reject, valueOnly: true });
             host.userSettingsOp("loadProto", String(id));
@@ -1300,8 +1302,8 @@
                     try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
                 }
             })
-            .catch(error => { userSettingsFailedAt = Date.now(); throw error; })
-            .finally(() => { userSettingsLoading = undefined; });
+            .catch(error => { load.failedAt = Date.now(); throw error; })
+            .finally(() => { load.pending = undefined; });
     };
 
     const equicord = Object.freeze({
@@ -2801,7 +2803,11 @@
                 return equicord.userSettings.updateGroup(group, { [name]: value });
             },
             async updateGroup(group, fields) {
-                if (!userSettingsProto()) await loadUserSettings();
+                const account = stores.me()?.id;
+                if (!userSettingsProto()) {
+                    await loadUserSettings();
+                    if (stores.me()?.id !== account) throw new Error("Account changed");
+                }
                 const op = fields => JSON.parse(host.userSettingsOp("updateGroup", JSON.stringify({ group: String(group), fields })));
                 const old = Object.create(null);
                 const next = Object.create(null);
@@ -2815,7 +2821,7 @@
                 try {
                     await equicord.RestAPI.patch({ url: "/users/@me/settings-proto/1", body: { settings: res.settings } });
                 } catch (e) {
-                    op(old);
+                    if (stores.me()?.id === account) op(old);
                     throw e;
                 }
             },

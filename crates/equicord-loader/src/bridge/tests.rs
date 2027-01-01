@@ -32628,6 +32628,7 @@ fn show_connections_keeps_modal_visibility_separate_from_popouts() {
         .unwrap();
     let key = "plugins.ShowConnections.showOnModal";
     settings_model::set("plugins.ShowConnections.enabled", true);
+    settings_model::set("plugins.EquiTweaks.enabled", false);
     settings_model::set(key, false);
     rig.load(
         plugin,
@@ -32636,7 +32637,12 @@ fn show_connections_keeps_modal_visibility_separate_from_popouts() {
             code,
             r#"
         })({...equicord,stores:{...equicord.stores,profile:()=>({
-            connected_accounts:[{type:"twitch",name:"example",verified:true}]
+            connected_accounts:[
+                {type:"twitch",name:"example",verified:true},
+                {type:"xbox",name:"Player #1"},
+                {type:"epicgames",name:"Games",id:"a/b"},
+                {type:"epicgames",name:"Missing"}
+            ]
         })}});
     "#,
         ]
@@ -32654,13 +32660,25 @@ fn show_connections_keeps_modal_visibility_separate_from_popouts() {
     assert!(test_modal_sections(user).is_empty());
     assert_eq!(test_sections(user, false).len(), 2);
     assert_eq!(test_sections(user, true).len(), 2);
+    let popout = test_sections(user, false);
+    let accounts = popout.iter().find(|entry| entry.2["children"].is_array()).unwrap();
+    assert_eq!(
+        accounts.2["children"][1]["action"],
+        "https://www.xbox.com/en-US/play/user/Player%20%231"
+    );
+    assert_eq!(accounts.2["children"][2]["action"], "copy:Games");
+    settings_model::set("plugins.EquiTweaks.enabled", true);
     settings_model::set(key, true);
     rig.engine.handle(Task::Setting(key.to_owned()));
     test_modal_sections(user + 1);
     rig.pump();
     let modal = test_modal_sections(user + 1);
     assert_eq!(modal.len(), 1);
-    assert_eq!(modal[0].2["children"][0]["action"], "https://www.twitch.tv/example");
+    let rows = &modal[0].2["children"];
+    assert_eq!(rows[0]["action"], "https://www.twitch.tv/example");
+    assert_eq!(rows[1]["action"], "https://www.xbox.com/play/user/Player%20%231");
+    assert_eq!(rows[2]["action"], "https://store.epicgames.com/u/a%2Fb");
+    assert_eq!(rows[3]["action"], "copy:Missing");
 }
 
 #[test]

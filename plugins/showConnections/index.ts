@@ -1,3 +1,4 @@
+import { isPluginEnabled } from "@api/PluginManager";
 import { refreshProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
 import { copyToClipboard } from "@utils/clipboard";
@@ -66,7 +67,12 @@ function getPlatformUrl(account: Record<string, any>): string | null {
         case "ebay": return name ? `https://www.ebay.com/usr/${name}` : null;
         case "soundcloud": return name ? `https://soundcloud.com/${name}` : null;
         case "roblox": return id ? `https://www.roblox.com/users/${id}/profile` : null;
-        case "xbox": return name ? `https://www.xbox.com/en-US/play/user/${name}` : null;
+        case "xbox": {
+            if (!name) return null;
+            const locale = isPluginEnabled("EquiTweaks") ? "" : "/en-US";
+            return `https://www.xbox.com${locale}/play/user/${name}`;
+        }
+        case "epicgames": return id && isPluginEnabled("EquiTweaks") ? `https://store.epicgames.com/u/${id}` : null;
         case "domain": return /^[\w.-]+$/.test(account.name) ? `https://${account.name}` : null;
         default: return null;
     }

@@ -34987,7 +34987,12 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
             }, async url => {
                 const path = String(url);
                 let data = [];
-                if (path.includes("reviewdb")) data = { reviewCount: 28, reviews: [3, 0, 0, 0].map(type => ({ type, sender: { username: "nobody", discordID: "1" } })) };
+                if (path.includes("reviewdb")) {
+                    const four = path.includes("123456789012345678");
+                    data = { reviewCount: four ? 4 : 28, reviews: (four ? [0, 1, 2, 3, 4] : [0, 1, 2, 3]).map(id => ({
+                        id, type: !four && !id ? 3 : 0, sender: { username: "nobody", discordID: String(id) }
+                    })) };
+                }
                 else if (path.endsWith("/orgonly/orgs")) data = [{login:"team"}];
                 else if (path.includes("/users/orgonly/repos?")) data = [];
                 else if (path.includes("/orgs/team/repos?")) data = [{language:"Lua",name:"example",html_url:"https://github.com/team/example"}];
@@ -35042,6 +35047,11 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
     test_sections(org_user, false);
     rig.pump();
     let rows = test_sections(org_user, false);
+    let (_, _, reviews, _) = rows
+        .iter()
+        .find(|(_, _, node, _)| node["label"] == "User Reviews")
+        .unwrap();
+    assert_eq!(reviews["previews"][3]["userId"], "4");
     let (_, _, github, _) = rows
         .iter()
         .find(|(_, _, node, _)| node["label"] == "GitHub Repositories")

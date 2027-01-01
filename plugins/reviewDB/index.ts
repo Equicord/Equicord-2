@@ -720,13 +720,13 @@ definePlugin({
             const viewer = currentUserId();
             const data = await fetchReviews(user.id, { limit: 4 }).catch(() => undefined);
             if (!running || viewer !== currentUserId()) return null;
-            const visible = data?.reviews.filter(r => r.type !== ReviewType.System) ?? [];
+            const visible = data?.reviews.filter(r => r.id !== 0 && r.type !== ReviewType.System) ?? [];
             const node: Equicord.UiNode | null = !data || data.hasOptedOut || !visible.length ? null : {
                 type: "profile_collection",
                 label: "User Reviews",
                 action: user.id,
                 count: data.reviewCount,
-                previews: visible.slice(0, 3).map(({ sender }) => {
+                previews: visible.slice(0, 4).map(({ sender }) => {
                     const id = sender?.discordID;
                     const avatar = id && UserStore.getUser(id)?.avatar;
                     return {

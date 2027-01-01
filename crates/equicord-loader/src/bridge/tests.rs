@@ -16635,12 +16635,12 @@ fn message_link_tooltip_filters_links_and_hides_spoilers() {
         345678901234567890,
         json!({
             "content":format!("{link} {link}"),
-            "referenced_message":{"author":{"id":"200","username":"Bob"},"content":"original"}
+            "referenced_message":{"author":{"id":"200","username":"Bob"},"content":"**original** <@9> `<@9>` <:hi:7>","mentions":[{"id":"9","username":"Mia"}]}
         }),
     );
     let rows = node["children"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows[0]["tooltip"].as_str().unwrap().contains("original"));
+    assert!(rows[0]["tooltip"].as_str().unwrap().contains("original @Mia <@9> :hi:"));
     assert!(rows[1]["tooltip"].as_str().unwrap().contains("hello [spoiler]"));
     assert!(!node.to_string().contains("hidden"));
     let forwarded = rig.message_accessory(
@@ -31711,6 +31711,10 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     crate::api::state::ingest("MESSAGE_CREATE", images);
     rig.after("MESSAGE_CREATE", images);
     assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: 2 images"));
+    let reply = r#"{"id":"211111111111111112","channel_id":"77","author":{"id":"200","username":"alice"},"content":"**hi** <@100> <:wave:7>","mentions":[{"id":"100","username":"me"}]}"#;
+    crate::api::state::ingest("MESSAGE_CREATE", reply);
+    rig.after("MESSAGE_CREATE", reply);
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: hi @me :wave:"));
     let official =
         r#"{"id":"311111111111111111","channel_id":"77","author":{"id":"200","system":true},"content":"private"}"#;
     crate::api::state::ingest("MESSAGE_CREATE", official);

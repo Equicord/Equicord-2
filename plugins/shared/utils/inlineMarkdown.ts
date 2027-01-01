@@ -90,3 +90,21 @@ export function messageMarkdown(text: string, guildId: string | undefined, menti
     if (!blocks.length) return { type: "text", text, size, color };
     return blocks.length === 1 ? blocks[0] : { type: "stack", gap: 2, children: blocks };
 }
+
+export function inlineReply(message: Record<string, any>) {
+    const text = String(message.content ?? "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").trim();
+    if (!text || !/[<*`#]/.test(text)) return text;
+    const guildId = message.channel_id ? ChannelStore.getChannel(message.channel_id)?.guild_id : message.guild_id;
+    return plainText(messageMarkdown(text, guildId, message.mentions, 13));
+}
+
+function plainText(node: Equicord.UiNode): string {
+    switch (node.type) {
+        case "stack": return node.children.map(plainText).join("\n");
+        case "row": return node.children.map(plainText).join("");
+        case "user_mention": return "@" + (node.name || node.userId);
+        case "image": return node.tooltip ?? "";
+        case "text": case "markdown": case "code": return node.text;
+        default: return "";
+    }
+}

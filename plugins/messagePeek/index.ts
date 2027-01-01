@@ -4,6 +4,7 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { inlineReply } from "@utils/inlineMarkdown";
 import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
 
@@ -125,7 +126,7 @@ definePlugin({
         const author = message.author;
         const name = author?.id && author.id === UserStore.getCurrentUser()?.id ? "You"
             : (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
-        let text = String(message.content ?? "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").replace(/\s+/g, " ").trim();
+        let text = inlineReply(message).replace(/\s+/g, " ");
         let icon: string | undefined;
         if (/https?:\/\/(?:\S+\.gif|(?:www\.)?(?:tenor|giphy|klipy)\.com\/)/i.test(text)) {
             text = "sent a GIF";

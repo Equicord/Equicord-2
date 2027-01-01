@@ -184,6 +184,7 @@ definePlugin({
             }
             const children: Equicord.UiNode[] = [];
             const element = { type: "row", align: "center", gap: 2, paddingLeft: 2, paddingY: 1, radius: 4 } as const;
+            const link = { ...element, hoverColor: "theme:interactive-text-hover", hoverBackground: "theme:interactive-background-hover" };
             const label = { type: "text", size: 14, weight: 400, color: "theme:text-muted" } as const;
             const arrow: Equicord.UiNode = { type: "icon", icon: "icons/ChevronSmallRight.svg", size: 12, color: label.color };
             if (guildId && guildId !== targetGuild) {
@@ -201,13 +202,13 @@ definePlugin({
                     });
                 }
                 server.push({ ...label, text: guild?.name || "View server" }, arrow);
-                children.push({ ...element, action: `server:${guildId}`, children: server });
+                children.push({ ...link, action: `server:${guildId}`, children: server });
             }
             const origin: Equicord.UiNode[] = [];
             if (image) origin.push({ type: "image", src: image, size: 16, radius: 8 });
             else if (!source || guildId) origin.push({ type: "icon", icon: `icons/${icon}.svg`, size: 16, color: label.color });
             origin.push({ ...label, text: name }, arrow);
-            children.push({ ...element, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`, children: origin });
+            children.push({ ...link, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`, children: origin });
             children.push({ ...element, children: [{ ...label, text: timestamp }] });
             return {
                 type: "row",

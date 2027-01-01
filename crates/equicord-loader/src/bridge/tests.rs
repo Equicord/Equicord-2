@@ -14874,6 +14874,11 @@ fn better_forwards_shows_private_channel_icons_and_names() {
     assert_eq!(footer["marginLeft"], -2);
     let server = &footer["children"][0];
     assert_eq!(server["action"], "server:100");
+    for link in [server, &footer["children"][1]] {
+        assert_eq!(link["hoverColor"], "theme:interactive-text-hover");
+        assert_eq!(link["hoverBackground"], "theme:interactive-background-hover");
+    }
+    assert!(footer["children"][2]["hoverColor"].is_null());
     assert_eq!(server["children"][0]["children"][0]["text"], "CC");
     assert_eq!(server["children"][0]["background"], "theme:background-base-lower");
     assert_eq!(footer["children"][1]["children"][0]["icon"], "icons/Text.svg");

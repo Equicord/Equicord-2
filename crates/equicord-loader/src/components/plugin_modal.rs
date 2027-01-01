@@ -1036,7 +1036,9 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
     });
 
     if hover && !active {
-        div = g.hover_background(div, HOVER_PILL);
+        let raw = node["hoverBackground"].as_str();
+        let color = node_text_color(g, raw, parse_color(raw, HOVER_PILL));
+        div = g.hover_background(div, color);
     }
     (div, background)
 }

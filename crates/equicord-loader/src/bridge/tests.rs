@@ -24116,6 +24116,65 @@ fn greet_sticker_picker_keeps_the_reply_when_using_the_greet_route() {
 }
 
 #[test]
+
+fn auto_jump_reads_current_mutes_on_start_and_lets_timed_mutes_end() {
+    let mut rig = Rig::new();
+    static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    crate::plugins::natives::register("openChannel", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(json!(true))
+    });
+    crate::api::state::reset();
+    let ready = json!({
+        "user": { "id": "848339671629299742" },
+        "guilds": [{ "id": "g1", "channels": [{ "id": "c1" }, { "id": "c2" }] }, { "id": "g2", "channels": [{ "id": "c3" }] }],
+        "user_guild_settings": [
+            { "guild_id": null, "muted": false, "channel_overrides": [] },
+            { "guild_id": "g1", "muted": false, "channel_overrides": [
+                { "channel_id": "c1", "muted": true, "mute_config": { "end_time": "2030-01-01T00:00:00Z" } },
+                { "channel_id": "c2", "muted": true, "mute_config": null }
+            ] },
+            { "guild_id": "g2", "muted": true, "mute_config": null, "channel_overrides": [] }
+        ]
+    });
+    crate::api::state::ingest("READY", &ready.to_string());
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name AutoJumpToMessage\n"))
+        .unwrap();
+    settings_model::set("plugins.AutoJumpToMessage.enabled", true);
+    rig.load(
+        "AutoJumpToMessage",
+        &[
+            r#"
+            let now = Date.parse("2029-12-31T23:59:59Z");
+            equicord.gateway.on("test:expire", () => now += 2000);
+            ((Date) => {
+            "#,
+            code,
+            "})({now: () => now, parse: Date.parse});",
+        ]
+        .concat(),
+    );
+    let opened = |rig: &mut Rig| {
+        for channel in ["c1", "c2", "c3"] {
+            rig.after(
+                "equicord:notification",
+                &json!({ "channelId": channel, "messageId": "m1", "focused": false }).to_string(),
+            );
+        }
+        rig.pump();
+        std::mem::take(&mut *OPENED.lock().unwrap())
+    };
+    assert!(opened(&mut rig).is_empty());
+    rig.after("test:expire", "{}");
+    assert_eq!(opened(&mut rig), ["c1"]);
+    rig.after("READY", r#"{"user_guild_settings":{"entries":[]}}"#);
+    assert_eq!(opened(&mut rig), ["c1", "c2", "c3"]);
+    crate::api::state::reset();
+}
+
+#[test]
 fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

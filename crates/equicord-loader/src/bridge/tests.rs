@@ -1689,6 +1689,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
         let mut rig = Rig::new();
         settings_model::set(&format!("plugins.{name}.enabled"), true);
         settings_model::set("plugins.Quoter.saveAsGif", false);
+        settings_model::put("plugins.Quoter.quoteFont", json!("Lora"));
         let (_, code) = BUILTIN
             .iter()
             .find(|(_, code)| code.starts_with(&format!("// @name {name}\n")))
@@ -1708,6 +1709,11 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                 r#"
                 })({
                     ...equicord,
+                    images: { ...equicord.images, text(width, content, options) {
+                        const {fontData, ...local} = options;
+                        equicord.storage.set("fonts", {...equicord.storage.get("fonts"), [content]:fontData?.[0] ?? null});
+                        return equicord.images.text(width, content, local);
+                    } },
                     RestAPI: { async get() { return {body:[{id:"77",name:"The Boys"}]}; } },
                     stores: { ...equicord.stores, me:()=>({id:"100"}), guilds:()=>[guild], guild:()=>guild,
                         channels:()=>[{...destination,id:"89",name:"Test",type:2},destination], channel:id=>id==="88"?destination:null, message: () => ({
@@ -1771,7 +1777,14 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
                             }
                         };
                     } } }
-                }, async () => ({ok:true, bytes:() => fixture}));
+                }, async url => {
+                    if (url.startsWith("https://fonts.googleapis.com/")) {
+                        equicord.storage.set("families", [...(equicord.storage.get("families") || []), url.split("family=")[1].split("&")[0]]);
+                        return {ok:true, text:()=>`url(https://fonts.gstatic.com/${url.includes("Lora") ? "quote" : "author"}.ttf)`};
+                    }
+                    if (url.startsWith("https://fonts.gstatic.com/")) return {ok:true, bytes:()=>new Uint8Array([url.endsWith("quote.ttf") ? 1 : 2])};
+                    return {ok:true, bytes:() => fixture};
+                });
                 "#,
             ]
             .concat(),
@@ -1800,6 +1813,13 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
         assert_eq!(rig.storage(name)["saved"], expected, "{name}");
         if name == "Quoter" {
             assert_eq!(
+                rig.storage(name)["families"],
+                json!(["Lora", "M+PLUS+Rounded+1c:wght@300"])
+            );
+            assert_eq!(rig.storage(name)["fonts"]["Test quote"], 1);
+            assert_eq!(rig.storage(name)["fonts"]["- Alice"], 2);
+            assert_eq!(rig.storage(name)["fonts"]["@Alice"], 2);
+            assert_eq!(
                 rig.storage(name)["search"],
                 json!([
                     "pick:88",
@@ -1822,6 +1842,7 @@ fn quote_and_remix_preview_and_save_the_rendered_message_image() {
             );
         }
     }
+    settings_model::write_quiet("plugins.Quoter.quoteFont", None);
 }
 
 #[test]

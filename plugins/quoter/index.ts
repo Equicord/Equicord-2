@@ -3,17 +3,19 @@ import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore, UserStore } from "@api/Stores";
+import { loadGoogleFont } from "@utils/googleFonts";
 import { grayscale, imageEditor } from "@utils/imageEditor";
 import definePlugin, { OptionType } from "@utils/types";
 
 import { destinations } from "./destinations";
 
+const rounded = "M PLUS Rounded 1c";
 const settings = definePluginSettings({
     quoteFont: {
         type: OptionType.SELECT,
-        description: "Quote font preference. Phoenix uses a local serif or sans-serif fallback.",
+        description: "Font for quote text. The author and username use M PLUS Rounded 1c.",
         options: [
-            { label: "M PLUS Rounded 1c", value: "M PLUS Rounded 1c", default: true },
+            { label: rounded, value: rounded, default: true },
             { label: "Open Sans", value: "Open Sans" },
             { label: "Momo Signature", value: "Momo Signature" },
             { label: "Lora", value: "Lora" },
@@ -46,6 +48,20 @@ const settings = definePluginSettings({
 });
 
 const editor = imageEditor();
+const fonts = new Map<string, Promise<Uint8Array | undefined>>();
+
+function quoteFont(family: string) {
+    let face = fonts.get(family);
+    if (!face) {
+        const weight = family === "Lora" || family === "Momo Signature" ? undefined : 300;
+        face = loadGoogleFont(family, weight).catch(() => {
+            fonts.delete(family);
+            return undefined;
+        });
+        fonts.set(family, face);
+    }
+    return face;
+}
 
 interface Author {
     id: string;
@@ -83,9 +99,9 @@ function emojiUrl(token: string) {
     return emojiArt + codepoints.map(char => char.codePointAt(0)!.toString(16)).join("-") + ".png";
 }
 
-async function quoteWords(content: string, font: "serif" | "sans-serif", size: number, emojiFrames: Map<string, Promise<Equicord.ImageFrame | undefined>>) {
+async function quoteWords(content: string, face: { font: "serif" | "sans-serif"; fontData?: Uint8Array; }, size: number, emojiFrames: Map<string, Promise<Equicord.ImageFrame | undefined>>) {
     const tokens = content.split(emojiToken).flatMap((part, i) => i % 2 ? [part] : part.split(/(\n|[^\S\n]+)/)).filter(Boolean);
-    if (!emojiFrames.size) return text(520, content, { font, size, padding: 0, color: 0xffffffff });
+    if (!emojiFrames.size) return text(520, content, { ...face, size, padding: 0, color: 0xffffffff });
     const rows: { width: number; layers: { image: Equicord.ImageFrame; x: number; y: number; width: number; height: number; }[]; }[] = [];
     let row: typeof rows[number] = { width: 0, layers: [] };
     const lineHeight = Math.ceil(size * 1.35);
@@ -103,7 +119,7 @@ async function quoteWords(content: string, font: "serif" | "sans-serif", size: n
         let width = size;
         let height = size;
         if (!frame) {
-            const rendered = await text(520, token.replace(customEmoji, ":$1:"), { font, size, padding: 0, color: 0xffffffff });
+            const rendered = await text(520, token.replace(customEmoji, ":$1:"), { ...face, size, padding: 0, color: 0xffffffff });
             let left = rendered.width;
             let right = 0;
             for (let i = 3; i < rendered.data.length; i += 4) {
@@ -240,7 +256,9 @@ function quote(content: string, author: Author, channelId: string) {
         async render() {
             avatar ??= await portrait(author);
             const face = settings.store.grayscale ? (gray ??= grayscale(avatar)) : avatar;
-            const font = ["Lora", "Merriweather"].includes(settings.store.quoteFont) ? "serif" : "sans-serif";
+            const family = settings.store.quoteFont;
+            const [fontData, creditFont] = await Promise.all([quoteFont(family), quoteFont(rounded)]);
+            const font: "serif" | "sans-serif" = ["Lora", "Merriweather"].includes(family) ? "serif" : "sans-serif";
             if (!emojiFrames.size) {
                 for (const [token] of quoteText.matchAll(emojiToken)) {
                     if (emojiFrames.has(token)) continue;
@@ -251,16 +269,16 @@ function quote(content: string, author: Author, channelId: string) {
                 }
             }
             let size = 42;
-            let words = await quoteWords(quoteText, font, size, emojiFrames);
+            let words = await quoteWords(quoteText, { font, fontData }, size, emojiFrames);
             while (size > 18 && words.height > 390) {
                 size -= 2;
-                words = await quoteWords(quoteText, font, size, emojiFrames);
+                words = await quoteWords(quoteText, { font, fontData }, size, emojiFrames);
             }
             const credit = await text(520, "- " + (author.global_name || author.username), {
-                size: Math.max(22, Math.round(size * 0.6)), padding: 0, color: 0xffffffff,
+                fontData: creditFont, size: Math.max(22, Math.round(size * 0.6)), padding: 0, color: 0xffffffff,
             });
             const username = await text(520, "@" + author.username, {
-                size: Math.max(18, Math.round(size * 0.45)), padding: 0, color: 0x888888ff,
+                fontData: creditFont, size: Math.max(18, Math.round(size * 0.45)), padding: 0, color: 0x888888ff,
             });
             const scale = Math.min(1, 390 / words.height);
             const height = Math.round(words.height * scale);
@@ -274,7 +292,7 @@ function quote(content: string, author: Author, channelId: string) {
                 { image: username, x: 640, y: y + height + 38 + credit.height, width: 520, height: username.height },
             ];
             if (settings.store.showWatermark && watermark) {
-                const mark = await text(620, watermark, { size: 18, color: 0x888888ff });
+                const mark = await text(620, watermark, { fontData: creditFont, size: 18, color: 0x888888ff });
                 // Text frames are centered. Align the last visible pixel to the right inset.
                 let right = 0;
                 for (let i = 3; i < mark.data.length; i += 4) {
@@ -304,5 +322,8 @@ definePlugin({
             });
         },
     },
-    stop: editor.close,
+    stop() {
+        editor.close();
+        fonts.clear();
+    },
 });

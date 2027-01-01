@@ -36,7 +36,7 @@ At parity: AudioPlayer, Badges, ChatButtons, Commands, ContextMenu, DataStore, H
 
 ## Plugins
 
-Of 363 plugins, 171 are at parity, 185 are partial, 4 are stubs and 3 have no upstream.
+Of 363 plugins, 171 are at parity, 186 are partial, 3 are stubs and 3 have no upstream.
 
 ### At parity
 
@@ -161,6 +161,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | profileSets | Main and Server presets save cached profile fields, cosmetics, avatar and banner data. Main also saves the primary guild and custom status. Images above the bridge's 8 MiB limit retry at smaller sizes. The toolbox and profile action support local editing, ordering and JSON transfer. Pending edits, applying presets, avatar previews and a settings tab are missing. |
 | questify | alerts for newly excluded Quests support filtering, sound and volume. Missing native Quests page changes, mobile video compatibility, pause prevention, interrupted Quest resumption, autoCompleteQuestCombinations and hideNonAutoCompletableQuests |
 | quickReply | Ctrl+Up/Down picks a reply and Shift selects edits in a separate text modal. Navigation skips NoBlockedMessages keyword matches and bot responses to suppressed users. It honors cached NoReplyMention roles and closes bulk-deleted targets. Native composer integration, scrolling and tracking native replies or edits are missing. |
+| quoter | Preview, export and sending use the selected Google font with a local fallback. Credits use M PLUS Rounded 1c. Sending has a separate destination confirmation. Italic credits and the native quote menu icon are missing. |
 | randomVoice | right-click menu uses pages and step controls for servers, filters, join settings and parameters. No screen share on join, autoCamera only sets self_video in the gateway payload, keybinds require Windows or Linux x64 and unmodified binds require known text focus state |
 | reactionTimestamps | Windows Stable 2.0.102170 showed the confirmed custom reaction, user and observed time in Reaction Times. WhoReacted includes observed times in avatar tooltips and its own list. Bridge coverage includes tooltip data, removals, bulk message deletion and reconnects. The clickable avatar showed the user, date and time on hover. Integration with the stock reaction list remains open. |
 | recentDMSwitcher | Ctrl+Tab and macOS Command+Tab cycle recent DMs. Selecting a server channel during a cycle returns to the highlighted DM. Server selection without a channel change is unhandled. Overlay cards use default avatars when needed. Timed toasts are centered at the bottom. |
@@ -238,7 +239,6 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | --- | --- |
 | f8break | Pauses the web client in DevTools. |
 | noDevtoolsWarning | Hides the web console warning. |
-| quoter | Stable 26BFE28B42BD reopened the full preview after Escape. Searching “the boys test” listed #test first, followed by #test-2 and a labeled voice channel. Selecting the first row restored the preview with the destination in the search placeholder. One synthetic PNG was sent and verified in The Boys #test. GIF, permission changes and duplicate sends passed mocked checks. Uses local font fallbacks and a separate send confirmation. |
 | reactErrorDecoder | no implementation; Phoenix has no React so there are no minified React errors to decode |
 
 ### No upstream

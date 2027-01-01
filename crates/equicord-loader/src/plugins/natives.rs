@@ -778,6 +778,7 @@ try {
     register("getSpotifyState", get_spotify_state);
     register("setContentWarnings", crate::plugin_api::content_warning::set);
     register("setUserAvatars", crate::plugin_api::user_avatars::set);
+    register("setEditUserImages", crate::patches::decor::set_edited_images);
     register("cacheMentionUser", crate::api::state::cache_mention_user);
     register("setLocalActivity", crate::plugin_api::local_activity::set);
     register("isLocalActivity", crate::plugin_api::local_activity::contains);

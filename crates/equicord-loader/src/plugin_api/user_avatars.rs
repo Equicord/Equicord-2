@@ -1,4 +1,3 @@
-//! UserPFP overrides for avatars rendered by plugin controls.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::RwLock;
@@ -70,6 +69,16 @@ pub(crate) fn asset(url: &str) -> Option<&str> {
 }
 
 pub(crate) fn source(user: u64, original: Option<&str>) -> Option<String> {
+    let server = original.is_some_and(|src| src.contains("/guilds/"));
+    if let Some(images) = crate::patches::decor::edited_images(user)
+        && images.avatar.is_some()
+    {
+        return if server && images.prefer_server {
+            None
+        } else {
+            images.avatar
+        };
+    }
     let url = AVATARS
         .read()
         .unwrap_or_else(|err| err.into_inner())
@@ -79,9 +88,7 @@ pub(crate) fn source(user: u64, original: Option<&str>) -> Option<String> {
     if !settings_model::get_or("plugins.UserPFP.enabled", false) {
         return None;
     }
-    if original.is_some_and(|src| src.contains("/guilds/"))
-        && !settings_model::get_or("plugins.UserPFP.overrideServerAvatars", true)
-    {
+    if server && !settings_model::get_or("plugins.UserPFP.overrideServerAvatars", true) {
         return None;
     }
     if settings_model::get_or("plugins.UserPFP.preferNitro", true)

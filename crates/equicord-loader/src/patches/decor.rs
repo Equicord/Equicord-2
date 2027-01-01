@@ -16,13 +16,13 @@ static IMAGES: LazyLock<RwLock<HashMap<u64, String>>> = LazyLock::new(RwLock::de
 static EDITED: LazyLock<RwLock<HashMap<u64, MemberImages>>> = LazyLock::new(RwLock::default);
 
 #[derive(Clone, Default)]
-struct MemberImages {
-    avatar: Option<String>,
+pub(crate) struct MemberImages {
+    pub(crate) avatar: Option<String>,
     decoration: Option<String>,
-    prefer_server: bool,
+    pub(crate) prefer_server: bool,
 }
 
-fn set_edited_images(args: &Value) -> Result<Value, String> {
+pub(crate) fn set_edited_images(args: &Value) -> Result<Value, String> {
     let mut images = HashMap::new();
     if !args[0].is_null() {
         for (id, entry) in args[0].as_object().ok_or("expected a member image map")? {
@@ -53,21 +53,18 @@ fn set_edited_images(args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(true))
 }
 
+pub(crate) fn edited_images(user: u64) -> Option<MemberImages> {
+    let images = EDITED.read().unwrap_or_else(|e| e.into_inner()).get(&user).cloned()?;
+    settings_model::get_or("plugins.EditUsers.enabled", false).then_some(images)
+}
+
 fn member_images(guild: u64, user: u64) -> MemberImages {
-    let mut images = MemberImages::default();
     if user == 0 {
-        return images;
+        return MemberImages::default();
     }
-    if settings_model::get_or("plugins.EditUsers.enabled", false) {
-        images = EDITED
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&user)
-            .cloned()
-            .unwrap_or_default();
-        if images.prefer_server && crate::api::state::has_member_avatar(guild, user) {
-            images.avatar = None;
-        }
+    let mut images = edited_images(user).unwrap_or_default();
+    if images.prefer_server && crate::api::state::has_member_avatar(guild, user) {
+        images.avatar = None;
     }
     if images.decoration.is_none() && settings_model::get_or("plugins.Decor.enabled", false) {
         images.decoration = IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&user).cloned();
@@ -148,7 +145,6 @@ pub fn install(image: &Image) -> String {
         Ok(sites) => sites,
         Err(err) => return format!("Decor: {err}"),
     };
-    natives::register("setEditUserImages", set_edited_images);
     natives::register("setMemberDecorations", |args| {
         let mut images = IMAGES.write().unwrap_or_else(|e| e.into_inner());
         if args[0].is_null() {
@@ -239,6 +235,11 @@ mod tests {
             "READY",
             r#"{"guilds":[{"id":"1"},{"id":"2"}],"merged_members":[[{"user_id":"42","avatar":"a"}],[]]}"#,
         );
+        use crate::plugin_api::user_avatars::source;
+        let server = Some("https://cdn.discordapp.com/guilds/1/users/42/avatars/a.png");
+        assert_eq!(source(42, None).as_deref(), Some("https://example.test/face"));
+        assert!(source(42, server).is_none());
+        assert_eq!(source(43, server).as_deref(), Some("https://example.test/other"));
         assert!(member_images(1, 42).avatar.is_none());
         assert_eq!(
             member_images(1, 42).decoration.as_deref(),

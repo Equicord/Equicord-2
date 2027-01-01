@@ -62,6 +62,7 @@ function getPlatformUrl(account: Record<string, any>): string | null {
         case "spotify": return id ? `https://open.spotify.com/user/${id}` : null;
         case "tiktok": return name ? `https://www.tiktok.com/@${name}` : null;
         case "bluesky": return name ? `https://bsky.app/profile/${name}` : null;
+        case "letterboxd": return name ? `https://letterboxd.com/${name}` : null;
         case "instagram": return name ? `https://www.instagram.com/${name}` : null;
         case "facebook": return id ? `https://www.facebook.com/${id}` : null;
         case "ebay": return name ? `https://www.ebay.com/usr/${name}` : null;
@@ -79,7 +80,7 @@ function getPlatformUrl(account: Record<string, any>): string | null {
 }
 
 function platformIcon(type: string, light?: boolean) {
-    const art = PlatformArt[type]?.map(name => `platforms/img_${name}.svg`);
+    const art = PlatformArt[type === "x" ? "twitter" : type]?.map(name => `platforms/img_${name}.svg`);
     const image = type === "soundcloud" ? "equicord/songlink/soundcloud.png" : light && art?.[1] || art?.[0];
     return { label: type, image, imageLight: light === undefined ? art?.[1] : undefined, imageSize: settings.store.iconSize };
 }
@@ -139,7 +140,7 @@ definePlugin({
                 children.push({
                     type: "button", id: "connection-" + children.length,
                     ...platformIcon(account.type, light),
-                    tooltip: account.name + (account.verified ? " ✓" : ""),
+                    tooltip: account.name + (account.verified ? " ✓" : "") + (url ? " 🔗" : " 📋"),
                     action: url ?? "copy:" + account.name,
                     variant: "secondary",
                 });

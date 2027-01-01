@@ -35324,7 +35324,10 @@ fn show_connections_keeps_modal_visibility_separate_from_popouts() {
                 {type:"twitch",name:"example",verified:true},
                 {type:"xbox",name:"Player #1"},
                 {type:"epicgames",name:"Games",id:"a/b"},
-                {type:"epicgames",name:"Missing"}
+                {type:"epicgames",name:"Missing"},
+                {type:"letterboxd",name:"movie fan"},
+                {type:"x",name:"user"},
+                {type:"domain",name:"example.org/path"}
             ]
         })}});
     "#,
@@ -35362,6 +35365,11 @@ fn show_connections_keeps_modal_visibility_separate_from_popouts() {
     assert_eq!(rows[1]["action"], "https://www.xbox.com/play/user/Player%20%231");
     assert_eq!(rows[2]["action"], "https://store.epicgames.com/u/a%2Fb");
     assert_eq!(rows[3]["action"], "copy:Missing");
+    assert_eq!(rows[0]["tooltip"], "example ✓ 🔗");
+    assert_eq!(rows[3]["tooltip"], "Missing 📋");
+    assert_eq!(rows[4]["action"], "https://letterboxd.com/movie%20fan");
+    assert_eq!(rows[5]["image"], "platforms/img_account_sync_x_dark.svg");
+    assert_eq!(rows[6]["action"], "copy:example.org/path");
 }
 
 #[test]

@@ -13943,8 +13943,9 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
             code,
             r#"
             })({...equicord, stores: {...equicord.stores, me: () => ({id:user})},
-                userSettings: {...equicord.userSettings, updateSetting: async (group, key, value) =>
-                    equicord.storage.set("change", [group, key, value])}
+                userSettings: {...equicord.userSettings,
+                    updateSetting: async (group, key, value) => equicord.storage.set("change", [group, key, value]),
+                    updateGroup: async (group, values) => equicord.storage.set("change", [group, values])}
             }, {now: () => now});
             "#,
         ]
@@ -13997,6 +13998,48 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
             json!(["status", "statusExpiresAtMs", expected])
         );
     }
+    let menu = json!({"navId":"account", "navIds":["account"], "children":[[
+        {"label":"Online","native":0,"canAddSubmenu":true},
+        {"label":"Idle","native":1,"canAddSubmenu":true},
+        {"label":"Do Not Disturb","native":2,"canAddSubmenu":true},
+        {"label":"Invisible","native":3,"canAddSubmenu":true},
+        {"label":"Switch Accounts","native":4,"canAddSubmenu":true}
+    ]]});
+    let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+        panic!("missing presence choices")
+    };
+    let rows: Value = serde_json::from_str(&rows).unwrap();
+    assert_eq!(rows["children"].as_array().unwrap().len(), 1);
+    let choices = &rows["children"][0];
+    assert_eq!(choices[4], menu["children"][0][4]);
+    for (i, status) in ["online", "idle", "dnd", "invisible"].into_iter().enumerate() {
+        assert_eq!(choices[i]["native"], i);
+        let durations = choices[i]["children"].as_array().unwrap();
+        assert_eq!(durations.last().unwrap()["label"], "Forever");
+        for (index, expected) in [(0, "65000"), (durations.len() - 1, "0")] {
+            rig.click(
+                "context_menu",
+                plugin,
+                durations[index]["id"].as_str().unwrap(),
+                json!({"target":"account"}),
+            );
+            assert_eq!(
+                rig.storage(plugin)["change"],
+                json!(["status", {"status":status, "statusExpiresAtMs":expected}])
+            );
+        }
+    }
+    rig.after("test:clock", &json!({"user":"2","now":9000}).to_string());
+    rig.click(
+        "context_menu",
+        plugin,
+        choices[0]["children"][0]["id"].as_str().unwrap(),
+        json!({"target":"account"}),
+    );
+    assert_eq!(
+        rig.storage(plugin)["change"],
+        json!(["status", {"status":"invisible", "statusExpiresAtMs":"0"}])
+    );
     settings_model::remove(top);
     for key in fields {
         settings_model::remove(&format!("plugins.{plugin}.{key}"));

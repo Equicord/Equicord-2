@@ -2535,6 +2535,15 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
         })({
             ...equicord,
             iconNames: () => ["icons/Clock.svg", "icons/ClockPlus.svg"],
+            files: {...equicord.files, saveBytes(name, bytes) {
+                equicord.storage.set("file", [name, ...bytes]);
+                return true;
+            }},
+            log: { info: (...args) => equicord.storage.set("log", args) },
+            images: {...equicord.images, exportIcon(path, rgba, format) {
+                equicord.storage.set("export", [path, rgba, format]);
+                return format === "svg" ? new TextEncoder().encode("<svg/>") : new Uint8Array([1, 2]);
+            }},
             styles: {...equicord.styles, colorTokens: () => ["background-base-lowest", "text-muted"]},
             native: {...equicord.native,
                 searchIconSource: query => query === "M9 12" ? ["icons/Clock.svg", "icons/Other.svg"] : [],
@@ -2544,7 +2553,7 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
                 },
             },
             ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                Promise.resolve().then(() => {
+                Promise.resolve().then(async () => {
                     const palette = options.body.children.find(row => row.id === "icon-palette");
                     options.onAction(palette.action, palette.options.find(option => option.label === "active").value);
                     options.onAction("copy-color");
@@ -2558,6 +2567,11 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
                     options.onAction("color", filtered.find(option => option.label === "--text-muted").value);
                     options.onAction("copy-color");
                     options.onAction("copy-code");
+                    options.onAction("format", "webp");
+                    const save = equicord.storage.get("save");
+                    await options.onAction(save.action, "ff112280");
+                    equicord.storage.set("saved", [save.colorValue, equicord.storage.get("export")]);
+                    await options.onAction("log", "ff112280");
                     options.onAction("color", "#112233");
                     options.onAction("copy-name");
                     options.onAction("copy-path");
@@ -2568,6 +2582,7 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
                 return {update({body}) {
                     equicord.storage.set("preview", body.children[0].children);
                     equicord.storage.set("palette", body.children[1].options);
+                    equicord.storage.set("save", body.children.at(-1).children[1]);
                 }};
             }}}
         });
@@ -2596,6 +2611,12 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
     rig.ui_action("IconViewer", "$tab", "icons/ClockPlus.svg", None);
     rig.pump();
     let state = rig.storage("IconViewer");
+    assert_eq!(
+        state["saved"],
+        json!(["theme:text-muted", ["icons/ClockPlus.svg", 0xff112280_u32, "webp"]])
+    );
+    assert_eq!(state["file"], json!(["ClockPlus-text-muted-32px.webp", 1, 2]));
+    assert_eq!(state["log"], json!(["ClockPlus", "<svg/>"]));
     assert_eq!(
         state["copies"],
         json!([

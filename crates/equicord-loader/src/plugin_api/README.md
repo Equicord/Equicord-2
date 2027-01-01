@@ -9,6 +9,8 @@
 - `exportIcon(path, color, format)` returns the bundled icon at 32 px in SVG, PNG, JPEG, WebP or GIF. Use a path from `iconNames()`, a 0xRRGGBBAA color and a lowercase format name.
 - `encodePng(frame)` and `encodeGif(frames)` return a Uint8Array. GIF frames need matching dimensions. Delay rounds to 10 ms and playback loops.
 
+Set `colorValue` on a modal button to pass its resolved RRGGBBAA hex color to `onAction`. It accepts the same theme tokens, names and hex values as an icon.
+
 Modal buttons accept a static WebP data URL in `image`. Each modal can show up to 100 previews, each at most 160 pixels per side and 160 KiB of base64 text.
 
 Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited to 4096 pixels. A job accepts up to 120 frames or layers and 16,777,216 pixels in total, counted separately for source and scaled layers.

@@ -1,9 +1,14 @@
+import { saveBytes } from "@api/Files";
+import { exportIcon } from "@api/Images";
 import { colorTokens } from "@api/Styles";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
+import { log } from "@utils/Logger";
 import { openModal } from "@utils/modal";
 import { searchIconSource, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
+
+const formats = ["png", "svg", "jpeg", "webp", "gif"] as const;
 
 let search = "";
 let bySource = false;
@@ -58,6 +63,8 @@ definePlugin({
                 const colors = ["default", "muted", "brand", "positive", "danger", "warning", "surface", "active", "link", ...tokens];
                 let color = colors[0];
                 let filter = "";
+                let format: typeof formats[number] = "png";
+                let saving = false;
                 function body(): Equicord.UiNode {
                     const matches = colors.filter(key => key.replace(/^theme:/, "").includes(filter.toLowerCase().replace(/[ _]/g, "-")));
                     if (!matches.includes(color)) matches.unshift(color);
@@ -80,6 +87,16 @@ definePlugin({
                                 ],
                             },
                             ...tokens.length ? [{ type: "input" as const, id: "color-search", value: filter, placeholder: "Search colors", action: "filter" }] : [],
+                            {
+                                type: "row", gap: 8, align: "center", children: [
+                                    {
+                                        type: "select", id: "icon-format", value: format, action: "format", grow: true,
+                                        options: formats.map(value => ({ label: value.toUpperCase(), value })),
+                                    },
+                                    { type: "button", id: "save-icon", label: "Save As", action: "save", colorValue: color, disabled: saving },
+                                    { type: "button", id: "log-icon", label: "Log SVG", action: "log", colorValue: color, disabled: saving },
+                                ],
+                            },
                         ],
                     };
                 }
@@ -92,8 +109,26 @@ definePlugin({
                         { label: "Copy Path", action: "copy-path" },
                         { label: "Copy Color", action: "copy-color" },
                     ],
-                    onAction(key, value) {
-                        if (key === "filter") filter = value ?? "";
+                    async onAction(key, value) {
+                        if (key === "save" || key === "log") {
+                            if (saving || !value || !/^[0-9a-f]{8}$/i.test(value)) return;
+                            const rgba = parseInt(value, 16);
+                            const filename = `${name}-${color.replace(/^(theme:|#)/, "").replace(/[^\w-]/g, "_")}-32px.${format}`;
+                            saving = true;
+                            modal.update({ body: body() });
+                            try {
+                                if (key === "log") log.info(name, new TextDecoder().decode(await exportIcon(action, rgba, "svg")));
+                                else await saveBytes(filename, await exportIcon(action, rgba, format));
+                            } catch (error) {
+                                showToast?.(String(error), "danger");
+                            } finally {
+                                saving = false;
+                                modal.update({ body: body() });
+                            }
+                            return;
+                        }
+                        if (key === "format") format = formats.find(option => option === value) ?? format;
+                        else if (key === "filter") filter = value ?? "";
                         else if (key === "color") color = value ?? "";
                         else if (key === "prev" || key === "next") {
                             const index = colors.indexOf(color);

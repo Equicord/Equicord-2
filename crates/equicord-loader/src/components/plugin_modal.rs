@@ -267,6 +267,10 @@ pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4])
         })
 }
 
+fn icon_color(g: &Gpui, raw: Option<&str>) -> [f32; 4] {
+    node_text_color(g, raw, parse_color(raw, MUTED))
+}
+
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return fallback;
@@ -1536,7 +1540,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let raw = node["color"].as_str();
-                let color = node_text_color(g, raw, parse_color(raw, MUTED));
+                let color = icon_color(g, raw);
                 g.hover_icon(icon_path, size, color, color)
             } else {
                 g.div()
@@ -1793,6 +1797,24 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 let (_, _, bg) = Gpui::slot_icon_colors(node);
                 return g.slot_glyph_button_owned(place, action, tooltip, image, box_size, 4.0, bg, on_modal_button);
             }
+            if !disabled && let Some(raw) = node["colorValue"].as_str() {
+                let [h, s, l, a] = icon_color(g, Some(raw));
+                let rgba = super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8);
+                return g.button_for_icon_owned(
+                    g.div(),
+                    place,
+                    &format!("{rgba:08x}{action}"),
+                    label,
+                    variant,
+                    size,
+                    g.valid_icon(node),
+                    |arg| {
+                        if let Some((value, action)) = arg.split_at_checked(8) {
+                            dispatch_modal_action(action, Some(value), None);
+                        }
+                    },
+                );
+            }
             modal_button(g, place, action, label, variant, size, disabled, g.valid_icon(node))
         }
         _ => g.div(),
@@ -1897,6 +1919,19 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_buttons_resolve_the_preview_color() {
+        let g = Gpui;
+        for (name, expected) in [("theme:text-muted", MUTED), ("positive", GREEN), ("default", TEXT)] {
+            assert_eq!(icon_color(&g, Some(name)), expected);
+        }
+        let [h, s, l, a] = icon_color(&g, Some("#ff113388"));
+        assert_eq!(
+            super::super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8),
+            0xff113388
+        );
+    }
 
     #[test]
     fn modal_previews_release_button_thumbnails_and_reject_oversize_images() {

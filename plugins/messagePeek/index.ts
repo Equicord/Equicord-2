@@ -164,7 +164,8 @@ definePlugin({
             ? resolveAuthorNameParts(names, customNicknames, user?.username ? user : author, null, false)?.[0].name
             : undefined;
         const name = own ? "You" : preferred || (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
-        let text = inlineReply(message).replace(/\s+/g, " ");
+        const parts: Equicord.MemberListDecoration["inline"] = [];
+        let text = inlineReply(message, parts).replace(/\s+/g, " ");
         let icon: string | undefined;
         if (/https?:\/\/(?:\S+\.gif|(?:www\.)?(?:tenor|giphy|klipy)\.com\/)/i.test(text)) {
             text = "sent a GIF";
@@ -189,8 +190,23 @@ definePlugin({
         }
         if (!text) return items;
         const preview = name ? name + ": " + text : text;
+        const inline = !icon && parts.some(part => part.emoji || part.bold) ? parts : undefined;
+        if (inline) {
+            if (name) inline.unshift({ text: name + ": " });
+            let left = 32;
+            for (const [index, part] of inline.entries()) {
+                const chars = Array.from(part.text.replace(/\s+/g, " "));
+                const length = part.emoji ? 1 : chars.length;
+                if (length >= left && (length > left || index < inline.length - 1)) {
+                    inline.splice(index, inline.length, { text: chars.slice(0, left - 1).join("") + "…" });
+                    break;
+                }
+                part.text = chars.join("");
+                left -= length;
+            }
+        }
         items.push({
-            belowName: true, icon, size: 12,
+            belowName: true, inline, icon, size: 12,
             showActivityIcons: !!user?.id && isPluginEnabled("BetterActivities"),
             text: truncate(preview),
         });

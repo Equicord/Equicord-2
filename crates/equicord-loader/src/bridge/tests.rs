@@ -31719,6 +31719,17 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     crate::api::state::ingest("MESSAGE_CREATE", reply);
     rig.after("MESSAGE_CREATE", reply);
     assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: hi @me :wave:"));
+    let items = render(&mut rig);
+    let parts = &items[1].inline;
+    assert_eq!(parts.len(), 6);
+    assert_eq!(parts[0].text, "alice: ");
+    assert!(parts[1].bold);
+    assert_eq!(parts[1].text, "hi");
+    assert_eq!(parts[3].text, "@me");
+    assert_eq!(
+        parts.last().unwrap().emoji.as_deref(),
+        Some("https://cdn.discordapp.com/emojis/7.png?size=32")
+    );
     let enabled = "plugins.ShowMeYourName.enabled";
     let names = "plugins.ShowMeYourName.includedNames";
     let previous = [enabled, names].map(settings_model::value);
@@ -31734,6 +31745,17 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     for (key, old) in [enabled, names].into_iter().zip(previous) {
         settings_model::write_quiet(key, old);
     }
+    let long = r#"{"id":"211111111111111113","channel_id":"77","author":{"id":"200","username":"alice"},"content":"<a:wave:7>\nabcdefghijklmnopqrstuvwxyz"}"#;
+    crate::api::state::ingest("MESSAGE_CREATE", long);
+    rig.after("MESSAGE_CREATE", long);
+    let items = render(&mut rig);
+    let parts = &items[1].inline;
+    assert_eq!(
+        parts[1].emoji.as_deref(),
+        Some("https://cdn.discordapp.com/emojis/7.gif?size=32")
+    );
+    assert_eq!(parts[2].text, " ");
+    assert_eq!(parts[3].text, "abcdefghijklmnopqrstuv…");
     let official =
         r#"{"id":"311111111111111111","channel_id":"77","author":{"id":"200","system":true},"content":"private"}"#;
     crate::api::state::ingest("MESSAGE_CREATE", official);

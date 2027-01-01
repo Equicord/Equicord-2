@@ -73,7 +73,15 @@ pub enum Icon {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct InlinePart {
+    pub text: String,
+    pub bold: bool,
+    pub emoji: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Decoration {
+    pub inline: Vec<InlinePart>,
     pub below_name: bool,
     pub activity_user: Option<u64>,
     pub color_dm_name: bool,
@@ -104,7 +112,26 @@ impl Decoration {
             }
             Gpui.has_icon(icon).then(|| Icon::Native(icon.to_owned()))
         });
+        let inline = value["inline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|part| {
+                let text = part["text"].as_str()?.chars().take(MOST_TEXT).collect();
+                let emoji = part["emoji"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://cdn.discordapp.com/emojis/") && url.len() <= MOST_URL)
+                    .map(str::to_owned);
+                Some(InlinePart {
+                    text,
+                    emoji,
+                    bold: part["bold"] == true,
+                })
+            })
+            .collect();
         let decoration = Decoration {
+            inline,
             below_name: value["belowName"] == true,
             activity_user: value["activityUserId"].as_str().and_then(|id| id.parse().ok()),
             color_dm_name: value["colorDmName"] == true && value["color"].is_string(),

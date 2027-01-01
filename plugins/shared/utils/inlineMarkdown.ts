@@ -91,20 +91,25 @@ export function messageMarkdown(text: string, guildId: string | undefined, menti
     return blocks.length === 1 ? blocks[0] : { type: "stack", gap: 2, children: blocks };
 }
 
-export function inlineReply(message: Record<string, any>) {
+export function inlineReply(message: Record<string, any>, parts?: Equicord.MemberListDecoration["inline"]) {
     const text = String(message.content ?? "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").trim();
     if (!text || !/[<*`#]/.test(text)) return text;
     const guildId = message.channel_id ? ChannelStore.getChannel(message.channel_id)?.guild_id : message.guild_id;
-    return plainText(messageMarkdown(text, guildId, message.mentions, 13));
-}
-
-function plainText(node: Equicord.UiNode): string {
-    switch (node.type) {
-        case "stack": return node.children.map(plainText).join("\n");
-        case "row": return node.children.map(plainText).join("");
-        case "user_mention": return "@" + (node.name || node.userId);
-        case "image": return node.tooltip ?? "";
-        case "text": case "markdown": case "code": return node.text;
-        default: return "";
+    function plainText(node: Equicord.UiNode): string {
+        if (node.type === "stack") return node.children.map((line, index) => {
+            if (index) parts?.push({ text: " " });
+            return plainText(line);
+        }).join("\n");
+        if (node.type === "row") return node.children.map(plainText).join("");
+        if (node.type === "image") {
+            const text = node.tooltip ?? "";
+            parts?.push({ text, emoji: node.src });
+            return text;
+        }
+        const text = node.type === "user_mention" ? "@" + (node.name || node.userId)
+            : node.type === "text" || node.type === "markdown" || node.type === "code" ? node.text : "";
+        parts?.push({ text, bold: "weight" in node && node.weight === 600 });
+        return text;
     }
+    return plainText(messageMarkdown(text, guildId, message.mentions, 13));
 }

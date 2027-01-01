@@ -1074,6 +1074,7 @@ extern "C-unwind" fn append_role_control(mut list: usize, add_role: usize) -> us
             "userId": user_id, "guildId": guild,
         });
         let button = Decoration {
+            inline: Vec::new(),
             below_name: false,
             activity_user: None,
             color_dm_name: false,

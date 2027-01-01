@@ -1142,6 +1142,7 @@ declare namespace Equicord {
 
     interface MemberListDecoration {
         belowName?: boolean;
+        inline?: { text: string; bold?: boolean; emoji?: string }[];
         showActivityIcons?: boolean;
         colorDmName?: boolean;
         /** One of Phoenix's icon paths, e.g. "icons/GameController.svg", or an https URL. */

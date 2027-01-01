@@ -28837,6 +28837,107 @@ fn a_shift_click_on_the_translate_button_toggles_auto_translate() {
 }
 
 #[test]
+fn expression_manager_clones_a_sticker_with_its_metadata_and_smaller_file() {
+    let mut rig = Rig::new();
+    let plugin = "ExpressionManager";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ExpressionManager\n"))
+        .unwrap();
+    settings_model::set("plugins.ExpressionManager.enabled", true);
+    settings_model::set("plugins.ExpressionManager.stickerCopyAndOpen", false);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let modal;
+        const guilds = [
+            {id:"1", name:"Full", owner_id:"42", stickers:Array(5).fill({})},
+            {id:"2", name:"Target", owner_id:"42", premium_tier:1, stickers:Array(5).fill({})},
+            {id:"3", name:"Source", owner_id:"43", stickers:[
+                {id:"7",name:"Moon",description:"Night",tags:"🌙",format_type:4},
+                {id:"8",name:"Lottie",format_type:3}
+            ]}
+        ];
+        equicord.gateway.on("test:action", ({action,value}) => modal.onAction(action,value));
+        ((equicord) => {
+        "#,
+            code,
+            r#"
+        })({...equicord,
+            stores:{...equicord.stores,me:()=>({id:"42"}),guilds:()=>guilds,guild:id=>guilds.find(g=>g.id===id)},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options){
+                modal = options;
+                equicord.storage.set("body",options.body);
+                return {close:()=>equicord.storage.set("closed",true)};
+            }}}
+        });"#,
+        ]
+        .concat(),
+    );
+    let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = requests.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        sink.lock().unwrap().push(req.clone());
+        let path = req["path"].as_str().unwrap();
+        let large = path.contains("size=4096");
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: [
+                ("content-type".into(), "image/gif".into()),
+                ("content-length".into(), if large { "524289" } else { "3" }.into()),
+            ]
+            .into(),
+            text: "{}".into(),
+            bytes: if path.contains("size=2048") {
+                vec![3; 524289]
+            } else {
+                vec![0, 255, 1]
+            },
+        })
+    }));
+    let id = "vc-em-clone";
+    let nav = "expression-picker";
+    for (sticker, visible) in [("8", false), ("7", true)] {
+        let menu = json!({"navId":nav,"stickerId":sticker,"rows":[{"owner":plugin,"target":nav,"id":id}],"answers":{}});
+        let Some(Verdict::Replace(data)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string())
+        else {
+            panic!()
+        };
+        let answer = &serde_json::from_str::<Value>(&data).unwrap()["answers"][plugin][id];
+        assert_eq!(answer.is_object(), visible, "{data}");
+        if visible {
+            assert_eq!(answer["label"], "Clone Sticker");
+        }
+    }
+    rig.click("context_menu", plugin, id, json!({"target":nav,"stickerId":"7"}));
+    let body = &rig.storage(plugin)["body"]["children"];
+    assert_eq!(body[1]["options"], json!([{"label":"Target","value":"2"}]));
+    assert_eq!(body[2]["value"], "Moon");
+    for event in [json!({"action":"name","value":"Sky"}), json!({"action":"save"})] {
+        rig.after("test:action", &event.to_string());
+        rig.pump();
+    }
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    for (call, size) in calls.iter().zip([4096, 2048, 1024]) {
+        assert_eq!(
+            call["path"],
+            format!("https://media.discordapp.net/stickers/7.gif?size={size}&lossless=true&animated=true")
+        );
+    }
+    let upload = &calls[3];
+    assert_eq!(upload["method"], "POST");
+    assert_eq!(upload["path"], "/guilds/2/stickers");
+    assert_eq!(upload["body"], json!({"name":"Sky","description":"Night","tags":"🌙"}));
+    assert_eq!(
+        upload["file"],
+        json!({"filename":"sticker.gif","contentType":"image/gif","data":"AP8B"})
+    );
+    assert_eq!(rig.storage(plugin)["closed"], true);
+}
+
+#[test]
 fn expression_manager_only_offers_the_selected_image_or_emoji() {
     let mut rig = Rig::new();
     crate::api::state::reset();
@@ -28863,6 +28964,7 @@ fn expression_manager_only_offers_the_selected_image_or_emoji() {
     for id in [
         "vc-em-msg-copy-sticker",
         "vc-em-msg-open-sticker",
+        "vc-em-msg-clone-sticker",
         "vc-em-msg-clone-emoji",
     ] {
         let emoji = id.ends_with("emoji");

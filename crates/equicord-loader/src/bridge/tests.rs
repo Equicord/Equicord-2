@@ -7628,7 +7628,7 @@ fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
         &json!({
             "user": { "id": "100" },
             "sessions": [{ "status": "dnd" }],
-            "private_channels": [{ "id": "dm1", "type": 1 }]
+            "private_channels": [{ "id": "dm1", "type": 1 }, { "id": "group1", "type": 3 }]
         })
         .to_string(),
     );
@@ -7639,6 +7639,17 @@ fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
             "channel_id": "dm1",
             "author": { "id": "200", "global_name": "Alice" },
             "content": "urgent",
+            "flags": 0
+        })
+        .to_string(),
+    );
+    rig.after(
+        "MESSAGE_CREATE",
+        &json!({
+            "id": "m4",
+            "channel_id": "group1",
+            "author": { "id": "200", "global_name": "Alice" },
+            "content": "group chatter",
             "flags": 0
         })
         .to_string(),

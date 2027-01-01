@@ -204,7 +204,8 @@ fn assert_valid_ui_node(node: &Value, ctx: &str) {
             }
         }
         "icon_grid" => assert!(node["icons"].is_array(), "{ctx}: `icon_grid` missing `icons`: {node}"),
-        "divider" | "heading" | "text" | "notice" | "icon" | "info_icon" | "tabs" | "avatar" | "user_mention" => {}
+        "divider" | "heading" | "text" | "notice" | "icon" | "info_icon" | "tabs" | "avatar" | "user_mention"
+        | "dot" => {}
         "image" => assert!(node["src"].as_str().is_some(), "{ctx}: `image` missing `src`: {node}"),
         "badge" | "code" | "markdown" => assert!(
             node["text"].as_str().is_some(),
@@ -31186,6 +31187,67 @@ fn better_role_dot_copies_rendered_colors_and_respects_the_profile_option() {
 }
 
 #[test]
+fn member_count_guild_tooltips_work_without_the_member_list() {
+    use crate::plugin_api::{
+        extensions,
+        server_list::{guild_entry, guild_tooltip_entries},
+    };
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    settings_model::set("plugins.MemberCount.memberList", false);
+    rig.builtin("MemberCount");
+    let counts = || {
+        guild_tooltip_entries(123)
+            .into_iter()
+            .find(|e| e.owner == "MemberCount")
+            .map(|entry| entry.meta)
+    };
+    rig.after("READY", r#"{"guilds":[{"id":"123","approximate_presence_count":7}]}"#);
+    assert!(counts().is_none());
+    rig.after("GUILD_UPDATE", r#"{"id":"123","member_count":15}"#);
+    let tooltip = counts().unwrap();
+    assert_valid_ui_node(&tooltip["node"], "MemberCount");
+    assert_eq!(tooltip["node"]["children"].as_array().unwrap().len(), 2);
+    assert_eq!(tooltip["tooltip"], "7 online · 15 members");
+    assert!(guild_entry(123).is_none());
+    assert!(guild_tooltip_entries(124).is_empty());
+    assert!(
+        !extensions::visible_for_slot("member_list")
+            .iter()
+            .any(|e| e.owner == "MemberCount")
+    );
+    rig.after("equicord:channel-select", r#"{"guildId":"123","channelId":"456"}"#);
+    rig.after(
+        "GUILD_MEMBER_LIST_UPDATE",
+        r#"{"guild_id":"123","channel_id":"456","groups":[{"id":"online","count":2}],"member_count":8}"#,
+    );
+    assert_eq!(counts().unwrap(), tooltip);
+    rig.after("ONLINE_GUILD_MEMBER_COUNT_UPDATE", r#"{"guildId":"123","count":10}"#);
+    rig.after("GUILD_MEMBER_ADD", r#"{"guild_id":"123","user":{"id":"123456"}}"#);
+    assert_eq!(counts().unwrap()["tooltip"], "10 online · 16 members");
+    rig.after("GUILD_DELETE", r#"{"id":"123"}"#);
+    assert!(counts().is_none());
+}
+
+#[test]
+fn member_count_can_hide_just_the_guild_tooltip() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    settings_model::set("plugins.MemberCount.toolTip", false);
+    rig.builtin("MemberCount");
+    rig.after(
+        "GUILD_CREATE",
+        r#"{"id":"123","member_count":12,"approximate_presence_count":3}"#,
+    );
+    assert!(crate::plugin_api::server_list::guild_tooltip_entries(123).is_empty());
+    assert!(
+        crate::plugin_api::extensions::visible_for_slot("member_list")
+            .iter()
+            .any(|entry| entry.id == "member-count-123")
+    );
+}
+
+#[test]
 fn member_count_renders_each_counter_with_its_own_tooltip() {
     use crate::api::state;
     let mut rig = Rig::new();
@@ -31282,6 +31344,10 @@ fn member_count_follows_the_selected_channel_without_overwriting_guild_counts() 
         ]}"#,
     );
     assert_eq!(label(), "2 online · 100 members");
+    assert_eq!(
+        crate::plugin_api::server_list::guild_tooltip_entries(123)[0].meta["tooltip"],
+        "44 online · 100 members"
+    );
     rig.after("PRESENCE_UPDATE", r#"{"user":{"id":"2"},"status":"online"}"#);
     assert_eq!(label(), "3 online · 100 members");
     rig.after(

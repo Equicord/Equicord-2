@@ -31473,6 +31473,57 @@ fn user_settings_load_over_rest_when_ready_leaves_the_proto_out() {
 }
 
 #[test]
+fn user_settings_group_keeps_unrelated_fields_and_rejects_partial_writes() {
+    use crate::plugin_api::user_settings;
+
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let rest = rig.record_rest();
+    let proto = crate::api::local_net::base64_encode(&[0x5a, 2, 0x38, 1, 0x6a, 2, 0x10, 1]);
+    crate::api::state::ingest("READY", &json!({"user_settings_proto":proto}).to_string());
+    rig.load(
+        "PresenceSettings",
+        r#"
+        const { userSettings, storage } = equicord;
+        equicord.definePlugin({
+            name:"PresenceSettings", description:"Presence", async start() {
+                await userSettings.updateGroup("status", {status:"idle", statusExpiresAtMs:"900000"});
+                try {
+                    await userSettings.updateGroup("status", {status:"online", unknown:1});
+                } catch (error) {
+                    storage.set("error", error.message);
+                }
+            }
+        });
+    "#,
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage("PresenceSettings")["error"],
+        "Unknown user setting status.unknown"
+    );
+    assert_eq!(user_settings::get_setting("status", "status"), "idle");
+    assert_eq!(user_settings::get_setting("status", "statusExpiresAtMs"), "900000");
+    assert_eq!(user_settings::get_setting("appearance", "developerMode"), true);
+    let calls = rest.lock().unwrap();
+    let patches: Vec<_> = calls
+        .iter()
+        .filter(|r| r["method"] == "PATCH" && r["path"] == "/users/@me/settings-proto/1")
+        .collect();
+    assert_eq!(patches.len(), 1);
+    let patch = crate::bridge::b64_decode(patches[0]["body"]["settings"].as_str().unwrap());
+    assert_eq!(patch[0], 0x5a);
+    assert!(patch.windows(2).any(|w| w == [0x38, 1]));
+    crate::api::state::ingest(
+        "READY",
+        &json!({"user_settings_proto":patches[0]["body"]["settings"]}).to_string(),
+    );
+    assert_eq!(user_settings::get_setting("status", "status"), "idle");
+    assert_eq!(user_settings::get_setting("status", "statusExpiresAtMs"), "900000");
+    crate::api::state::reset();
+}
+
+#[test]
 fn user_settings_proto_get_update_and_ingest() {
     let mut rig = Rig::new();
     crate::api::state::reset();

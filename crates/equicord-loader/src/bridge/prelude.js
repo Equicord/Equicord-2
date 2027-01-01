@@ -2797,11 +2797,20 @@
                 if (!userSettingsProto()) void loadUserSettings().catch(() => { });
                 return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
             },
-            async updateSetting(group, name, value) {
+            updateSetting(group, name, value) {
+                return equicord.userSettings.updateGroup(group, { [name]: value });
+            },
+            async updateGroup(group, fields) {
                 if (!userSettingsProto()) await loadUserSettings();
-                const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
-                const old = equicord.userSettings.getSetting(group, name);
-                const res = op(typeof value === "function" ? value(old) : value);
+                const op = fields => JSON.parse(host.userSettingsOp("updateGroup", JSON.stringify({ group: String(group), fields })));
+                const old = Object.create(null);
+                const next = Object.create(null);
+                for (const [name, value] of Object.entries(fields)) {
+                    const previous = equicord.userSettings.getSetting(group, name);
+                    old[name] = previous ?? null;
+                    next[name] = (typeof value === "function" ? value(previous) : value) ?? null;
+                }
+                const res = op(next);
                 if (res.error !== undefined) throw new Error(res.error);
                 try {
                     await equicord.RestAPI.patch({ url: "/users/@me/settings-proto/1", body: { settings: res.settings } });

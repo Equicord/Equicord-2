@@ -1162,10 +1162,9 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
                 payload["name"].as_str().unwrap_or_default()
             )
         }),
-        "updateSetting" => crate::plugin_api::user_settings::update_setting(
+        "updateGroup" => crate::plugin_api::user_settings::update_group(
             payload["group"].as_str().unwrap_or_default(),
-            payload["name"].as_str().unwrap_or_default(),
-            &payload["value"],
+            &payload["fields"],
         ),
         "loadProto" => {
             let Some(id) = payload.as_u64().and_then(|n| u32::try_from(n).ok()) else {

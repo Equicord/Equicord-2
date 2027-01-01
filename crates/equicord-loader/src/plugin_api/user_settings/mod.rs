@@ -158,14 +158,22 @@ pub fn get_setting(group: &str, name: &str) -> Value {
     proto::get(&b64_decode(proto.as_str().unwrap_or_default()), group, name).unwrap_or_default()
 }
 
-pub fn update_setting(group: &str, name: &str, value: &Value) -> Value {
+pub fn update_group(group: &str, fields: &Value) -> Value {
+    let Some(fields) = fields.as_object().filter(|map| !map.is_empty()) else {
+        return json!({ "error": "No settings to update" });
+    };
     let mut result = json!({ "error": "User settings are not loaded yet" });
     with_mut(|s| {
         let Some(proto) = &s.proto else { return };
-        let Some((next, patch)) = proto::set(&b64_decode(proto), group, name, value) else {
-            result = json!({ "error": format!("Unknown user setting {group}.{name}") });
-            return;
-        };
+        let mut next = b64_decode(proto);
+        let mut patch = Vec::new();
+        for (name, value) in fields {
+            let Some(encoded) = proto::set(&next, group, name, value) else {
+                result = json!({ "error": format!("Unknown user setting {group}.{name}") });
+                return;
+            };
+            (next, patch) = encoded;
+        }
         result = json!({ "settings": base64_encode(&patch) });
         s.proto = Some(base64_encode(&next));
     });

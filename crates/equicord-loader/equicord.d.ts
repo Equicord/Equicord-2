@@ -1994,6 +1994,7 @@ declare const equicord: {
         nativeLabels(request: Record<string, readonly string[]>): Record<string, string>;
         getSetting<T = any>(group: string, name: string): T;
         updateSetting<T = any>(group: string, name: string, value: T | ((old: T) => T)): Promise<void>;
+        updateGroup(group: string, fields: Record<string, unknown>): Promise<void>;
         onChange(handler: (data: Record<string, any>, event: string) => void): () => void;
     };
     readonly audio: {

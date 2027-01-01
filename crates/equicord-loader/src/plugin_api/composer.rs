@@ -69,6 +69,7 @@ enum Edit {
         draft: String,
         start: usize,
         end: usize,
+        caret: Option<usize>,
         text: String,
     },
 }
@@ -721,6 +722,26 @@ fn main_input() -> Option<(u64, [u64; 4])> {
     latest_pane(channel, false).map(|pane| (channel, pane.handle))
 }
 
+fn draft_match(draft: &str, needle: &str, position: Option<&Value>) -> Option<(usize, Option<usize>)> {
+    let Some(position) = position else {
+        return Some((draft.rfind(needle)?, None));
+    };
+    let byte = |index: u64| {
+        let mut offset = 0;
+        for (i, ch) in draft.char_indices() {
+            if offset == index {
+                return Some(i);
+            }
+            offset += ch.len_utf16() as u64;
+        }
+        (offset == index).then_some(draft.len())
+    };
+    let start = byte(position["start"].as_u64()?)?;
+    let caret = byte(position["caret"].as_u64()?)?;
+    (draft[start..].starts_with(needle) && (start..=start + needle.len()).contains(&caret))
+        .then_some((start, Some(caret)))
+}
+
 fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String> {
     let text = args[0]
         .as_str()
@@ -762,9 +783,15 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
                         draft,
                         start,
                         end,
+                        caret,
                         text,
                     } => {
-                        if extensions::live_context().channel_id != *channel {
+                        if extensions::live_context().channel_id != *channel
+                            || caret.is_some_and(|pos| {
+                                state.add(edits.marked_tag).read() != 0
+                                    || state.add(edits.selection).cast::<[usize; 2]>().read_unaligned() != [pos, pos]
+                            })
+                        {
                             return;
                         }
                         let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
@@ -890,7 +917,7 @@ pub fn install(image: &Image) -> String {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("missing text to replace")?;
-                let Some(start) = draft.rfind(needle) else {
+                let Some((start, caret)) = draft_match(draft, needle, args.get(4)) else {
                     return Ok(Value::Null);
                 };
                 edit(args, |text| Edit::Replace {
@@ -898,6 +925,7 @@ pub fn install(image: &Image) -> String {
                     draft: draft.to_owned(),
                     start,
                     end: start + needle.len(),
+                    caret,
                     text,
                 })
             });
@@ -1006,6 +1034,22 @@ mod tests {
             panes.insert(2, previous);
         }
         MAIN_CHANNEL.store(old, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn draft_replacements_target_the_typed_occurrence() {
+        use super::draft_match;
+        use serde_json::json;
+
+        let draft = "🦀brb brb";
+        assert_eq!(draft_match(draft, "brb", None), Some((8, None)));
+        let at = |start: u64, caret: u64| draft_match(draft, "brb", Some(&json!({ "start": start, "caret": caret })));
+        assert_eq!(at(2, 5), Some((4, Some(7))));
+        assert_eq!(at(6, 9), Some((8, Some(11))));
+        assert_eq!(at(1, 5), None);
+        assert_eq!(at(2, 6), None);
+        assert_eq!(at(3, 5), None);
+        assert_eq!(at(6, 10), None);
     }
 
     #[test]

@@ -21943,6 +21943,7 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
             .find(|p| p.name == "GameActivityToggle")
             .unwrap();
         assert!(toolbox_rows(activity).is_empty());
+        plugins::register(&crate::plugins::equicord_toolbox::PLUGIN);
         let key = "plugins.GameActivityToggle.location";
         settings_model::put(key, json!("TOOLBOX"));
         rig.engine.handle(Task::Setting(key.to_owned()));
@@ -21964,9 +21965,37 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
         rig.engine.handle(Task::ToolboxRefresh);
         assert_eq!(&*toolbox_rows(activity), [("Enable Game Activity", Some(true))]);
         settings_model::put(key, json!("PANEL"));
+        plugins::unregister("EquicordToolbox");
     }
     rig.disable("GameActivityToggle");
     crate::api::state::reset();
+}
+
+#[cfg(windows)]
+#[test]
+fn game_activity_toggle_returns_to_the_panel_while_the_toolbox_is_off() {
+    let mut rig = Rig::new();
+    let toolbox = &crate::plugins::equicord_toolbox::PLUGIN;
+    plugins::register(toolbox);
+    settings_model::put("plugins.GameActivityToggle.location", json!("TOOLBOX"));
+    rig.builtin("GameActivityToggle");
+    let in_panel = || {
+        crate::plugin_api::extensions::list(Some("user_area"), None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "game-activity-toggle")
+    };
+    assert!(!in_panel());
+    for enabled in [false, true] {
+        settings_model::set(&toolbox.key(), enabled);
+        rig.engine.handle(Task::Setting(toolbox.key()));
+        assert_eq!(in_panel(), !enabled);
+    }
+    rig.disable("GameActivityToggle");
+    plugins::unregister(toolbox.name);
+    settings_model::remove("plugins.GameActivityToggle.location");
+    settings_model::remove(&toolbox.key());
 }
 
 #[test]

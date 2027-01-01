@@ -9962,6 +9962,16 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
     rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"300","channel_id":"vc1"}"#);
     let toasts = TOASTS.lock().unwrap().clone();
     assert_eq!(toasts, ["Joined voice channel <#vc1> with <@400>"]);
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100"},"relationships":[{"id":"200","type":1}],"guilds":[{"id":"g1"}]}"#,
+    );
+    rig.after(
+        "READY_SUPPLEMENTAL",
+        r#"{"guilds":[{"id":"g1","voice_states":[{"user_id":"500","channel_id":"vc1"}]}]}"#,
+    );
+    rig.after("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"vc1"}"#);
+    assert_eq!(TOASTS.lock().unwrap()[1..], ["Joined voice channel <#vc1> with <@500>"]);
     plugins::unregister("VoiceJoinMessages");
 }
 

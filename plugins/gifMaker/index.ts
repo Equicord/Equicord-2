@@ -71,9 +71,10 @@ async function previewImage(frame: Equicord.ImageFrame, maxWidth: number, maxHei
     return { type: "image", src: `data:image/png;base64,${btoa(binary)}`, width, height };
 }
 
-const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, emojiId }) => {
-    if (!channelId || !messageId || emojiId) return;
-    const original = MessageStore.getMessage(channelId, messageId);
+const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, emojiId, gif }) => {
+    if (emojiId) return;
+    const original = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+    if (!original && !gif) return;
     const message = original?.message_snapshots?.[0]?.message ?? original;
     const attachment = message?.attachments?.find((file: Record<string, string>) =>
         (!attachmentId || file.id === attachmentId) && (file.content_type
@@ -82,6 +83,10 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
             : /\.(png|jpe?g|webp|gif|mp4|webm|mov|m4v)$/i.test(file.filename || (file.url || file.proxy_url || "").split(/[?#]/, 1)[0])),
     );
     let url = attachment?.proxy_url ?? attachment?.url;
+    if (gif) {
+        url = [gif.url, gif.video, gif.src, gif.preview].find(link => link && /^https:\/\//i.test(link) && /\.gif(?:[?#]|$)/i.test(link))
+            ?? gif.video ?? gif.src ?? gif.preview;
+    }
     let video = /^video\//i.test(attachment?.content_type) || /\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(attachment?.filename || url);
     if (!url && !attachmentId) {
         url = message?.content?.match(/\bhttps:\/\/[^\s<>]+?\.gif(?:[?#][^\s<>]*?)?(?=[.,;:!?)\]}"'»]*(?:$|[\s>]))/i)?.[0];
@@ -274,5 +279,6 @@ definePlugin({
     contextMenus: {
         message: makeGif,
         "image-context": makeGif,
+        "gif-picker": makeGif,
     },
 });

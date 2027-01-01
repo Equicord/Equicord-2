@@ -2267,6 +2267,8 @@
                 const patches = new Set(data.navIds.flatMap(navId => [...navPatches.get(navId) ?? []]));
                 if (!patches.size && !globalPatches.size) return;
                 const context = enrichClick({
+                    pickerOwner: data.pickerOwner,
+                    gif: data.gif,
                     navId: data.navId,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,

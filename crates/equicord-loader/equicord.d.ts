@@ -249,6 +249,17 @@ declare namespace Equicord {
 
     /** What a context menu was opened on. */
     interface ContextMenuContext {
+        pickerOwner?: string;
+        gif?: {
+            id: string;
+            url?: string;
+            src?: string;
+            preview?: string;
+            video?: string;
+            thumbnail?: string;
+            width?: number;
+            height?: number;
+        };
         isSearchResult?: boolean;
         navId: string;
         selectedText?: string;

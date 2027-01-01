@@ -356,6 +356,7 @@ function publishFavorites(): void {
     updateExpressionPickerButton(PICKER_ID, {
         items: favorites.map(entry => ({
             id: entryKey(entry),
+            url: entry.url,
             kind: entryKind(entry),
             label: entry.title?.trim() || entry.filename,
             fileSize: entry.kind === "file" ? fileSize(entry.size) : undefined,

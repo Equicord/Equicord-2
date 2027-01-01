@@ -1173,6 +1173,37 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     assert_eq!(video["bounds"], json!([1024, 576]));
     assert_eq!(video["source"], "data:image/png;base64,AQ==");
     assert_eq!(video["delays"], json!([30, 40, 30]));
+    for (item, expected) in [
+        (
+            json!({"id":"giphy:12","url":"https://example.org/share","preview":"https://example.org/p.gif"}),
+            "https://example.org/p.gif",
+        ),
+        (
+            json!({"id":"favorite:12","url":"https://example.org/full.gif","preview":"https://example.org/small.gif"}),
+            "https://example.org/full.gif",
+        ),
+        (
+            json!({"id":"gc-4-1","url":"https://example.org/share","video":"https://example.org/v.mp4"}),
+            "https://example.org/v.mp4",
+        ),
+    ] {
+        let payload = json!({"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":item});
+        assert!(
+            matches!(rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &payload.to_string()), Some(Verdict::Replace(data)) if data.contains("vc-gifmaker"))
+        );
+        rig.click(
+            "context_menu",
+            "GifMaker",
+            "vc-gifmaker",
+            json!({"target":"gif-picker"}),
+        );
+        assert_eq!(rig.storage("GifMaker")["media"], expected);
+    }
+    let invalid =
+        r#"{"navId":"gif-picker","navIds":["gif-picker"],"children":[],"gif":{"id":"x","url":"file:///not.gif"}}"#;
+    assert!(
+        !matches!(rig.before(crate::plugin_api::context_menu::PATCH_EVENT, invalid), Some(Verdict::Replace(data)) if data.contains("vc-gifmaker"))
+    );
     rig.disable("GifMaker");
     crate::api::state::reset();
 }
@@ -22388,6 +22419,29 @@ fn gif_collections_picker_browses_and_ignores_stale_tile_clicks() {
     let folder = picker().unwrap().meta;
     assert_eq!(folder["heading"], "Test");
     assert_eq!(folder["items"][0]["src"], "https://example.org/test.gif");
+    let patch = crate::plugin_api::context_menu::PATCH_EVENT;
+    let provider = json!({
+        "navId":"gif-picker","navIds":["gif-picker"],"pickerOwner":"GifProviderSwitcher","children":[],
+        "gif":{"id":"giphy:9","url":"https://example.org/gifs/9","preview":"https://example.org/9.gif","width":99,"height":44}
+    });
+    assert!(
+        matches!(rig.before(patch, &provider.to_string()), Some(Verdict::Replace(data)) if data.contains("add-to-collection"))
+    );
+    rig.click("context_menu", NAME, "gc:Z", json!({"target":"gif-picker"}));
+    let added = &rig.storage(NAME)["saved"][1]["gifs"][0];
+    assert_eq!(added["src"], "https://example.org/9.gif");
+    assert_eq!(added["url"], "https://example.org/gifs/9");
+    assert_eq!(added["width"], 99);
+    let folder = picker().unwrap().meta;
+    let current = json!({
+        "navId":"gif-picker","navIds":["gif-picker"],"pickerOwner":NAME,"children":[],
+        "gif":folder["items"][0]
+    });
+    assert!(
+        matches!(rig.before(patch, &current.to_string()), Some(Verdict::Replace(data)) if data.contains("copy-url") && !data.contains("add-to-collection"))
+    );
+    rig.click("context_menu", NAME, "copy-url", json!({"target":"gif-picker"}));
+    assert_eq!(rig.storage(NAME)["copied"], "https://example.org/test.gif");
     let id = folder["items"][0]["id"].as_str().unwrap();
     click(&mut rig, &format!("manage:{id}"));
     choose(&mut rig, "gif-information");

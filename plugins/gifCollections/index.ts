@@ -545,7 +545,19 @@ function openCreateCollectionModal(gif?: GifEntry): void {
     editor = modal;
 }
 
-const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, navId, emojiId }) => {
+const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, navId, emojiId, gif, pickerOwner }) => {
+    if (gif && pickerOwner === "GifCollections") {
+        const match = /^gc-(\d+)-(\d+)$/.exec(gif.id);
+        if (!match || Number(match[1]) !== revision) return;
+        const item = visible[Number(match[2])];
+        if (!item?.gif) return;
+        children.push(itemMenu(item.collection, item.gif).map(({ id, label, danger, action }) => ({ id, label, danger, onClick: action })));
+        return;
+    }
+    const src = gif?.video ?? gif?.src ?? gif?.preview ?? gif?.url;
+    const picked = gif && src && validLink(src) && validLink(gif.url ?? src)
+        ? normalizeGif({ ...gif, id: undefined, src }) : null;
+    if (navId === "gif-picker" && !picked) return;
     if (navId === "image-context" && (!channelId || !messageId || emojiId)) return;
     const token = generation;
     const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
@@ -561,7 +573,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
             id: "copy-image-link",
             label: "Copy Image Link",
             async onClick(event) {
-                const gif = await extractGifFromEvent(event, attachmentId);
+                const gif = picked ?? await extractGifFromEvent(event, attachmentId);
                 if (!gif || token !== generation || !started) return;
                 copyToClipboard?.(gif.url);
                 showToast?.("Image link copied to clipboard", "success");
@@ -576,7 +588,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
                 id: col.name,
                 label: stripPrefix(col.name),
                 async onClick(event: Equicord.UiClickEvent) {
-                    const gif = await extractGifFromEvent(event, attachmentId);
+                    const gif = picked ?? await extractGifFromEvent(event, attachmentId);
                     if (token !== generation || !started) return;
                     const target = collections.find(c => c === col);
                     if (gif && target) addGifToTargetCollection(target, gif);
@@ -587,7 +599,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
                 id: "create-collection",
                 label: "Create Collection",
                 async onClick(event: Equicord.UiClickEvent) {
-                    const gif = await extractGifFromEvent(event, attachmentId);
+                    const gif = picked ?? await extractGifFromEvent(event, attachmentId);
                     if (gif && token === generation && started) openCreateCollectionModal(gif);
                 },
             },
@@ -650,7 +662,7 @@ function publish() {
             const src = validLink(link) ? link : undefined;
             return {
                 kind: "gif", id: "gc-" + revision + "-" + index,
-                width: gif?.width, height: gif?.height, favorite: !!gif && !!favorites?.[gif.url],
+                url: gif?.url, width: gif?.width, height: gif?.height, favorite: !!gif && !!favorites?.[gif.url],
                 folder: !gif, label: gif ? "GIF " + (index + 1) : stripPrefix(collection.name),
                 src: video ? undefined : src, video: video ? src : undefined,
                 thumbnail: (gif ?? collection.gifs.at(-1))?.thumbnail,
@@ -787,7 +799,10 @@ function manage(collection: GifCollection, selectedGif?: GifEntry, moveOnly = fa
 }
 
 function openItemMenu(collection: GifCollection, gif?: GifEntry, pointer?: Equicord.UiClickEvent["pointer"]) {
-    if (!pointer) return manage(collection, gif);
+    if (!pointer || !openContextMenu(pointer, "gif-collections-context", itemMenu(collection, gif))) manage(collection, gif);
+}
+
+function itemMenu(collection: GifCollection, gif?: GifEntry) {
     const token = generation;
     const valid = () => token === generation && collections.includes(collection) && (!gif || collection.gifs.includes(gif));
     const items: Equicord.UiMenuItem[] = [
@@ -848,7 +863,7 @@ function openItemMenu(collection: GifCollection, gif?: GifEntry, pointer?: Equic
             if (valid()) removeItem(collection, gif);
         },
     });
-    if (!openContextMenu(pointer, "gif-collections-context", items)) manage(collection, gif);
+    return items;
 }
 
 async function onPickerAction({ action, channelId, pointer }: Equicord.UiClickEvent) {

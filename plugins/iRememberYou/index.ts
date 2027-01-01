@@ -3,7 +3,7 @@ import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
-import { openUserProfile } from "@utils/native";
+import { openUserProfile, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 interface RememberedUser {
@@ -84,16 +84,10 @@ function rememberGuild(guild: Record<string, any>, users?: Map<string, Record<st
     }
 }
 
-function formatSeen(ts?: number): string {
-    if (!ts) return "";
-    try {
-        return new Date(ts).toISOString().slice(0, 10);
-    } catch {
-        return "";
-    }
-}
-
 function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode {
+    const date = new Date(u.extra?.updatedAt || NaN);
+    const seen = Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
+    const name = u.username ?? u.tag;
     return {
         type: "row",
         align: "center",
@@ -101,12 +95,12 @@ function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode
         children: [
             u.iconURL ? { type: "image", src: u.iconURL, size: 24, radius: 12 } : { type: "avatar", userId: u.id, name: u.username, size: 24 },
             { type: "user_mention", userId: u.id, name: u.tag },
-            { type: "text", text: (owner ? "(owner) " : "") + formatSeen(u.extra?.updatedAt), color: "muted" },
+            { type: "text", text: (owner ? "(owner) " : "") + seen, color: "muted" },
             ...(openUserProfile ? [{
                 type: "button" as const, id: `profile-${key}-${u.id}`, label: "View Profile", size: "small" as const, action: `profile:${u.id}`,
             }] : []),
             {
-                type: "button", id: `copy-${key}-${u.id}`, label: u.id, tooltip: "Copy User ID",
+                type: "button", id: `copy-${key}-${u.id}`, label: u.id, tooltip: seen ? `${name}, updated ${seen}` : name,
                 variant: "secondary", size: "small", action: `copy:${u.id}`,
             },
         ],
@@ -162,11 +156,9 @@ definePlugin({
             } else if (action.startsWith("profile:")) {
                 openUserProfile?.(action.slice(8));
             } else if (action.startsWith("copy:")) {
-                const id = action.slice(5);
-                copyToClipboard?.(id);
+                if (copyToClipboard?.(action.slice(5))) showToast?.("User ID copied", "success");
             } else if (action.startsWith("copyGuild:")) {
-                const id = action.slice(10);
-                copyToClipboard?.(id);
+                if (copyToClipboard?.(action.slice(10))) showToast?.("Server ID copied", "success");
             }
         },
     },

@@ -9645,6 +9645,16 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
         *VIEWED.lock().unwrap() = args[0].as_str().map(str::to_owned);
         Ok(Value::Bool(true))
     });
+    static COPIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    plugins::natives::register("copyToClipboard", |args| {
+        let id = args[0].as_str().unwrap();
+        COPIED.lock().unwrap().push(id.to_owned());
+        Ok(json!(id != "50"))
+    });
+    plugins::natives::register("showToast", |args| {
+        COPIED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(Value::Null)
+    });
     rig.builtin("IRememberYou");
     rig.pump();
     let ready = json!({
@@ -9689,6 +9699,16 @@ fn fix_images_quality_dearrow_translate_i_remember_you_and_voice_stats() {
     let action = rows[0]["children"][3]["action"].as_str().unwrap();
     rig.ui_action(plugin, key, action, None);
     assert_eq!(VIEWED.lock().unwrap().as_deref(), Some("20000000000000000"));
+    let copy = &rows[0]["children"][4];
+    let seen = rows[0]["children"][2]["text"].as_str().unwrap();
+    assert_eq!(copy["tooltip"], format!("alice, updated {seen}"));
+    rig.ui_action(plugin, key, copy["action"].as_str().unwrap(), None);
+    rig.ui_action(plugin, key, "copyGuild:51", None);
+    rig.ui_action(plugin, key, "copyGuild:50", None);
+    assert_eq!(
+        *COPIED.lock().unwrap(),
+        ["20000000000000000", "User ID copied", "51", "Server ID copied", "50"]
+    );
     rig.ui_action(plugin, key, "filter", Some("Dan"));
     let results = rig.render_ui(plugin, key).unwrap();
     let matches = &results["children"][1]["children"];

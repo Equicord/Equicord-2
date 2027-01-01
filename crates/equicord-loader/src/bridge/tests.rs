@@ -4523,6 +4523,68 @@ fn silenced_users_lose_their_mentions() {
 }
 
 #[test]
+fn incoming_call_actions_ignore_only_the_displayed_ring() {
+    use crate::api::gateway;
+    use crate::plugin_api::incoming_call::actions;
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    rig.builtin("IgnoreCalls");
+    rig.after("READY", r#"{"user":{"id":"5"}}"#);
+    let ring = |rig: &mut Rig, channel: &str, message: &str| {
+        let call = json!({"channel_id":channel,"message_id":message,"ringing":["5","6"],"ongoing_rings":["5","7"]});
+        assert!(matches!(
+            rig.before("CALL_CREATE", &call.to_string()),
+            Some(Verdict::Pass)
+        ));
+        actions(channel.parse().unwrap()).pop().unwrap()
+    };
+    let click = |rig: &mut Rig, entry: &crate::plugin_api::extensions::ExtensionEntry| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"incoming_call","owner":entry.owner,
+            "id":entry.id,"action":entry.meta["node"]["action"]})
+            .to_string(),
+        );
+        rig.pump();
+    };
+    let first = ring(&mut rig, "12", "101");
+    assert_eq!(first.meta["node"]["tooltip"], "Ignore");
+    assert_eq!(actions(101).len(), 1);
+    assert!(actions(123).is_empty());
+    let other = ring(&mut rig, "13", "102");
+    let current = ring(&mut rig, "12", "103");
+    assert!(actions(101).is_empty());
+    rig.before("CALL_UPDATE", r#"{"channel_id":"12","region":"us-west"}"#);
+    gateway::enable_local();
+    click(&mut rig, &first);
+    let stale = gateway::next_local_frame();
+    click(&mut rig, &current);
+    click(&mut rig, &current);
+    let frame = gateway::next_local_frame();
+    let extra = gateway::next_local_frame();
+    gateway::disable_local();
+    assert!(stale.is_none() && extra.is_none());
+    let event: Value = serde_json::from_slice(&frame.unwrap().bytes).unwrap();
+    assert_eq!(
+        event,
+        json!({"op":0,"s":null,"t":"CALL_UPDATE","d":{"channel_id":"12","message_id":"103","region":"us-west","ringing":["6"],"ongoing_rings":["7"]}})
+    );
+    assert!(actions(12).is_empty());
+    assert_eq!(actions(13)[0].id, other.id);
+    rig.after("CALL_DELETE", r#"{"channel_id":"13"}"#);
+    assert!(actions(13).is_empty());
+    ring(&mut rig, "12", "104");
+    rig.before("CALL_UPDATE", r#"{"channel_id":"12","ringing":[],"ongoing_rings":[]}"#);
+    assert!(actions(12).is_empty());
+    ring(&mut rig, "12", "105");
+    rig.after("READY", r#"{"user":{"id":"8"}}"#);
+    assert!(actions(12).is_empty());
+    rig.disable("IgnoreCalls");
+    assert!(rest.lock().unwrap().is_empty());
+}
+
+#[test]
 fn ignoring_one_call_only_stops_the_current_local_ring() {
     use crate::api::{gateway, state};
 

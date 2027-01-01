@@ -2223,7 +2223,19 @@ fn render_component(
                 return (node["multiline"] == true)
                     .then(|| g.text_area(holder, token, value, placeholder, component_input))
                     .flatten()
-                    .or_else(|| g.text_input(holder, token, value, placeholder, component_input))
+                    .or_else(|| {
+                        let label =
+                            interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
+                        g.labeled_text_input(holder, token, value, placeholder, label, component_input)
+                    })
+                    .inspect(|_| {
+                        if key == "$tab"
+                            && node["autoFocus"] == true
+                            && super::super::take_tab_focus(plugin, Gpui::active_render_view_id())
+                        {
+                            g.focus_text_input(token);
+                        }
+                    })
                     .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED));
             }
             let revealed = *REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()) == Some(token);

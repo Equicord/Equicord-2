@@ -22,7 +22,7 @@ definePlugin({
         return {
             type: "stack", gap: 6, children: [
                 { type: "heading", title: "Features" },
-                { type: "text", text: "Preview icons in different sizes and colors, then copy their names, paths or plugin code." },
+                { type: "text", text: "Preview, copy and save icons in different colors." },
                 { type: "heading", title: "Special thanks" },
                 { type: "text", text: "krystalskullofficial._.\ndavr1\nsuffocate" },
             ],
@@ -46,7 +46,7 @@ definePlugin({
             });
             return {
                 type: "stack", gap: 16, children: [
-                    { type: "input", id: "icon-search", placeholder: "Search " + icons.length + " icons...", value: search, action: "search" },
+                    { type: "input", id: "icon-search", label: "Search icons", autoFocus: true, placeholder: "Search " + icons.length + " icons...", value: search, action: "search" },
                     { type: "switch", id: "icon-source", label: "Search SVG source", value: bySource, action: "source" },
                     bySource && search && !source
                         ? { type: "text", text: "Icon sources are unavailable." }

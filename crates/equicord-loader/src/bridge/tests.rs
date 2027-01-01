@@ -2597,6 +2597,8 @@ fn icon_viewer_previews_and_copies_the_selected_icon() {
     );
     rig.ui_action("IconViewer", "$tab", "search", Some("plus clock"));
     let grid = rig.render_ui("IconViewer", "$tab").unwrap();
+    assert_eq!(grid["children"][0]["label"], "Search icons");
+    assert_eq!(grid["children"][0]["autoFocus"], true);
     assert_eq!(grid["children"][2]["icons"], json!(["icons/ClockPlus.svg"]));
     rig.ui_action("IconViewer", "$tab", "source", Some("true"));
     for (query, expected) in [

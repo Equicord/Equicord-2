@@ -1901,6 +1901,7 @@ declare const equicord: {
         thumbnail(bytes: Uint8Array, maxSide: number): Promise<Uint8Array>;
         text(width: number, text: string, options?: {
             font?: "sans-serif" | "serif" | "monospace";
+            fontData?: Uint8Array;
             size?: number;
             padding?: number;
             color?: number;

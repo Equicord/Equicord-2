@@ -11,7 +11,7 @@ const invoke = (name, ...args) => {
 };
 const encodeImageArgs = (op, args) => {
     if (op === "decode" || op === "video" || op === "thumbnail") return [toB64(args[0])];
-    if (op === "text") return [args[0]];
+    if (op === "text") return [{ ...args[0], fontData: args[0].fontData && toB64(args[0].fontData) }];
     if (op === "png") return [{ width: args[0].width, height: args[0].height, data: toB64(args[0].data) }];
     if (op === "gif") return args.map(f => ({ width: f.width, height: f.height, delay: f.delay, data: toB64(f.data) }));
     if (op === "canvas") {

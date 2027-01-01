@@ -62,6 +62,7 @@ pub enum Job {
         text: String,
         width: u32,
         font: usize,
+        font_data: Option<Vec<u8>>,
         px: f32,
         padding: u32,
         color: u32,
@@ -143,6 +144,10 @@ impl Job {
                     text,
                     width,
                     font,
+                    font_data: options
+                        .get::<_, Option<TypedArray<u8>>>("fontData")?
+                        .map(|data| copy(ctx, data, 4 << 20))
+                        .transpose()?,
                     px,
                     padding,
                     color: options.get("color")?,
@@ -403,36 +408,44 @@ impl Job {
                 text,
                 width,
                 font,
+                font_data,
                 px,
                 padding,
                 color,
                 background,
             } => {
-                #[cfg(windows)]
-                let path = std::path::PathBuf::from(std::env::var_os("WINDIR").ok_or("Missing Windows directory.")?)
-                    .join("Fonts")
-                    .join(["arial.ttf", "times.ttf", "cour.ttf"][font]);
-                #[cfg(target_os = "macos")]
-                let path = std::path::Path::new("/System/Library/Fonts/Supplemental")
-                    .join(["Arial.ttf", "Times New Roman.ttf", "Courier New.ttf"][font]);
-                #[cfg(target_os = "linux")]
-                let path = [
-                    "/usr/share/fonts/truetype/dejavu",
-                    "/usr/share/fonts/dejavu",
-                    "/usr/share/fonts/dejavu-sans-fonts",
-                ]
-                .iter()
-                .map(|dir| {
-                    std::path::Path::new(dir).join(["DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf"][font])
-                })
-                .find(|path| path.is_file())
-                .ok_or("DejaVu font unavailable.")?;
-                let mut data = Vec::new();
-                std::fs::File::open(path)
-                    .map_err(|_| "System font unavailable.")?
-                    .take(4 << 20)
-                    .read_to_end(&mut data)?;
-                let face = FontVec::try_from_vec(data)?;
+                let data = if let Some(data) = font_data {
+                    data
+                } else {
+                    #[cfg(windows)]
+                    let path =
+                        std::path::PathBuf::from(std::env::var_os("WINDIR").ok_or("Missing Windows directory.")?)
+                            .join("Fonts")
+                            .join(["arial.ttf", "times.ttf", "cour.ttf"][font]);
+                    #[cfg(target_os = "macos")]
+                    let path = std::path::Path::new("/System/Library/Fonts/Supplemental")
+                        .join(["Arial.ttf", "Times New Roman.ttf", "Courier New.ttf"][font]);
+                    #[cfg(target_os = "linux")]
+                    let path = [
+                        "/usr/share/fonts/truetype/dejavu",
+                        "/usr/share/fonts/dejavu",
+                        "/usr/share/fonts/dejavu-sans-fonts",
+                    ]
+                    .iter()
+                    .map(|dir| {
+                        std::path::Path::new(dir)
+                            .join(["DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf"][font])
+                    })
+                    .find(|path| path.is_file())
+                    .ok_or("DejaVu font unavailable.")?;
+                    let mut data = Vec::new();
+                    std::fs::File::open(path)
+                        .map_err(|_| "System font unavailable.")?
+                        .take(4 << 20)
+                        .read_to_end(&mut data)?;
+                    data
+                };
+                let face = FontVec::try_from_vec(data).map_err(|_| "Invalid font file.")?;
                 let font =
                     face.as_scaled(px * face.height_unscaled() / face.units_per_em().ok_or("Missing font metrics.")?);
                 let spacing = font.h_advance(font.glyph_id(' '));

@@ -1818,6 +1818,8 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
                     () => equicord.images.text(100, "x".repeat(2049)),
                     () => equicord.images.text(100, "x", { font: "../file" }),
                     () => equicord.images.text(100, "x", { size: 129 }),
+                    () => equicord.images.text(100, "x", { fontData: new Uint8Array(0) }),
+                    () => equicord.images.text(100, "x", { fontData: new Uint8Array(4194305) }),
                     () => equicord.images.text(20, "x", { padding: 10 }),
                     () => encodeGif([]),
                     () => encodeGif(Array(121).fill(frame)),
@@ -1827,6 +1829,7 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
                     () => equicord.images.decodeVideo(new Uint8Array(1), 0, 20),
                     () => decode(new Uint8Array(8388609)),
                     () => decode(new Uint8Array([1, 2, 3])),
+                    () => equicord.images.text(100, "x", { fontData: new Uint8Array([0]) }),
                 ]) {
                     try { await job(); } catch { failures++; }
                 }
@@ -1834,9 +1837,11 @@ fn image_jobs_reject_bad_input_before_allocating_a_canvas() {
         });
     "#,
     );
-    let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
-    rig.engine.handle(task);
-    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":15}"#));
+    for _ in 0..2 {
+        let task = rig.tasks.recv_timeout(Duration::from_secs(3)).unwrap();
+        rig.engine.handle(task);
+    }
+    assert!(matches!(rig.before("TEST", "{}"), Some(Verdict::Replace(json)) if json == r#"{"failures":18}"#));
 }
 
 #[test]

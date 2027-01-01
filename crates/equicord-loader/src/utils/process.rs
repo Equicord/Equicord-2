@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Seek};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) fn temporary_file() -> io::Result<File> {
@@ -28,35 +28,44 @@ pub(crate) fn run(command: &mut Command, input: File, seconds: u64) -> io::Resul
 
 pub(crate) fn run_until(
     command: &mut Command,
-    mut input: File,
+    input: File,
     seconds: u64,
     mut cancelled: impl FnMut() -> bool,
 ) -> io::Result<File> {
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    input.rewind()?;
     let mut output = temporary_file()?;
+    let child = spawn(command, input, output.try_clone()?.into())?;
+    wait_until(child, seconds, cancelled)?;
+    output.rewind()?;
+    Ok(output)
+}
+
+pub(crate) fn spawn(command: &mut Command, mut input: File, stdout: Stdio) -> io::Result<Child> {
+    input.rewind()?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
+    command
         .env_remove("LD_PRELOAD")
         .env_remove("DYLD_INSERT_LIBRARIES")
         .stdin(input)
-        .stdout(output.try_clone()?)
+        .stdout(stdout)
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+}
+
+pub(crate) fn wait_until(mut child: Child, seconds: u64, mut cancelled: impl FnMut() -> bool) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
                 return Err(io::Error::other(status.to_string()));
             }
-            output.rewind()?;
-            return Ok(output);
+            return Ok(());
         }
         let stopped = cancelled();
         if stopped || Instant::now() >= deadline {

@@ -1,7 +1,7 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::utils::process::{run_until, temporary_file};
+use crate::utils::process::{self, run_until, temporary_file};
 
 const MAX_AUDIO: u64 = 24 << 20;
 
@@ -296,18 +296,42 @@ fn transcribe(
     if request["translate"] == true {
         whisper.arg("-tr");
     }
-    let mut text = String::new();
     report("Transcribing...");
-    let result = run_until(&mut whisper, wav, 600, || cancelled.load(Ordering::Acquire));
+    let result = std::thread::scope(|scope| {
+        let mut child = process::spawn(&mut whisper, wav, Stdio::piped()).map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take().ok_or("Missing Whisper output")?;
+        let worker = scope.spawn(move || process::wait_until(child, 600, || cancelled.load(Ordering::Acquire)));
+        let text = read_transcript(stdout, |partial| {
+            if !cancelled.load(Ordering::Acquire)
+                && let Some(id) = request["id"].as_str()
+            {
+                crate::bridge::dispatch_event("equicord:voice-transcript", json!({"id":id,"partial":partial}));
+            }
+        });
+        let status = worker.join().map_err(|_| "Whisper stopped unexpectedly")?;
+        let text = text?;
+        status.map_err(|_| "Whisper failed. Check the model and language settings")?;
+        Ok(text)
+    });
     let _ = std::fs::remove_file(work.join("transcript.txt"));
     let _ = std::fs::remove_dir(work);
     result
-        .map_err(|_| "Whisper failed. Check the model and language settings")?
-        .take(65537)
-        .read_to_string(&mut text)
-        .map_err(|_| "Could not read the Whisper transcript")?;
-    if text.len() > 65536 {
-        return Err("Whisper transcript exceeds 64 KB".into());
+}
+
+fn read_transcript(output: impl Read, mut progress: impl FnMut(&str)) -> Result<String, String> {
+    let mut reader = BufReader::new(output.take(65537));
+    let mut text = String::new();
+    while reader
+        .read_line(&mut text)
+        .map_err(|_| "Could not read the Whisper transcript")?
+        != 0
+    {
+        if text.len() > 65536 {
+            return Err("Whisper transcript exceeds 64 KB".into());
+        }
+        if reader.buffer().is_empty() && !text.trim().is_empty() {
+            progress(text.trim());
+        }
     }
     if text.trim().is_empty() {
         return Err("Whisper did not detect speech".into());
@@ -438,6 +462,19 @@ mod tests {
         assert_eq!(model(&request).unwrap().file, "ggml-large-v3-turbo.bin");
         request["model"] = json!("../base");
         assert!(model(&request).is_err());
+    }
+
+    #[test]
+    fn partial_transcripts_keep_complete_lines_and_the_output_limit() {
+        let mut updates = Vec::new();
+        let first = "First sentence.\r\n";
+        let second = "Second sentence.\n";
+        let stream = first.as_bytes().chain(second.as_bytes());
+        let text = read_transcript(stream, |s| updates.push(s.to_owned())).unwrap();
+        assert_eq!(updates, [first.trim(), text.as_str()]);
+        assert_eq!(text, "First sentence.\r\nSecond sentence.");
+        assert!(read_transcript(std::io::repeat(b'x'), |_| panic!()).is_err());
+        assert!(read_transcript(&b"\n "[..], |_| panic!()).is_err());
     }
 
     #[test]

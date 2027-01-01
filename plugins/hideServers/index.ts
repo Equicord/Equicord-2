@@ -65,10 +65,9 @@ function updateServerList() {
     if (!active) return;
     const hidden = new Set(hiddenGuildOnlyIds(loadHidden()));
     const badge = hidden.size;
-    if (selectedGuild) hidden.delete(selectedGuild);
     if (hidden.size) {
         for (const folder of getGuildFolders()) {
-            if (folder.guildIds.every(id => hidden.has(id))) hidden.add("folder-" + folder.id);
+            if (folder.guildIds.every(id => id !== selectedGuild && hidden.has(id))) hidden.add("folder-" + folder.id);
         }
     }
     for (const [id, remove] of hiddenTiles) {
@@ -80,7 +79,7 @@ function updateServerList() {
         if (hiddenTiles.has(id)) continue;
         const remove = id.startsWith("folder-")
             ? addServerListElement("hide-" + id, { position: "folder", hideFolder: true }, id.slice(7))
-            : addServerListElement("hide-server-" + id, { position: "guild", hideGuild: true }, id);
+            : addServerListElement("hide-server-" + id, { position: "guild", hideGuild: true, selected: id === selectedGuild }, id);
         hiddenTiles.set(id, remove);
     }
     const meta = {
@@ -255,6 +254,9 @@ definePlugin({
         USER_SETTINGS_PROTO_UPDATE: updateServerList,
         "equicord:channel-select"({ guildId }) {
             if (guildId === selectedGuild) return;
+            for (const id of [selectedGuild, guildId]) {
+                if (id && hiddenTiles.has(id)) updateServerListElement("hide-server-" + id, { selected: id === guildId }, id);
+            }
             selectedGuild = guildId;
             updateServerList();
         },

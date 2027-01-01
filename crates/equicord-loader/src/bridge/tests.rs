@@ -10694,6 +10694,19 @@ fn friend_tags_searches_friends_and_dms_in_the_frequent_switcher() {
 #[test]
 fn frequent_quick_switcher_ranks_synced_visits_and_keeps_the_active_filter() {
     let mut rig = Rig::new();
+    rig.builtin("HideServers");
+    for guild in ["30", "40"] {
+        let menu = json!({"navId":"guild-context","navIds":["guild-context"],"guildId":guild,
+            "children":[[{"id":"privacy","native":true}]]});
+        rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            "HideServers",
+            "vc-hide-server",
+            json!({"target":"guild-context","guildId":guild}),
+        );
+    }
+    rig.after("equicord:channel-select", r#"{"guildId":"40"}"#);
     let plugin = "FrequentQuickSwitcher";
     let (_, code) = BUILTIN
         .iter()
@@ -10711,11 +10724,12 @@ fn frequent_quick_switcher_ranks_synced_visits_and_keeps_the_active_filter() {
             stores: {...equicord.stores,
                 channel: id => id === "missing" ? undefined : id === "dm"
                     ? {id, type:1, recipient_ids:["1"]}
-                    : {name:id.startsWith("other") ? "test" : "Test " + id},
+                    : {name:id.startsWith("other") ? "test" : "Test " + id, guild_id:id === "hidden" ? "30" : id === "current" ? "40" : "50"},
                 user: id => id === "1" ? {global_name:"Nobody", username:"testuser"} : undefined,
                 frecency: () => undefined,
                 loadFrecency: async () => ({guildAndChannelFrecency:{guildAndChannels:{
                     "100000000000000001":{totalUses:1}, "100000000000000003":{totalUses:40},
+                    hidden:{totalUses:99}, current:{totalUses:95},
                     missing:{totalUses:90}, dm:{totalUses:4}, z:{totalUses:1}, a:{totalUses:1}, zero:{totalUses:0},
                     ...Object.fromEntries(Array.from({length:21}, (_,i) => ["other" + i, {totalUses:50}]))
                 }}})

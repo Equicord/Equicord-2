@@ -1280,7 +1280,9 @@ pub(crate) fn hide_tile(tile: &mut [u64; 4]) {
 
 pub(crate) fn guild_entry(id: u64) -> Option<super::extensions::ExtensionEntry> {
     let [entries] = super::extensions::visible_matching([SLOT], |entry| {
-        entry.meta["position"] == "guild" && entry.target.parse::<u64>() == Ok(id)
+        entry.meta["position"] == "guild"
+            && entry.target.parse::<u64>() == Ok(id)
+            && !(entry.meta["hideGuild"] == true && entry.meta["selected"] == true)
     });
     entries.into_iter().min_by_key(|entry| entry.meta["hideGuild"] != true)
 }

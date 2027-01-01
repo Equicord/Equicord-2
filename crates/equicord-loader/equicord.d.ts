@@ -1171,6 +1171,7 @@ declare namespace Equicord {
     }
 
     interface UiExtensionEntry {
+        readonly hidden: boolean;
         readonly slot: string;
         readonly target: string;
         readonly id: string;

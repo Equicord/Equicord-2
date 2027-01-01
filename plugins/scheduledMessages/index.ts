@@ -7,7 +7,7 @@ import * as Storage from "@api/Storage";
 import { ChannelStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { confirmAction, openModal, showAlert } from "@utils/modal";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { DISCORD_EPOCH } from "../shared/snowflake";
@@ -31,6 +31,7 @@ const STORAGE_KEY = "scheduledQueue";
 let running = false;
 let timerId: number | null = null;
 let isProcessing = false;
+let refreshScheduled: (() => void) | undefined;
 let scheduleMode = false;
 const phantomMessageMap = new Map<string, { scheduledTime: number; itemId: string; channelId: string; }>();
 const pendingRecreations = new Map<string, number>();
@@ -284,8 +285,9 @@ async function checkDueMessages(): Promise<void> {
 
         for (const item of due) {
             if (!running) break;
-            if (inFlightIds.has(item.id)) continue;
+            if (inFlightIds.has(item.id) || !loadQueue().some(current => current.id === item.id)) continue;
             inFlightIds.add(item.id);
+            refreshScheduled?.();
             let sent = false;
             try {
                 sent = await sendItem(item);
@@ -299,6 +301,7 @@ async function checkDueMessages(): Promise<void> {
                 sentTimestamps.set(item.channelId, recent);
                 saveQueue(loadQueue().filter(m => m.id !== item.id));
             }
+            refreshScheduled?.();
         }
     } finally {
         isProcessing = false;
@@ -316,27 +319,81 @@ function restartScheduler(): void {
 }
 
 function openViewScheduledModal(): void {
-    const queue = loadQueue();
-    if (!queue.length) {
-        showAlert(
-            "Scheduled Messages",
-            "No scheduled messages pending.",
-        );
-        return;
+    let pending: Set<string> | undefined;
+
+    function view() {
+        const queue = loadQueue();
+        const body: Equicord.UiNode = queue.length ? {
+            type: "scroll", id: "scheduled-list", maxHeight: 480, gap: 12,
+            children: queue.map(item => ({
+                type: "row", align: "center", gap: 8, children: [
+                    {
+                        type: "stack", flexGrow: 1, minWidth: 0, gap: 2,
+                        children: [
+                            { type: "text", text: getChannelLabel(item.channelId), weight: 600 },
+                            { type: "text", text: safeFormatDateTime(item.sendAt) + formatRemaining(item.sendAt), size: 12, color: "muted" },
+                            { type: "text", text: item.content.length > 200 ? item.content.slice(0, 200) + "..." : item.content },
+                        ],
+                    },
+                    {
+                        type: "button", id: "delete-" + item.id, action: "delete:" + item.id, label: "Delete",
+                        size: "small", variant: "danger", disabled: inFlightIds.has(item.id),
+                    },
+                ],
+            })),
+        } : { type: "text", text: "No scheduled messages pending." };
+        const footer: Equicord.CustomModalFooterButton[] = [];
+        if (queue.some(item => !inFlightIds.has(item.id))) footer.push({ label: "Clear All", variant: "danger", action: "clear" });
+        footer.push({ label: "Close", variant: "secondary", action: "close" });
+        return { title: `Scheduled Messages (${queue.length})`, body, footer };
     }
-    const lines = queue.map(item =>
-        `• [${item.id}] ${getChannelLabel(item.channelId)} @ ${safeFormatDateTime(item.sendAt)}${formatRemaining(item.sendAt)}\n  ${item.content.slice(0, 120)}`,
-    );
-    confirmAction({
-        title: `Scheduled Messages (${queue.length})`,
-        body: lines.join("\n\n"),
-        confirmText: "Clear All",
-        onConfirm() {
-            cleanupAllPhantomMessages();
-            saveQueue([]);
-            showToast?.("Cleared all scheduled messages.", "info");
+
+    function refresh() {
+        if (!pending) modal.update(view());
+    }
+
+    const modal = openModal({
+        ...view(),
+        onClose() {
+            if (refreshScheduled === refresh) refreshScheduled = undefined;
+        },
+        onAction(action) {
+            if (!running || refreshScheduled !== refresh) return;
+            if (action === "close") {
+                refreshScheduled = undefined;
+                modal.close();
+                return;
+            }
+            const queue = loadQueue();
+            if (pending) {
+                if (action === "confirm") {
+                    const remove = pending;
+                    saveQueue(queue.filter(item => !remove.has(item.id) || inFlightIds.has(item.id)));
+                    for (const id of remove) if (!inFlightIds.has(id)) removePhantomMessage(id);
+                } else if (action !== "cancel") return;
+                pending = undefined;
+            } else if (action === "clear") {
+                pending = new Set(queue.filter(item => !inFlightIds.has(item.id)).map(item => item.id));
+                modal.update({
+                    title: "Clear scheduled messages?",
+                    body: { type: "text", text: `Delete all pending messages (${pending.size})?` },
+                    footer: [
+                        { label: "Cancel", variant: "secondary", action: "cancel" },
+                        { label: "Clear All", variant: "danger", action: "confirm" },
+                    ],
+                });
+                return;
+            } else if (action.startsWith("delete:")) {
+                const id = action.slice(7);
+                if (inFlightIds.has(id) || !queue.some(item => item.id === id)) return;
+                saveQueue(queue.filter(item => item.id !== id));
+                removePhantomMessage(id);
+                showToast?.("Scheduled message removed.", "success");
+            } else return;
+            refresh();
         },
     });
+    refreshScheduled = modal.native ? refresh : undefined;
 }
 
 function updateChatButton() {
@@ -528,6 +585,7 @@ definePlugin({
             timerId = null;
         }
         scheduleMode = false;
+        refreshScheduled = undefined;
         sentTimestamps.clear();
         inFlightIds.clear();
         cleanupAllPhantomMessages();

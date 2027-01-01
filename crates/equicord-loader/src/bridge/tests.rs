@@ -8835,6 +8835,77 @@ fn command_plugins_google_that_friend_invites_custom_commands_more_commands_and_
 }
 
 #[test]
+fn scheduled_messages_delete_one_pending_item_while_another_is_sending() {
+    let mut rig = Rig::new();
+    let plugin = "ScheduledMessages";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ScheduledMessages\n"))
+        .unwrap();
+    settings_model::set("plugins.ScheduledMessages.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        equicord.storage.set("scheduledQueue",[
+            {id:"first",channelId:"55",content:"sending",sendAt:1},
+            {id:"second",channelId:"55",content:"x".repeat(202),sendAt:2},
+            {id:"later",channelId:"56",content:"keep",sendAt:4102444800000}
+        ]);
+        let active;
+        equicord.gateway.on("test:queue",({action})=>active?.onAction(action));
+        ((equicord) => {
+    "#,
+            code,
+            r#"
+        })({...equicord,
+            stores:{...equicord.stores,me:()=>null,channel:id=>id==="55"
+                ? {id,name:"chat",type:0}
+                : {id,type:1,recipients:[{id:"10",username:"Ada"}]}},
+            RestAPI:{...equicord.RestAPI,post:({body})=>new Promise(resolve=>{
+                equicord.storage.set("posted",[...(equicord.storage.get("posted")??[]),body.content]);
+                equicord.gateway.on("test:sent",()=>resolve({body:{id:"123"}}));
+            })},
+            native:{...equicord.native,showToast(){}},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,confirm(){},open(opts){
+                active=opts;
+                equicord.storage.set("view",opts.body);
+                return {native:true,update:next=>equicord.storage.set("view",next.body),close(){active=null;}};
+            }}}
+        });
+    "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    rig.after(
+        "equicord:extension-context",
+        r#"{"slot":"chat_button","owner":"ScheduledMessages","id":"scheduled-messages-toggle","channelId":"55"}"#,
+    );
+    let view = rig.storage(plugin)["view"].to_string();
+    assert!(view.contains("#chat") && view.contains("Ada") && view.contains("delete:second"));
+    assert!(view.contains(&format!("{}...", "x".repeat(200))));
+    for action in ["delete:first", "delete:unknown", "delete:second", "delete:second"] {
+        rig.after("test:queue", &json!({"action":action}).to_string());
+    }
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["scheduledQueue"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["scheduledQueue"][0]["id"], "first");
+    assert!(!saved["view"].to_string().contains("delete:second"));
+    rig.after("test:sent", "{}");
+    rig.pump();
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["posted"], json!(["sending"]));
+    assert_eq!(saved["scheduledQueue"][0]["id"], "later");
+    rig.after("test:queue", r#"{"action":"clear"}"#);
+    rig.after("test:queue", r#"{"action":"cancel"}"#);
+    assert_eq!(rig.storage(plugin)["scheduledQueue"][0]["id"], "later");
+    rig.after("test:queue", r#"{"action":"clear"}"#);
+    rig.after("test:queue", r#"{"action":"confirm"}"#);
+    assert_eq!(rig.storage(plugin)["scheduledQueue"], json!([]));
+}
+
+#[test]
 fn scheduled_messages_keep_phantom_reactions_local() {
     use crate::api::gateway;
     let mut rig = Rig::new();

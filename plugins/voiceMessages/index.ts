@@ -32,7 +32,7 @@ function canSend(channelId?: string) {
 let generation = 0;
 
 let removeMenu: (() => void) | null = null;
-let activePreviewModal: Equicord.CustomModalHandle | null = null;
+let closePreview: (() => void) | undefined;
 
 definePlugin({
     name: "VoiceMessages",
@@ -56,8 +56,7 @@ definePlugin({
                 const channelId = event.channelId;
                 const userId = UserStore.getCurrentUser()?.id;
                 if (!channelId || !userId || !canSend(channelId)) return;
-                activePreviewModal?.close();
-                activePreviewModal = null;
+                closePreview?.();
                 const token = ++generation;
                 const current = () => generation === token && SelectedChannelStore.getChannelId() === channelId
                     && UserStore.getCurrentUser()?.id === userId;
@@ -69,6 +68,14 @@ definePlugin({
                     clearInterval(timer);
                     timer = undefined;
                     revision++;
+                }
+                function dispose() {
+                    stopTimer();
+                    preview?.delete();
+                    preview = undefined;
+                    if (token !== generation) return;
+                    generation++;
+                    closePreview = undefined;
                 }
                 let busy = false;
                 function refresh() {
@@ -273,7 +280,7 @@ definePlugin({
                             if (!sent.ok) throw new Error();
                             if (!current()) return;
                             if (silent && toggle.autoDisable !== false) toggle.silent = false;
-                            modal.close();
+                            closePreview?.();
                             if (reply) {
                                 try {
                                     voiceMessageReply?.(channelId, userId, reply);
@@ -288,23 +295,19 @@ definePlugin({
                             refresh();
                         }
                     },
-                    onClose() {
-                        stopTimer();
-                        preview?.delete();
-                        if (token !== generation) return;
-                        generation++;
-                        activePreviewModal = null;
-                    },
+                    onClose: dispose,
                 });
-                if (modal.native) activePreviewModal = modal;
+                if (modal.native) closePreview = () => {
+                    dispose();
+                    modal.close();
+                };
             },
         });
     },
 
     stop() {
+        closePreview?.();
         generation++;
-        activePreviewModal?.close();
-        activePreviewModal = null;
         removeMenu?.();
         removeMenu = null;
     },

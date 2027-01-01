@@ -11509,7 +11509,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                 bytes.set(new TextEncoder().encode("OggS"),47);
                 bytes[52]=4; bytes[73]=1; bytes[74]=step===1?10:1;
                 view.setUint32(53,72312,true);
-                if (step===4) return [{
+                if (step===4 || step===10) return [{
                     name:"sample.wav",bytes:new Uint8Array(15),audio:options.audio && {duration:2.75,waveform:"AH7/AA=="},
                     preview:callbacks=>Object.create(equicord.audio.createAudioPlayer("blob:preview",callbacks,"UklGRg=="),{
                         time:{get:()=>Promise.resolve(0.75)}
@@ -11537,6 +11537,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                     if(step===3) await options.onAction("drop","91");
                     else await options.onAction("choose");
                     if(step===2) channel="45";
+                    if(step===10) return options.onAction("preview");
                     if(step===4) {
                         await options.onAction("preview");
                         await tick?.();
@@ -11549,8 +11550,9 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                     }
                     await options.onAction("send");
                     if (step===5) await options.onAction("send");
+                    if (step===9) available=true;
                 });
-                return {native:true,update:next=>{if(next.body)store.set("view",next.body);},close:options.onClose};
+                return {native:true,update:next=>{if(next.body)store.set("view",next.body);},close(){store.set("closed",step);}};
             }}}
         };
     })(),async(url,options)=>{
@@ -11676,6 +11678,18 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             Some(json!(!matches!(step, 5 | 8)))
         );
     }
+    for _ in 0..2 {
+        rig.click(
+            "context_menu",
+            plugin,
+            "vc-send-vmsg",
+            json!({"target":"channel-attach","channelId":"44"}),
+        );
+    }
+    assert_eq!(
+        take_ops().into_iter().map(|(_, _, op)| op).collect::<Vec<_>>(),
+        [Op::Preview("UklGRg==".into()), Op::Play { looping: false }, Op::Delete]
+    );
     settings_model::remove("plugins.SilentMessageToggle.enabled");
     settings_model::remove("plugins.SilentMessageToggle.silent");
     settings_model::remove("plugins.SilentMessageToggle.autoDisable");

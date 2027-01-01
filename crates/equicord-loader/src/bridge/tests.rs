@@ -2882,7 +2882,9 @@ fn settings_tabs_follow_plugin_lifetimes_and_route_actions() {
     rig.ui_action("IconViewer", "$tab", "search", Some("Clock"));
     let icons = rig.render_ui("IconViewer", "$tab").unwrap();
     assert_eq!(icons["children"][0]["value"], "Clock");
-    assert_eq!(icons["children"][1]["type"], "icon_grid");
+    assert_eq!(icons["children"][1]["id"], "icon-source");
+    assert_eq!(icons["children"][1]["value"], false);
+    assert_eq!(icons["children"][2]["type"], "icon_grid");
     let themes = rig.render_ui("ThemeLibrary", "$tab").unwrap();
     assert_eq!(themes["children"][1]["type"], "card");
     rig.engine.handle(Task::Settled {

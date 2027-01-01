@@ -201,7 +201,9 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
             { type: "row", gap: 6, children: author },
             messageMarkdown(text, guildId, entry.mentions, size),
         ];
-        for (const src of entry.images) children.push({ type: "image", src, width: compact ? 180 : 300 });
+        for (const src of entry.images) {
+            children.push({ type: "image", src, width: compact ? 180 : 300, animated: /\.gif(?:[?#]|$)/i.test(src) });
+        }
         const action = path + key;
         if (!compact && ancestors.length < 3 && entry.authorId) {
             children.push(...renderLinks(entry.content, entry.authorId, [...ancestors, id], action + "/"));

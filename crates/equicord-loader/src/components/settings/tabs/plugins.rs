@@ -1475,6 +1475,15 @@ fn extension_text_color(color: Option<&str>) -> [f32; 4] {
     }
 }
 
+fn image_animation(next: NextPlace, node: &Value, asset: &str) -> Option<u64> {
+    if node["animated"] != true {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    (next()?, asset).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 fn extension_tooltip(g: &Gpui, next: NextPlace, node: &Value, content: Div) -> Div {
     let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty()) else {
         return content;
@@ -1726,7 +1735,10 @@ fn render_extension_tree(
             };
             let width = node["width"].as_f64().unwrap_or(240.0).clamp(1.0, 480.0) as f32;
             let width = width.min(240.0 / ratio);
-            g.wide_image(asset, width, width * ratio)
+            match image_animation(next, node, asset) {
+                Some(key) => g.animated_cover(asset, width, width * ratio, 0.0, key),
+                None => g.wide_image(asset, width, width * ratio),
+            }
         }
         "image"
             if slot == "chat_panel"
@@ -1867,7 +1879,11 @@ fn render_extension_tree(
             if let Some(height) = node["height"].as_f64() {
                 return g.animated_cover_fill_width(asset, height as f32, radius, 0);
             }
-            g.rounded_image_with_radius(asset, size, radius)
+            let image = match image_animation(next, node, asset) {
+                Some(key) => g.animated_cover_image(asset, size, radius, key),
+                None => g.rounded_image_with_radius(asset, size, radius),
+            };
+            extension_tooltip(g, next, node, image)
         }
         "avatar" => crate::components::plugin_modal::render_avatar(g, node, None),
         "user_mention" => {
@@ -3234,6 +3250,19 @@ mod tests {
             assert_eq!(token, format!("profile_tab\x1fGroups\x1flist\x1f{index}"));
         }
         assert_eq!(next(), Some("profile_tab\x1fGroups\x1flist\x1f0"));
+    }
+
+    #[test]
+    fn animated_images_keep_distinct_places_across_renders() {
+        let animated = serde_json::json!({"animated":true});
+        let places = || super::entry_places("message_accessory", "Links", "1");
+        let next = places();
+        assert_eq!(super::image_animation(&next, &serde_json::json!({}), "still"), None);
+        let first = super::image_animation(&next, &animated, "wave").unwrap();
+        assert_ne!(Some(first), super::image_animation(&next, &animated, "wave"));
+        assert_eq!(Some(first), super::image_animation(&places(), &animated, "wave"));
+        assert_ne!(Some(first), super::image_animation(&places(), &animated, "other"));
+        assert_eq!(super::image_animation(&|| None, &animated, "wave"), None);
     }
 
     #[test]

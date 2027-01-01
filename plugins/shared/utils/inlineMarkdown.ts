@@ -52,7 +52,7 @@ export function inlineMarkdown(content: string, { guildId, roles, mentions, size
             width += text.length * 8;
         } else if (emojiId) {
             nodes.push({
-                type: "image", size: 18, tooltip: `:${name}:`, animated: !!animated,
+                type: "image", size: 18, radius: 0, tooltip: `:${name}:`, animated: !!animated,
                 src: `https://cdn.discordapp.com/emojis/${emojiId}.${animated ? "gif" : "png"}?size=32`,
             });
             width += 18;

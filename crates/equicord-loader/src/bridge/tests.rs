@@ -12109,6 +12109,8 @@ fn linked_previews_format_the_linked_messages_mentions_code_and_timestamps() {
     assert_eq!(spans[2]["type"], "user_mention");
     assert_eq!(spans[2]["name"], "Bob");
     assert_eq!(spans[4]["src"], "https://cdn.discordapp.com/emojis/123.gif?size=32");
+    assert_eq!(spans[4]["animated"], true);
+    assert_eq!(spans[4]["radius"], 0);
     assert_eq!(spans[6]["type"], "code");
     assert_eq!(spans[6]["text"], "<@7>");
     assert_eq!(spans[7]["type"], "markdown");
@@ -12329,6 +12331,8 @@ fn linked_previews_share_requests_and_respect_source_edits() {
         );
         assert_eq!(images[2]["src"], "https://media.discordapp.net/third.jpg");
         assert_eq!(images[3]["src"], "https://media.discordapp.net/fourth.gif");
+        assert_eq!(images[3]["animated"], true);
+        assert_ne!(images[0]["animated"], true);
         assert!(images.iter().all(|image| image["width"] == 300));
     }
     assert!(render(102).is_none());

@@ -23544,6 +23544,13 @@ fn export_messages_reads_all_contact_groups_when_enabled_after_ready() {
         .concat(),
     );
     rig.pump();
+    let entries = crate::plugin_api::extensions::visible_for_slot("header_bar");
+    let button = entries
+        .iter()
+        .find(|entry| entry.owner == plugin && entry.id == "export-contacts")
+        .unwrap();
+    assert_eq!(button.meta["location"], "friendstoolbar");
+    assert_eq!(button.meta["label"], "Export");
     rig.click("header_bar", plugin, "export-contacts", json!({}));
     assert_eq!(
         rig.storage(plugin)["contacts"],

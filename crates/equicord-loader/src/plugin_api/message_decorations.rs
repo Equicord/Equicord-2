@@ -39,7 +39,6 @@ mod native_accessories;
 #[path = "message_header.rs"]
 mod header;
 
-pub(crate) use native_accessories::runtime::append_icon;
 #[cfg(any(
     all(target_arch = "x86_64", any(windows, target_os = "linux")),
     all(target_os = "macos", target_arch = "aarch64")
@@ -50,6 +49,7 @@ pub(crate) use native_accessories::runtime::profile_tabs_box;
 pub(crate) use native_accessories::runtime::typing_bar_box;
 #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use native_accessories::runtime::{append_file_copy, hosts_views};
+pub(crate) use native_accessories::runtime::{append_friends_toolbar, append_icon};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use native_accessories::runtime::{gif_folder_node, prepend_gif_collections};
 

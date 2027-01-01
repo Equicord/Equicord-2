@@ -1207,7 +1207,7 @@ declare namespace Equicord {
         /** Context-menu danger styling shorthand (equivalent to color: "danger"). */
         danger?: boolean;
         /** headerBar: the title bar ("headerbar", the default) or the channel toolbar ("channeltoolbar"). */
-        location?: "headerbar" | "channeltoolbar" | "roles";
+        location?: "headerbar" | "channeltoolbar" | "friendstoolbar" | "roles";
         /** chatBox: only the main chat ("main"), the main chat and the thread sidebar ("any"), or the box a message is edited in ("edit"), where clicks carry channelId and messageId. Every composer when unset. */
         chat?: "main" | "any" | "edit";
         /** chatBox: with chat "edit", only while one of these messages is edited. */

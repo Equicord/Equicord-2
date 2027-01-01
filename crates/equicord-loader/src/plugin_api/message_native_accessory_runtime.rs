@@ -120,6 +120,7 @@ enum HostedContent {
     Accessory(AccessoryView),
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     ProfileTabs(crate::plugin_api::profile_sections::tabs::Panel),
+    FriendsToolbar,
     Decorations(HeaderDecorations),
     TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
     Icon(&'static str, f32, [f32; 4]),
@@ -222,6 +223,12 @@ unsafe extern "C-unwind" fn eq_accessory_render(
     let g = Gpui;
     let state = match state {
         HostedContent::Accessory(state) => state,
+        HostedContent::FriendsToolbar => {
+            use crate::plugin_api::header_bar::{self, registry::Placement};
+            let row = header_bar::render(&g, Placement::FriendsToolbar, || g.flex(g.div()));
+            g.into_any(row.unwrap_or_else(|| g.div()), out.cast());
+            return out;
+        }
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         HostedContent::ProfileTabs(panel) => {
             if let Ok(node) = std::panic::catch_unwind(|| panel.render()) {
@@ -442,6 +449,21 @@ pub(crate) fn prepend_gif_collections(stock: usize) -> usize {
 
 pub(crate) fn hosts_views() -> bool {
     TARGETS.get().is_some()
+}
+
+pub(crate) extern "C-unwind" fn append_friends_toolbar(parent: usize, toolbar: usize) -> usize {
+    use crate::plugin_api::header_bar::{self, registry::Placement};
+
+    let append = header_bar::FRIENDS_APPEND.get().unwrap();
+    let visible = extensions::visible_for_slot("header_bar")
+        .iter()
+        .any(|entry| header_bar::placement_of(entry) == Placement::FriendsToolbar && entry.meta["visible"] != false);
+    let toolbar = if visible {
+        append_view(toolbar, HostedContent::FriendsToolbar)
+    } else {
+        toolbar
+    };
+    append(parent, toolbar)
 }
 
 pub(crate) fn append_popover_buttons(node: usize, entries: Vec<ExtensionEntry>, row: RowIds) -> usize {

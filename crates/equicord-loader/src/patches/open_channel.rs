@@ -128,7 +128,7 @@ fn locate(image: &Image) -> Result<Found, String> {
     })
 }
 
-fn locate_update(image: &Image) -> Result<usize, String> {
+pub(crate) fn locate_update(image: &Image) -> Result<usize, String> {
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
     for site in image
         .find(WORKSPACE.as_bytes())

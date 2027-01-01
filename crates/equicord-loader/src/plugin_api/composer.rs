@@ -760,6 +760,30 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
     Ok(Value::Null)
 }
 
+fn editor_update(image: &Image, editor: usize, update: usize) -> bool {
+    use flow::Value;
+
+    if crate::utils::arguments::forwards(image, update, 6).is_err() {
+        return false;
+    }
+    functions_referencing(image, EDITOR_TYPE.as_bytes()).into_iter().any(|start| {
+        let Some((_, end)) = image.function_bounds(start) else { return false };
+        flow::walk(image, start, end, |ins, state| {
+            if matches!(ins.op, Op::Call(Target::Direct(at)) if at == update)
+                && matches!(state.argument(1), Value::Offset { from: Holder::Argument(_), offset } if offset == editor as i64)
+                && let Value::Address(name) = state.argument(2)
+                && image.read(name, EDITOR_TYPE.len()) == Some(EDITOR_TYPE.as_bytes())
+                && state.argument(3) == Value::Constant(EDITOR_TYPE.len() as u64)
+                && matches!(state.argument(4), Value::Stack(_))
+                && matches!(state.argument(5), Value::Address(_))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }).is_some()
+    })
+}
+
 pub fn install(image: &Image) -> String {
     natives::register("getDraft", |args| {
         let channel: u64 = args[0]
@@ -777,26 +801,28 @@ pub fn install(image: &Image) -> String {
             })
             .collect())
     });
-    if image.arm64 {
+    let fields = if image.arm64 {
         let Some(fields) = FIELDS.get() else {
             return "composer: saved drafts only, chat input unavailable".to_owned();
         };
-        return match locate_edits(image, fields.text) {
-            Ok(edits) if edits.paste_plain => {
-                EDITS.get_or_init(|| edits);
-                "composer: live and saved drafts, plain link paste".to_owned()
-            }
-            Ok(_) => "composer: live and saved drafts, paste does not call replace".to_owned(),
-            Err(error) => format!("composer: live and saved drafts, {error}"),
-        };
-    }
-    let fields = match locate(image) {
-        Ok(fields) => FIELDS.get_or_init(|| fields),
-        Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+        fields
+    } else {
+        match locate(image) {
+            Ok(fields) => FIELDS.get_or_init(|| fields),
+            Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+        }
     };
     let edits = match (locate_edits(image, fields.text), open_channel::update_entity()) {
-        (Ok(edits), Some(_)) => {
+        (Ok(edits), _) if image.arm64 && !edits.paste_plain => "paste does not call replace".to_owned(),
+        (Ok(_), None) if !image.arm64 => "no edits, update_entity was not found".to_owned(),
+        (Ok(edits), update) => {
             let edits = EDITS.get_or_init(|| edits);
+            let Some(update) = update else {
+                return "composer: live and saved drafts, update_entity unavailable".to_owned();
+            };
+            if image.arm64 && !editor_update(image, fields.editor, update) {
+                return "composer: live and saved drafts, editor update not found".to_owned();
+            }
             natives::register("insertText", |args| edit(args, Edit::Insert));
             natives::register("setDraft", |args| edit(args, Edit::Set));
             natives::register("replaceLastInDraft", |args| {
@@ -828,7 +854,6 @@ pub fn install(image: &Image) -> String {
             });
             format!("edits through {:#x}", edits.replace - image.base)
         }
-        (Ok(_), None) => "no edits, update_entity was not found".to_owned(),
         (Err(error), _) => format!("no edits, {error}"),
     };
     format!(
@@ -928,6 +953,9 @@ mod tests {
             assert!(edits.paste_plain, "{variable}: paste does not call replace");
             if image.arm64 {
                 assert!(super::locate_edits(&image, fields.text + 8).is_err());
+                let update = super::open_channel::locate_update(&image).unwrap();
+                assert!(super::editor_update(&image, fields.editor, update));
+                assert!(!super::editor_update(&image, fields.editor + 8, update));
             }
             pins.address("editor_replace", edits.replace);
             pins.pin("editor_marked_tag_offset", Offset(edits.marked_tag));

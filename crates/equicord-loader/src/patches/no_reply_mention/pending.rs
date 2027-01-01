@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 
@@ -180,9 +180,11 @@ pub(super) fn install(image: &Image, setter: usize) -> bool {
         let clear = args[2].clone();
         let unavailable = "Could not check the current reply.";
         let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(500);
         if crate::components::settings::on_ui_thread()
             || !notifications::run_on_app(move |app| {
-                if crate::api::state::current_user_id().as_deref() != Some(user.as_str()) {
+                if Instant::now() >= deadline || crate::api::state::current_user_id().as_deref() != Some(user.as_str())
+                {
                     return;
                 }
                 composer::update_pane(app, channel, |pane, cx| {
@@ -196,7 +198,7 @@ pub(super) fn install(image: &Image, setter: usize) -> bool {
         }
         notifications::wake();
         receive
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok()
             .flatten()
             .ok_or_else(|| unavailable.into())

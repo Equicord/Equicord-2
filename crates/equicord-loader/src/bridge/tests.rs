@@ -14874,7 +14874,7 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
             "guilds": [{
                 "id": "g1",
                 "members": [{ "user": { "id": "200" }, "communication_disabled_until": future_iso }],
-                "presences": [{ "user": { "id": "200" }, "client_status": { "desktop": "online", "mobile": "online" } }]
+                "presences": [{ "user": { "id": "200" }, "client_status": { "desktop": "idle", "mobile": "dnd" } }]
             }]
         })
         .to_string(),
@@ -15000,14 +15000,16 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
                 .iter()
                 .any(|child| child["icon"] == "equicord/platform/desktop.svg"
                     && child["size"] == size
-                    && child["tooltip"] == "Desktop")
+                    && child["tooltip"] == "Desktop"
+                    && child["color"] == "theme:icon-status-idle")
         );
         assert!(
             children
                 .iter()
                 .any(|child| child["icon"] == "equicord/platform/mobile.svg"
                     && child["size"] == size - 3
-                    && child["tooltip"] == "Mobile")
+                    && child["tooltip"] == "Mobile"
+                    && child["color"] == "theme:icon-status-dnd")
         );
     }
 
@@ -37866,7 +37868,7 @@ fn platform_indicators_use_active_sessions_when_enabled_after_ready() {
         let row = nodes[0].meta["node"]["children"].as_array().unwrap();
         assert_eq!(row.len(), 1);
         assert_eq!(row[0]["icon"], "equicord/platform/mobile.svg");
-        assert_eq!(row[0]["color"], "positive");
+        assert_eq!(row[0]["color"], "theme:icon-status-online");
     }
     state::ingest("SESSIONS_REPLACE", "[]");
     assert_eq!(state::query("sessionPlatforms", "", ""), json!([]));
@@ -37879,6 +37881,7 @@ fn platform_indicators_use_active_sessions_when_enabled_after_ready() {
 #[test]
 fn platform_indicators_appear_in_chat_once_the_presence_arrives() {
     use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::member_list_decorators::{Row, for_row};
     use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
 
     const CHANNEL: u64 = 234567890123456789;
@@ -37931,6 +37934,26 @@ fn platform_indicators_appear_in_chat_once_the_presence_arrives() {
         crate::api::state::ingest(event, &data.to_string());
         rig.after(event, &data.to_string());
     }
+    let member_row = Row::Member {
+        guild: 55,
+        user: MEMBER.1.parse().unwrap(),
+        owner: false,
+    };
+    for_row(member_row);
+    rig.after(
+        "equicord:member-decorators",
+        &json!({"rows":[
+            {"type":"guild","guildId":"55","userId":MEMBER.1,"channelId":"","isOwner":false}
+        ]})
+        .to_string(),
+    );
+    let indicators = for_row(member_row);
+    assert_eq!(indicators.len(), 1);
+    assert_eq!(indicators[0].theme_color.as_deref(), Some("theme:icon-status-idle"));
+    assert_eq!(
+        indicators[0].color,
+        crate::components::plugin_modal::parse_color(Some("warning"), [0.0; 4])
+    );
     for (row, icon) in [
         (FRIEND, "equicord/platform/mobile.svg"),
         (OWN, "equicord/platform/desktop.svg"),

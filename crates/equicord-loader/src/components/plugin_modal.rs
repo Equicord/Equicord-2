@@ -249,12 +249,18 @@ pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4])
     let Some(token) = color.and_then(|c| c.strip_prefix("theme:")) else {
         return fallback;
     };
-    g.theme_color(token).unwrap_or_else(|| match token {
-        "text-muted" => MUTED,
-        "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
-        "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
-        _ => fallback,
-    })
+    g.theme_color(token)
+        .or_else(|| super::theme_engine::status_color(token))
+        .unwrap_or_else(|| match token {
+            "icon-status-online" => GREEN,
+            "icon-status-dnd" => RED,
+            "icon-status-idle" => YELLOW,
+            "icon-status-offline" => MUTED,
+            "text-muted" => MUTED,
+            "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
+            "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
+            _ => fallback,
+        })
 }
 
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {

@@ -89,6 +89,7 @@ pub struct Decoration {
     pub text: Option<String>,
     pub tooltip: Option<String>,
     pub color: [f32; 4],
+    pub theme_color: Option<String>,
     pub background: Option<[f32; 4]>,
     pub size: f32,
     // The payload of the click event, None when the plugin does not listen.
@@ -139,6 +140,7 @@ impl Decoration {
             text: text("text"),
             tooltip: text("tooltip"),
             color: color("color", MUTED),
+            theme_color: text("color").filter(|color| color.starts_with("theme:")),
             background: value["background"].is_string().then(|| color("background", MUTED)),
             size: value["size"]
                 .as_f64()
@@ -327,7 +329,7 @@ pub fn answer(owner: &str, payload: &Value) {
 }
 
 pub fn for_row(row: Row) -> Vec<Decoration> {
-    let (shown, asks) = {
+    let (mut shown, asks) = {
         let mut registry = registry();
         let Registry { registrations, answers } = &mut *registry;
         if !registrations.iter().any(|known| known.shows_in(row)) {
@@ -352,11 +354,16 @@ pub fn for_row(row: Row) -> Vec<Decoration> {
             .filter_map(|known| answers.shown.get(&(known.owner.clone(), known.identifier.clone())))
             .flatten()
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
         (shown, asks)
     };
     if asks {
         ask(&[row]);
+    }
+    for item in &mut shown {
+        if let Some(color) = item.theme_color.as_deref() {
+            item.color = crate::components::plugin_modal::node_text_color(&Gpui, Some(color), item.color);
+        }
     }
     shown
 }

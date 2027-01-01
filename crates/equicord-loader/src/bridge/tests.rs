@@ -31732,7 +31732,38 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     assert_eq!(render(&mut rig).len(), 2);
     let presence = r#"{"user":{"id":"200"},"status":"online","activities":[{"name":"Chess","type":0}]}"#;
     crate::api::state::ingest("PRESENCE_UPDATE", presence);
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Chess"));
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Playing Chess"));
+    let listening = r#"{"user":{"id":"200"},"status":"online","activities":[{"name":"Spotify","type":2}]}"#;
+    crate::api::state::ingest("PRESENCE_UPDATE", listening);
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Listening to Spotify"));
+    crate::api::state::ingest("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"77"}"#);
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("In voice"));
+    crate::api::state::ingest(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"200","channel_id":"77","self_stream":true}"#,
+    );
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Streaming"));
+    crate::api::state::ingest(
+        "GUILD_CREATE",
+        r#"{"id":"66","roles":[{"id":"66","permissions":"1024"}],
+        "members":[{"user":{"id":"100"},"roles":[]}],
+        "channels":[{"id":"68","name":"General","type":2},{"id":"69","name":"Private","type":2,"permission_overwrites":[{"id":"100","type":1,"deny":"1024","allow":"0"}]}]}"#,
+    );
+    crate::api::state::ingest(
+        "VOICE_STATE_UPDATE",
+        r#"{"guild_id":"66","user_id":"200","channel_id":"68"}"#,
+    );
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("In General"));
+    crate::api::state::ingest(
+        "VOICE_STATE_UPDATE",
+        r#"{"guild_id":"66","user_id":"200","channel_id":"69","self_stream":true}"#,
+    );
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Listening to Spotify"));
+    crate::api::state::ingest(
+        "PRESENCE_UPDATE",
+        r#"{"user":{"id":"200"},"status":"offline","activities":[]}"#,
+    );
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Official Discord Message"));
     rig.disable("MessagePeek");
     settings_model::remove(key);
     crate::api::state::reset();

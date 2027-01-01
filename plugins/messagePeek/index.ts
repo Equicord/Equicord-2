@@ -2,8 +2,8 @@ import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { ChannelStore, GuildStore, MessageStore, PermissionStore, PresenceStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { inlineReply } from "@utils/inlineMarkdown";
 import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
@@ -64,6 +64,11 @@ function ingestGuildSettings(entry: Record<string, any>): void {
     }
 }
 
+function truncate(text: string) {
+    const chars = Array.from(text);
+    return chars.length > 32 ? chars.slice(0, 31).join("") + "…" : text;
+}
+
 function formatRelativeTime(timestamp: number): string {
     const diff = Date.now() - timestamp;
     const minutes = Math.floor(diff / 60000);
@@ -102,10 +107,26 @@ definePlugin({
         if (timestamp) items.push({ text: formatRelativeTime(timestamp) });
         if (user?.id && Date.now() - timestamp > 3600000) {
             const presence = PresenceStore.getPresence(user.id);
-            const activity = presence?.activities?.find((a: any) => a.type === 4 ? a.state : a.name);
-            if (activity && presence?.status !== "offline" && presence?.status !== "invisible") {
-                const text = activity.type === 4 ? activity.state : activity.name;
-                return [...items, { belowName: true, text: String(text).slice(0, 32) }];
+            if (presence && presence.status !== "offline" && presence.status !== "invisible") {
+                const voice = VoiceStateStore.getVoiceStateForUser(user.id);
+                const target = voice?.channel_id && ChannelStore.getChannel(voice.channel_id);
+                const activity = presence.activities?.find((a: any) => a.type === 4 ? a.state || a.emoji?.name : a.name);
+                let text: string | undefined;
+                let icon: string | undefined;
+                if (target && (target.id === channelId || (target.guild_id && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, target)))) {
+                    const name = target.guild_id && target.name;
+                    text = voice?.self_stream ? (name ? `Streaming in ${name}` : "Streaming") : (name ? `In ${name}` : "In voice");
+                    icon = voice?.self_stream ? "icons/ScreenStream.svg" : "icons/VoiceNormal.svg";
+                } else if (activity?.type === 4) {
+                    text = [activity.emoji?.name, activity.state].filter(Boolean).join(" ");
+                } else if (activity) {
+                    const verb = ["Playing", "Streaming", "Listening to", "Watching", "", "Competing in"][activity.type];
+                    text = verb ? `${verb} ${activity.name}` : activity.name;
+                }
+                if (text) {
+                    items.push({ belowName: true, icon, size: 12, tooltip: text, text: truncate(text) });
+                    return items;
+                }
             }
         }
         if (muted) return null;
@@ -151,11 +172,10 @@ definePlugin({
         }
         if (!text) return items;
         const preview = name ? name + ": " + text : text;
-        const chars = Array.from(preview);
         items.push({
             belowName: true, icon, size: 12,
             showActivityIcons: !!user?.id && isPluginEnabled("BetterActivities"),
-            text: chars.length > 32 ? chars.slice(0, 31).join("") + "…" : preview,
+            text: truncate(preview),
         });
         return items;
     },

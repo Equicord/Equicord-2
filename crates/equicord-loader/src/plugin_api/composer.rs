@@ -15,14 +15,14 @@ use serde_json::{Value, json};
 
 use crate::api::{gateway, state};
 use crate::patches::locate::functions_referencing;
-use crate::patches::open_channel::{self, Vtable};
+use crate::patches::open_channel;
 use crate::plugin_api::{extensions, notifications};
 use crate::plugins::natives;
 use crate::utils::flow::{self, Holder};
 use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{self, Mem, Op, Operand, Target};
 
-const EDITOR_TYPE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
+const EDITOR_TYPE: &str = "mana_gpui::components::rich_text::state::RichTextState";
 const PASTE_PLAIN_ID: &[u8] = b"paste-as-plain-text";
 const TEXT_LIMIT: usize = 32 << 10;
 const MOST_CHANNELS: usize = 512;
@@ -72,23 +72,11 @@ enum Edit {
     },
 }
 
-struct Job {
-    edit: Edit,
-    handle: [u64; 4],
-}
-
 pub(super) static FIELDS: OnceLock<Fields> = OnceLock::new();
 static EDITS: OnceLock<Edits> = OnceLock::new();
 static DRAFTS: LazyLock<Mutex<HashMap<u64, Draft>>> = LazyLock::new(Mutex::default);
 static PANES: LazyLock<Mutex<HashMap<u64, Pane>>> = LazyLock::new(Mutex::default);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
-
-static IN_EDITOR: Vtable = Vtable {
-    drop: 0,
-    size: size_of::<Job>(),
-    align: align_of::<Job>(),
-    call: [in_editor as *const c_void; 3],
-};
 
 fn loaded(value: flow::Value, holder: Holder) -> Option<(i64, u8)> {
     match value {
@@ -107,7 +95,7 @@ fn locate(image: &Image) -> Result<Fields, String> {
     let [entry] = entries[..] else {
         return Err(format!("typing entry not unique ({} matches)", entries.len()));
     };
-    let named = functions_referencing(image, EDITOR_TYPE);
+    let named = functions_referencing(image, EDITOR_TYPE.as_bytes());
     let mut callers = image.callers(entry);
     if image.arm64 {
         for site in std::mem::take(&mut callers) {
@@ -574,51 +562,6 @@ fn merge_drafts(saved: &str, live: &HashMap<u64, Draft>) -> HashMap<u64, Draft> 
     drafts
 }
 
-unsafe extern "C-unwind" fn in_editor(job: *const Job, state: *mut u8, _vtable: *const c_void, app: *mut c_void) {
-    let Some(edits) = EDITS.get() else { return };
-    // SAFETY: edit() keeps the job alive for the update and Phoenix leases the RichTextState to this closure. The
-    // Context is the App and the editor's handle, and the range fields hold byte offsets that replace clamps.
-    unsafe {
-        let Job { edit, handle } = &*job;
-        let [id, counts, low, high] = *handle;
-        let mut cx = [app as u64, id, counts, low, high];
-        let (text, start, end) = match edit {
-            Edit::Set(text) => (text, 0, usize::MAX),
-            Edit::Replace {
-                channel,
-                draft,
-                start,
-                end,
-                text,
-            } => {
-                let Some(fields) = FIELDS.get() else { return };
-                if extensions::live_context().channel_id != *channel {
-                    return;
-                }
-                let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
-                if ptr == 0
-                    || len != draft.len()
-                    || std::slice::from_raw_parts(ptr as *const u8, len) != draft.as_bytes()
-                {
-                    return;
-                }
-                (text, *start, *end)
-            }
-            Edit::Insert(text) => {
-                let range = match state.add(edits.marked_tag).read() {
-                    0 => edits.selection,
-                    _ => edits.marked,
-                };
-                let [start, end] = (state.add(range) as *const [usize; 2]).read_unaligned();
-                (text, start, end)
-            }
-        };
-        let replace: Replace = std::mem::transmute(edits.replace);
-        // The two flags Paste as Plain Text passes: no newline handling, and keep the protected ranges.
-        replace(state, start, end, text.as_ptr(), text.len(), 0, 1, &mut cx);
-    }
-}
-
 type Replace = extern "C-unwind" fn(*mut u8, usize, usize, *const u8, usize, u8, u8, *mut [u64; 5]);
 
 fn is_link(text: &str) -> bool {
@@ -762,31 +705,53 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
         WAITING.fetch_sub(1, Ordering::AcqRel);
         return Err("too many chat input edits are waiting".to_owned());
     }
-    let mut job = Job { edit, handle };
     let queued = notifications::run_on_app(move |app| {
         WAITING.fetch_sub(1, Ordering::AcqRel);
-        let (Some(fields), Some(update)) = (FIELDS.get(), open_channel::update_entity()) else {
+        let (Some(fields), Some(edits), Some(_)) = (FIELDS.get(), EDITS.get(), open_channel::update_entity()) else {
             return;
         };
         // SAFETY: run_on_app runs this on the main thread with the App.
         if unsafe { editor_state(fields, app as usize, handle[0]) }.is_null() {
             return crate::log("composer: the chat input closed before an edit ran");
         }
-        // SAFETY: the type-erased App::update_entity takes the app, the entity, its type name and a boxed closure's
-        // data and vtable. The handle is the pane's own and names a live RichTextState, and the closure only borrows
-        // the job.
-        unsafe {
-            let update: extern "C-unwind" fn(*mut c_void, *const [u64; 4], *const u8, usize, *mut Job, *const Vtable) =
-                std::mem::transmute(update);
-            update(
-                app,
-                &handle,
-                EDITOR_TYPE.as_ptr(),
-                EDITOR_TYPE.len(),
-                &mut job,
-                &IN_EDITOR,
-            );
-        }
+        open_channel::update(app, handle, EDITOR_TYPE, |state, cx| {
+            let state = state.cast::<u8>();
+            // SAFETY: The update leases RichTextState with its Context. Paste as Plain Text uses these ranges and flags.
+            unsafe {
+                let (text, start, end) = match &edit {
+                    Edit::Set(text) => (text, 0, usize::MAX),
+                    Edit::Replace {
+                        channel,
+                        draft,
+                        start,
+                        end,
+                        text,
+                    } => {
+                        if extensions::live_context().channel_id != *channel {
+                            return;
+                        }
+                        let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
+                        if ptr == 0
+                            || len != draft.len()
+                            || std::slice::from_raw_parts(ptr as *const u8, len) != draft.as_bytes()
+                        {
+                            return;
+                        }
+                        (text, *start, *end)
+                    }
+                    Edit::Insert(text) => {
+                        let range = match state.add(edits.marked_tag).read() {
+                            0 => edits.selection,
+                            _ => edits.marked,
+                        };
+                        let [start, end] = (state.add(range) as *const [usize; 2]).read_unaligned();
+                        (text, start, end)
+                    }
+                };
+                let replace: Replace = std::mem::transmute(edits.replace);
+                replace(state, start, end, text.as_ptr(), text.len(), 0, 1, cx.cast());
+            }
+        });
     });
     if !queued {
         WAITING.fetch_sub(1, Ordering::AcqRel);

@@ -30,15 +30,12 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDLE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
 #[repr(C)]
-pub(crate) struct Vtable {
-    pub(crate) drop: usize,
-    pub(crate) size: usize,
-    pub(crate) align: usize,
-    pub(crate) call: [*const c_void; 3],
+struct Vtable {
+    drop: usize,
+    size: usize,
+    align: usize,
+    call: [*const c_void; 3],
 }
-
-// SAFETY: the vtable contains only immutable function pointers and layout data.
-unsafe impl Sync for Vtable {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {

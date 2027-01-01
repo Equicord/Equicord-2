@@ -21456,12 +21456,9 @@ fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
         .concat(),
     );
     rig.pump();
-    rig.click(
-        "context_menu",
-        "GreetStickerPicker",
-        "greet-with-sticker",
-        json!({"target":"message","channelId":"123","messageId":"456"}),
-    );
+    assert!(crate::api::gateway::has_after("equicord:welcome-context"));
+    crate::api::gateway::emit("equicord:welcome-context", r#"{"channelId":"123","messageId":"456"}"#);
+    rig.pump();
     rig.after("MESSAGE_DELETE", r#"{"channel_id":"123","id":"999"}"#);
     rig.after("test:greet", "{}");
     rig.pump();
@@ -21483,12 +21480,8 @@ fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
         "MESSAGE_CREATE",
         r#"{"id":"457","channel_id":"123","deleted":true,"author":{"id":"99"}}"#,
     );
-    rig.click(
-        "context_menu",
-        "GreetStickerPicker",
-        "greet-with-sticker",
-        json!({"target":"message","channelId":"123","messageId":"457"}),
-    );
+    crate::api::gateway::emit("equicord:welcome-context", r#"{"channelId":"123","messageId":"457"}"#);
+    rig.pump();
     rig.after("test:greet", "{}");
     rig.pump();
     crate::api::state::reset();

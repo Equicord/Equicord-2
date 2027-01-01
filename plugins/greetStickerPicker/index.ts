@@ -70,7 +70,8 @@ function closePicker() {
     current?.modal.close();
 }
 
-function pickGreeting(channelId: string, messageId: string) {
+function pickGreeting({ channelId, messageId }: { channelId?: string; messageId?: string; }) {
+    if (!channelId || !messageId || MessageStore.getMessage(channelId, messageId)?.deleted) return;
     closePicker();
     let multi = !!settings.store.unholyMultiGreetEnabled;
     let choices = readConfiguredChoices().filter(id => welcome.some(s => s.value === id)).slice(0, 3);
@@ -131,13 +132,14 @@ function pickGreeting(channelId: string, messageId: string) {
 
 definePlugin({
     name: "GreetStickerPicker",
-    description: "Choose welcome stickers from the message menu to greet or reply.",
+    description: "Right-click Wave or a message to choose a greeting sticker.",
     tags: ["Emotes", "Customisation"],
     authors: [Devs.Ven],
     isVencord: true,
     settings,
 
     gateway: {
+        "equicord:welcome-context": pickGreeting,
         MESSAGE_DELETE(data: { channel_id: string; id: string }) {
             if (panel && panel.channelId === data.channel_id && panel.messageId === data.id) closePicker();
         },
@@ -155,11 +157,7 @@ definePlugin({
                 render({ channelId, messageId }) {
                     return channelId && messageId && !MessageStore.getMessage(channelId, messageId)?.deleted ? {} : null;
                 },
-                onClick(event) {
-                    const { channelId, messageId } = event;
-                    if (!channelId || !messageId || MessageStore.getMessage(channelId, messageId)?.deleted) return;
-                    pickGreeting(channelId, messageId);
-                },
+                onClick: pickGreeting,
             }),
         );
     },

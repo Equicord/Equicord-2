@@ -768,10 +768,106 @@ fn localized_account(labels: &[String], translations: &serde_json::Value) -> Opt
         .filter_map(|(key, label)| Some((label.as_str()?.to_owned(), key.clone())))
         .collect();
     let source: Vec<_> = labels.iter().filter_map(|label| keys.get(label).cloned()).collect();
-    (classify_menu(&source) == Some("account")).then_some(keys)
+    (classify_labels(&source) == Some("account")).then_some(keys)
 }
 
-fn classify_menu(labels: &[String]) -> Option<&'static str> {
+fn classify_menu(ids: &[String], labels: &[String]) -> Option<&'static str> {
+    let has = |id: &str| ids.iter().any(|item| item == id);
+    let any = |keys: &[&str]| ids.iter().any(|id| keys.contains(&id.as_str()));
+
+    if any(&["message-details", "add-reaction", "mark-unread"])
+        || (has("reply") && has("forward"))
+        || (has("copy-link") && any(&["tts", "copy-text", "reply", "delete", "copy-id"]))
+    {
+        return Some("message");
+    }
+    if any(&[
+        "upload-file",
+        "record-voice-message",
+        "create-poll",
+        "create-thread",
+        "use-apps",
+    ]) {
+        return Some("channel-attach");
+    }
+    if any(&["duplicate-role", "view-as-role", "delete-role"]) {
+        return Some("guild-settings-role-context");
+    }
+    if has("copy-role-id") {
+        return Some("dev-context");
+    }
+    if any(&[
+        "mark-folder-read",
+        "folder-settings",
+        "folder-collapse",
+        "delete-folder",
+    ]) {
+        return Some("folder-context");
+    }
+    if any(&[
+        "mark-guild-read",
+        "guild-settings",
+        "mute-guild",
+        "unmute-guild",
+        "hide-muted-channels",
+    ]) {
+        return Some("guild-context");
+    }
+    if has("switch-accounts") {
+        return Some("account");
+    }
+    if any(&[
+        "user-profile",
+        "message-user",
+        "remove-friend",
+        "add-friend",
+        "row-remove-friend",
+        "row-add-friend",
+    ]) {
+        return Some("user-context");
+    }
+    if has("edit-category") {
+        return Some("channel-category-context");
+    }
+    if has("leave") && (has("mark-channel-read") || has("mark-channel-unread")) {
+        return Some("gdm-context");
+    }
+    if any(&[
+        "join-thread",
+        "leave-thread",
+        "mute-thread",
+        "unmute-thread",
+        "thread-notification-settings",
+    ]) {
+        return Some("thread-context");
+    }
+    if any(&[
+        "mark-channel-read",
+        "mark-channel-unread",
+        "channel-copy-link",
+        "mute-channel",
+        "unmute-channel",
+        "close-dm",
+    ]) {
+        return Some("channel-context");
+    }
+    if any(&["copy-item-id", "open-image-link", "copy-image-link"]) {
+        return Some("expression-picker");
+    }
+    if any(&["favorite-gif", "favorite-gif-add-to-category"]) {
+        return Some("gif-picker");
+    }
+    if any(&["copy-image", "save-image", "share-image"]) || (has("open-native-link") && has("copy-native-link")) {
+        return Some("image-context");
+    }
+    if any(&["spellcheck", "add-to-dictionary", "submit-button"]) || (has("cut") && has("paste")) {
+        return Some("textarea-context");
+    }
+
+    classify_labels(labels)
+}
+
+fn classify_labels(labels: &[String]) -> Option<&'static str> {
     if labels.is_empty() {
         return None;
     }
@@ -1552,31 +1648,28 @@ fn submenu_rows(act: &SubmenuAction, mut push: impl FnMut(Option<SubmenuRow>)) {
     }
 }
 
-fn find_entry_index_by_labels(entries: &[MenuEntry], needles: &[&str], last: bool) -> Option<usize> {
-    let mut found = None;
-    for (i, entry) in entries.iter().enumerate() {
-        let ptr = entry.0.as_ptr();
-        let disc = unsafe { ptr.cast::<u64>().read_unaligned() };
-        let item_offset = match disc {
-            2 => Some(ITEM_OFFSET),
-            0 | 1 | 3 => Some(SUBMENU_ITEM_OFFSET),
-            _ => None,
-        };
-        let Some(off) = item_offset else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
-            continue;
-        };
-        if needles.iter().any(|n| label.eq_ignore_ascii_case(n)) {
+fn find_entry_index(entries: &[MenuEntry], anchors: &[&str], last: bool) -> Option<usize> {
+    let mut by_id = None;
+    let mut by_label = None;
+    for (i, &entry) in entries.iter().enumerate() {
+        let child = MenuChild::read(entry);
+        if child.id.as_deref().is_some_and(|id| anchors.contains(&id)) {
             if !last {
                 return Some(i);
             }
-            found = Some(i);
+            by_id = Some(i);
+        } else if (last || by_label.is_none())
+            && child
+                .label
+                .is_some_and(|label| anchors.iter().any(|anchor| label.eq_ignore_ascii_case(anchor)))
+        {
+            by_label = Some(i);
         }
     }
-    found
+    by_id.or(by_label)
 }
 
-fn anchor_labels(val: &serde_json::Value) -> Vec<&str> {
+fn menu_anchors(val: &serde_json::Value) -> Vec<&str> {
     if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
         return vec![s];
     }
@@ -1606,13 +1699,7 @@ const DELETED_MESSAGE_ACTIONS: &[&str] = &[
     "share-link",
 ];
 
-fn is_message_menu(ids: &[String]) -> bool {
-    let has = |id: &str| ids.iter().any(|item| item == id);
-    (has("reply") && has("forward"))
-        || (has("copy-link") && (has("add-reaction") || has("mark-unread") || has("tts") || has("copy-text")))
-}
-
-fn harvest_native_styles(entries: &[MenuEntry]) {
+fn harvest_native_styles(target: &str, entries: &[MenuEntry]) {
     let need_clock = HARVESTED_CLOCK_ICON.load(Ordering::Relaxed) == 0xffff;
     let need_danger = HARVESTED_DANGER_BYTE.load(Ordering::Relaxed) == 0;
     if !need_clock && !need_danger {
@@ -1630,11 +1717,12 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
             _ => None,
         };
         let Some(off) = off else { continue };
-        let Some(label) = (unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }) else {
+        let Some(id) = (unsafe { read_shared_string(ptr.add(off + ITEM_ID_OFFSET)) }) else {
             continue;
         };
         if need_clock
-            && label.eq_ignore_ascii_case("Create Reminder")
+            && target == "message"
+            && id == "reminder"
             && unsafe { ptr.add(off).cast::<u64>().read_unaligned() } == ITEM_ICON_NAME_TAG
         {
             let icon = unsafe { ptr.add(off + ITEM_LEADING_ICON_OFFSET).cast::<u16>().read_unaligned() };
@@ -1645,24 +1733,19 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
         if need_danger && disc == 2 {
             let mut tail = [0u8; 16];
             tail.copy_from_slice(&entry.0[off + tail_at..off + tail_at + 0x10]);
-            if normal_tail.is_none()
-                && (label.eq_ignore_ascii_case("Copy Text")
-                    || label.eq_ignore_ascii_case("Copy Message Link")
-                    || label.eq_ignore_ascii_case("Copy Message ID")
-                    || label.eq_ignore_ascii_case("Mark As Read")
-                    || label.eq_ignore_ascii_case("Server Settings")
-                    || label.eq_ignore_ascii_case("Profile"))
-            {
-                normal_tail = Some(tail);
-            } else if danger_tail.is_none()
-                && (label.eq_ignore_ascii_case("Report Message")
-                    || label.eq_ignore_ascii_case("Delete Message")
-                    || label.eq_ignore_ascii_case("Leave Server")
-                    || label.eq_ignore_ascii_case("Delete Channel")
-                    || label.eq_ignore_ascii_case("Remove Friend")
-                    || label.eq_ignore_ascii_case("Block"))
-            {
-                danger_tail = Some(tail);
+            match (target, id.as_str()) {
+                ("message", "copy-text" | "copy-link" | "copy-id")
+                | ("gdm-context", "mark-channel-read")
+                | ("guild-context", "guild-settings")
+                | ("user-context", "user-profile") => {
+                    normal_tail.get_or_insert(tail);
+                }
+                ("message", "report" | "delete")
+                | ("guild-context" | "gdm-context", "leave")
+                | ("user-context", "remove-friend" | "row-remove-friend" | "block") => {
+                    danger_tail.get_or_insert(tail);
+                }
+                _ => {}
             }
         }
     }
@@ -1680,9 +1763,6 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
     }
 }
 
-/// Remove entries matching `remove_labels` (and optionally `disc == 5` custom header bars such as
-/// the 4 quick-reaction emoji buttons) from our borrowed slice copy, then collapse leading,
-/// trailing, and duplicate consecutive separators (`disc == 4`).
 fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_ids: &[&str], strip_custom: bool) {
     let mut filtered: Vec<(MenuEntry, bool)> = Vec::with_capacity(entries.len());
     for entry in entries.drain(..) {
@@ -1775,14 +1855,12 @@ fn transform_menu_slice(
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
         let voice_recorder = ids.iter().any(|id| id == "record-voice-message");
         let mut account_labels = HashMap::new();
-        let classified = if search.is_some() || is_message_menu(&ids) {
+        let classified = if search.is_some() {
             Some("message")
         } else if edit_row.is_some() {
             Some("guild-settings-role-context")
-        } else if voice_recorder || ids.iter().any(|id| id == "upload-file") {
-            Some("channel-attach")
         } else {
-            let target = classify_menu(&labels);
+            let target = classify_menu(&ids, &labels);
             if matches!(target, None | Some("account"))
                 && let Some(keys) = localized_account(
                     &labels,
@@ -1858,7 +1936,7 @@ fn transform_menu_slice(
             }
             buf.push(raw);
         }
-        harvest_native_styles(&buf);
+        harvest_native_styles(target, &buf);
 
         if is_deleted_message {
             strip_menu_entries(&mut buf, DELETED_MESSAGE_ACTIONS, true);
@@ -1940,16 +2018,16 @@ fn transform_menu_slice(
                 unsafe { build_action_entry(item_new, cb_target, &ext.owner, &ext.id, label, &ext.meta) }
             };
 
-            let after = anchor_labels(&ext.meta["after"]);
-            let before = anchor_labels(&ext.meta["before"]);
+            let after = menu_anchors(&ext.meta["after"]);
+            let before = menu_anchors(&ext.meta["before"]);
             if !after.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &after, true)
+                && let Some(pos) = find_entry_index(&buf, &after, true)
             {
                 buf.insert(pos + 1, entry);
                 continue;
             }
             if !before.is_empty()
-                && let Some(pos) = find_entry_index_by_labels(&buf, &before, false)
+                && let Some(pos) = find_entry_index(&buf, &before, false)
             {
                 buf.insert(pos, entry);
                 continue;
@@ -2180,6 +2258,7 @@ fn menu_subject(target: &str, entries: &[MenuEntry], role_callbacks: &[usize]) -
                 ("activity-context", Some("Copy Activity ID" | "Copy Game ID")) => "activityId",
                 ("activity-context", Some("Copy Application ID")) => "applicationId",
                 ("dev-context", Some("Copy Role ID")) => "roleId",
+                ("dev-context", _) if row_id == "copy-role-id" => "roleId",
                 ("expression-picker" | "image-context", Some("Copy Emoji ID")) => "emojiId",
                 ("expression-picker" | "message", Some("Copy Sticker ID")) => "stickerId",
                 ("sound-button-context", Some("Copy Sound ID")) => "soundId",
@@ -5195,19 +5274,20 @@ mod tests {
         entry
     }
 
+    fn action(label: &str, id: &'static str) -> MenuEntry {
+        let mut entry = row("");
+        let at = ITEM_OFFSET + ITEM_LABEL_OFFSET;
+        entry.0[at] = label.len() as u8;
+        entry.0[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
+        let at = ITEM_OFFSET + ITEM_ID_OFFSET;
+        entry.0[at..at + 8].copy_from_slice(&24usize.to_ne_bytes());
+        entry.0[at + 8..at + 16].copy_from_slice(&(id.as_ptr() as usize).to_ne_bytes());
+        entry.0[at + 16..at + 24].copy_from_slice(&id.len().to_ne_bytes());
+        entry
+    }
+
     #[test]
     fn copy_id_rows_identify_only_one_subject_on_the_matching_menu() {
-        let action = |label: &str, id: &'static str| {
-            let mut entry = row("");
-            let at = ITEM_OFFSET + ITEM_LABEL_OFFSET;
-            entry.0[at] = label.len() as u8;
-            entry.0[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
-            let at = ITEM_OFFSET + ITEM_ID_OFFSET;
-            entry.0[at..at + 8].copy_from_slice(&24usize.to_ne_bytes());
-            entry.0[at + 8..at + 16].copy_from_slice(&(id.as_ptr() as usize).to_ne_bytes());
-            entry.0[at + 16..at + 24].copy_from_slice(&id.len().to_ne_bytes());
-            entry
-        };
         for (target, key, field) in [
             ("expression-picker", "open-emoji-444444444444444444", "emojiId"),
             ("expression-picker", "sticker-444444444444444444", "stickerId"),
@@ -5235,7 +5315,7 @@ mod tests {
         }
         let text = String::from("444444444444444444");
         let callback = [1, 1, text.len(), text.as_ptr() as usize, text.len()];
-        let mut role = action("Copy Role ID", "");
+        let mut role = action("Copiar ID do cargo", "copy-role-id");
         role.0[16..24].copy_from_slice(&(callback.as_ptr() as usize).to_ne_bytes());
         role.0[24..32].copy_from_slice(&123usize.to_ne_bytes());
         assert_eq!(
@@ -5243,6 +5323,12 @@ mod tests {
             Some(("roleId", 444444444444444444))
         );
         assert_eq!(menu_subject("dev-context", &[role], &[456]), None);
+        let mut legacy = action("Copy Role ID", "");
+        legacy.0[16..32].copy_from_slice(&role.0[16..32]);
+        assert_eq!(
+            menu_subject("dev-context", &[legacy], &[123]),
+            Some(("roleId", 444444444444444444))
+        );
         let mut picker = action("Copy Emoji ID", "copy-emoji-id");
         picker.0[16..32].copy_from_slice(&role.0[16..32]);
         assert_eq!(
@@ -5426,18 +5512,94 @@ mod tests {
     }
 
     #[test]
-    fn classifies_context_menu_targets() {
+    fn native_ids_take_priority_over_labels() {
+        let translated = ["Responder".to_owned(), "Encaminhar".to_owned()];
+        for (keys, target) in [
+            (&["reply", "forward", "copy-image"][..], "message"),
+            (&["copy-link", "copy-text"], "message"),
+            (&["upload-file", "record-voice-message"], "channel-attach"),
+            (&["mark-channel-read", "user-profile"], "user-context"),
+            (&["mark-channel-read", "leave"], "gdm-context"),
+            (&["mark-channel-read", "mute-thread"], "thread-context"),
+            (&["channel-copy-link"], "channel-context"),
+            (&["edit-category", "mute-channel"], "channel-category-context"),
+            (&["mark-guild-read"], "guild-context"),
+            (&["folder-settings"], "folder-context"),
+            (&["delete-role", "copy-role-id"], "guild-settings-role-context"),
+            (&["copy-role-id"], "dev-context"),
+            (&["open-native-link", "copy-native-link"], "image-context"),
+            (&["copy-item-id"], "expression-picker"),
+            (&["favorite-gif"], "gif-picker"),
+            (&["spellcheck"], "textarea-context"),
+            (&["switch-accounts"], "account"),
+        ] {
+            let ids: Vec<_> = keys.iter().map(|id| (*id).to_owned()).collect();
+            assert_eq!(classify_menu(&ids, &translated), Some(target), "{keys:?}");
+        }
+        assert_eq!(classify_menu(&["copy-id".into()], &translated), None);
+        assert_eq!(
+            classify_menu(&["copy-id".into()], &["Copy Sound ID".into()]),
+            Some("sound-button-context")
+        );
+        assert_eq!(
+            classify_menu(&["user-profile".into()], &["Copy Text".into()]),
+            Some("user-context")
+        );
+    }
+
+    #[test]
+    fn placement_prefers_native_ids_and_preserves_label_anchors() {
+        let entries = [
+            action("Reply", "other"),
+            action("Responder", "reply"),
+            separator_entry(),
+            action("Excluir", "delete"),
+            action("Delete", ""),
+        ];
+        let keys = json!(["reply", "delete"]);
+        let anchors = menu_anchors(&keys);
+        assert_eq!(find_entry_index(&entries, &anchors, false), Some(1));
+        assert_eq!(find_entry_index(&entries, &anchors, true), Some(3));
+        assert_eq!(find_entry_index(&entries, &["excluir"], false), Some(3));
+        assert_eq!(find_entry_index(&entries, &["unknown"], true), None);
+    }
+
+    #[test]
+    fn harvests_message_styles_by_id() {
+        let mut reminder = action("Criar lembrete", "reminder");
+        reminder.0[ITEM_OFFSET..ITEM_OFFSET + 8].copy_from_slice(&ITEM_ICON_NAME_TAG.to_ne_bytes());
+        let icon = ITEM_OFFSET + ITEM_LEADING_ICON_OFFSET;
+        reminder.0[icon..icon + 2].copy_from_slice(&42u16.to_ne_bytes());
+        let mut delete = action("Excluir mensagem", "delete");
+        let color = 0x220 - SUBMENU_ITEM_OFFSET - 2;
+        delete.0[ITEM_OFFSET + color] = 2;
+        let entries = [reminder, action("Copiar texto", "copy-text"), delete];
+        let stride = ENTRY_STRIDE.swap(0x220, Ordering::Relaxed);
+        harvest_native_styles("user-context", &entries);
+        assert_eq!(HARVESTED_CLOCK_ICON.load(Ordering::Relaxed), 0xffff);
+        assert_eq!(HARVESTED_DANGER_BYTE.load(Ordering::Relaxed), 0);
+        harvest_native_styles("message", &entries);
+        ENTRY_STRIDE.store(stride, Ordering::Relaxed);
+        assert_eq!(HARVESTED_CLOCK_ICON.swap(0xffff, Ordering::Relaxed), 42);
+        assert_eq!(HARVESTED_DANGER_BYTE.swap(0, Ordering::Relaxed), (color << 8) | 2);
+    }
+
+    #[test]
+    fn falls_back_to_labels_for_menus_without_known_ids() {
         let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         assert_eq!(
-            classify_menu(&s(&["Reply", "Copy Message Link", "Delete Message"])),
+            classify_labels(&s(&["Reply", "Copy Message Link", "Delete Message"])),
             Some("message")
         );
         assert_eq!(
-            classify_menu(&s(&["Profile", "Message", "Copy User ID"])),
+            classify_labels(&s(&["Profile", "Message", "Copy User ID"])),
             Some("user-context")
         );
-        assert_eq!(classify_menu(&s(&["Switch Accounts", "Copy User ID"])), Some("account"));
-        assert_eq!(classify_menu(&s(&["Add custom status"])), Some("account"));
+        assert_eq!(
+            classify_labels(&s(&["Switch Accounts", "Copy User ID"])),
+            Some("account")
+        );
+        assert_eq!(classify_labels(&s(&["Add custom status"])), Some("account"));
         let translated = json!({
             "Online": "En ligne", "Idle": "Inactif", "Do Not Disturb": "Ne pas déranger",
             "Add custom status": "Ajouter un statut personnalisé"
@@ -5447,23 +5609,23 @@ mod tests {
         assert_eq!(localized_account(&labels, &translated).unwrap()["Inactif"], "Idle");
         assert!(localized_account(&s(&["Ajouter un statut personnalisé"]), &translated).is_some());
         assert_eq!(
-            classify_menu(&s(&["Leave Thread", "Copy Channel ID"])),
+            classify_labels(&s(&["Leave Thread", "Copy Channel ID"])),
             Some("thread-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Mute Channel", "Edit Channel", "Copy Channel ID"])),
+            classify_labels(&s(&["Mute Channel", "Edit Channel", "Copy Channel ID"])),
             Some("channel-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Mute Channel", "Leave Group", "Copy Channel ID"])),
+            classify_labels(&s(&["Mute Channel", "Leave Group", "Copy Channel ID"])),
             Some("gdm-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Edit Category", "Delete Category", "Copy Category ID"])),
+            classify_labels(&s(&["Edit Category", "Delete Category", "Copy Category ID"])),
             Some("channel-category-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Server Settings", "Mute Server", "Leave Server"])),
+            classify_labels(&s(&["Server Settings", "Mute Server", "Leave Server"])),
             Some("guild-context")
         );
         for label in [
@@ -5472,61 +5634,61 @@ mod tests {
             "Collapse Folder",
             "Delete Folder",
         ] {
-            assert_eq!(classify_menu(&s(&[label])), Some("folder-context"));
+            assert_eq!(classify_labels(&s(&[label])), Some("folder-context"));
         }
         assert_eq!(
-            classify_menu(&s(&["Copy Image", "Save Image", "Copy Image Link"])),
+            classify_labels(&s(&["Copy Image", "Save Image", "Copy Image Link"])),
             Some("image-context")
         );
-        assert_eq!(classify_menu(&s(&["Join Activity"])), Some("activity-context"));
+        assert_eq!(classify_labels(&s(&["Join Activity"])), Some("activity-context"));
         assert_eq!(
-            classify_menu(&s(&["Edit Role", "Copy Role ID"])),
+            classify_labels(&s(&["Edit Role", "Copy Role ID"])),
             Some("guild-settings-role-context")
         );
-        assert_eq!(classify_menu(&s(&["Copy Role ID"])), Some("dev-context"));
+        assert_eq!(classify_labels(&s(&["Copy Role ID"])), Some("dev-context"));
         assert_eq!(
-            classify_menu(&s(&["Watch Stream", "Stream Volume"])),
+            classify_labels(&s(&["Watch Stream", "Stream Volume"])),
             Some("stream-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Upload a File", "Create Poll", "Create Thread"])),
+            classify_labels(&s(&["Upload a File", "Create Poll", "Create Thread"])),
             Some("channel-attach")
         );
         assert_eq!(
-            classify_menu(&s(&["Copy Emoji", "Open Emoji Image Link"])),
+            classify_labels(&s(&["Copy Emoji", "Open Emoji Image Link"])),
             Some("expression-picker")
         );
         assert_eq!(
-            classify_menu(&s(&["Favorite GIF", "Copy GIF Link"])),
+            classify_labels(&s(&["Favorite GIF", "Copy GIF Link"])),
             Some("gif-picker")
         );
         assert_eq!(
-            classify_menu(&s(&["Accept Quest", "Claim Reward"])),
+            classify_labels(&s(&["Accept Quest", "Claim Reward"])),
             Some("quests-entry")
         );
         assert_eq!(
-            classify_menu(&s(&["Play Sound", "Favorite Sound"])),
+            classify_labels(&s(&["Play Sound", "Favorite Sound"])),
             Some("sound-button-context")
         );
         assert_eq!(
-            classify_menu(&s(&["Toggle Detection", "Remove Game"])),
+            classify_labels(&s(&["Toggle Detection", "Remove Game"])),
             Some("registered-game-overflow-menu")
         );
         assert_eq!(
-            classify_menu(&s(&["Hide Member List"])),
+            classify_labels(&s(&["Hide Member List"])),
             Some("vc-collapsible-ui-toolbar-menu")
         );
         assert_eq!(
-            classify_menu(&s(&["Online", "Idle", "Do Not Disturb"])),
+            classify_labels(&s(&["Online", "Idle", "Do Not Disturb"])),
             Some("account")
         );
         assert_eq!(
-            classify_menu(&s(&["Appearance", "Voice & Video", "Log Out"])),
+            classify_labels(&s(&["Appearance", "Voice & Video", "Log Out"])),
             Some("user-settings-cog")
         );
-        assert_eq!(classify_menu(&s(&["Cut", "Copy", "Paste"])), Some("textarea-context"));
-        assert_eq!(classify_menu(&s(&["Unrelated Option"])), None);
-        assert_eq!(classify_menu(&[]), None);
+        assert_eq!(classify_labels(&s(&["Cut", "Copy", "Paste"])), Some("textarea-context"));
+        assert_eq!(classify_labels(&s(&["Unrelated Option"])), None);
+        assert_eq!(classify_labels(&[]), None);
 
         for menu in [
             "user-context",

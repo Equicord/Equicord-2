@@ -18188,10 +18188,15 @@ fn custom_rpc_ignores_disabled_edits_and_late_assets_for_another_profile() {
     assert_eq!(saved["frames"][0][0]["details"], "Offline");
     assert_eq!(saved["frames"][1][0]["name"], "Beta");
     assert_eq!(saved["frames"].as_array().unwrap().len(), 2);
+    rig.after("test:asset", "{}");
+    rig.pump();
+    rig.ui_action(plugin, "config", "select-profile", Some("a"));
+    assert_eq!(rig.storage(plugin)["frames"][2][0]["assets"]["large_image"], "111");
+    rig.ui_action(plugin, "config", "select-profile", Some("b"));
     rig.after("test:asset", r#"{"id":"222"}"#);
     rig.pump();
-    assert_eq!(rig.storage(plugin)["frames"][2][0]["assets"]["small_image"], "222");
-    let beta = rig.storage(plugin)["frames"][2][0].clone();
+    let beta = rig.storage(plugin)["frames"][4][0].clone();
+    assert_eq!(beta["assets"]["small_image"], "222");
     let mut game = beta.clone();
     game["details"] = json!("In a match");
     let frame = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"activities":[game,beta]}});
@@ -18206,8 +18211,8 @@ fn custom_rpc_ignores_disabled_edits_and_late_assets_for_another_profile() {
     rig.engine.handle(Task::Setting(enabled.to_owned()));
     rig.ui_action(plugin, "config", "select-profile", Some("add"));
     let saved = rig.storage(plugin);
-    assert_eq!(saved["frames"][3], json!([]));
-    assert_eq!(saved["frames"].as_array().unwrap().len(), 4);
+    assert_eq!(saved["frames"][5], json!([]));
+    assert_eq!(saved["frames"].as_array().unwrap().len(), 6);
     for key in [
         enabled,
         "plugins.CustomRPC.profiles",

@@ -467,7 +467,7 @@ definePlugin({
             if (typeof data?.channel_id !== "string" || blockTyping(data.channel_id)) return false;
             return { allow: true };
         },
-        TYPING_START(data) {
+        "equicord:typing-display"(data) {
             const { hideChatBoxTypingIndicators, hideMembersListTypingIndicators, hideDmListTypingIndicators } = settings.store;
             if (!hideChatBoxTypingIndicators && !hideMembersListTypingIndicators && !hideDmListTypingIndicators) return;
             const channel = data?.channel_id;

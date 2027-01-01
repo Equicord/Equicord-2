@@ -4099,7 +4099,10 @@ fn silent_typing_preserves_the_visible_list_or_composer() {
             .find(|e| e.id == "silent-typing-users")
             .map(|e| e.meta["node"]["text"].clone())
     };
-    assert!(!matches!(rig.before("TYPING_START", guild), Some(Verdict::Drop)));
+    assert!(!matches!(
+        rig.before("equicord:typing-display", guild),
+        Some(Verdict::Drop)
+    ));
     let result = rig.before(
         "equicord:send",
         r#"{"channelId":"41","content":"/silent-typing chat-bar-indicators: true","nonce":"2"}"#,
@@ -4112,7 +4115,10 @@ fn silent_typing_preserves_the_visible_list_or_composer() {
         false
     ));
     for event in [guild, dm] {
-        assert!(matches!(rig.before("TYPING_START", event), Some(Verdict::Drop)));
+        assert!(matches!(
+            rig.before("equicord:typing-display", event),
+            Some(Verdict::Drop)
+        ));
     }
     rig.after("equicord:member-decorators", &rows);
     assert_eq!(for_row(member).len(), 1);
@@ -4121,8 +4127,14 @@ fn silent_typing_preserves_the_visible_list_or_composer() {
     rig.after("READY", "{}");
     settings_model::set("plugins.SilentTyping.hideChatBoxTypingIndicators", false);
     settings_model::set("plugins.SilentTyping.hideMembersListTypingIndicators", true);
-    assert!(!matches!(rig.before("TYPING_START", dm), Some(Verdict::Drop)));
-    assert!(matches!(rig.before("TYPING_START", guild), Some(Verdict::Drop)));
+    assert!(!matches!(
+        rig.before("equicord:typing-display", dm),
+        Some(Verdict::Drop)
+    ));
+    assert!(matches!(
+        rig.before("equicord:typing-display", guild),
+        Some(Verdict::Drop)
+    ));
     rig.after("equicord:member-decorators", &rows);
     assert!(for_row(member).is_empty());
     assert_eq!(label(), Some(json!("Alex is typing...")));
@@ -4131,7 +4143,7 @@ fn silent_typing_preserves_the_visible_list_or_composer() {
     settings_model::set("plugins.SilentTyping.hideMembersListTypingIndicators", false);
     settings_model::set("plugins.SilentTyping.hideDmListTypingIndicators", true);
     rig.after("equicord:channel-select", r#"{"channelId":"77"}"#);
-    assert!(matches!(rig.before("TYPING_START", dm), Some(Verdict::Drop)));
+    assert!(matches!(rig.before("equicord:typing-display", dm), Some(Verdict::Drop)));
     assert!(label().is_some());
     rig.after("equicord:member-decorators", &rows);
     assert!(for_row(direct).is_empty());

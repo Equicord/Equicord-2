@@ -5607,6 +5607,18 @@ fn send_handlers_can_add_flags() {
 }
 
 #[test]
+fn send_timestamps_explains_the_text_shortcut_with_examples() {
+    let mut rig = Rig::new();
+    rig.builtin("SendTimestamps");
+    let about = rig.render_ui("SendTimestamps", "").unwrap();
+    assert_valid_ui_node(&about, "SendTimestamps");
+    let samples = &about["children"].as_array().unwrap()[3..];
+    assert_eq!(samples.len(), 6);
+    assert_eq!(samples[0]["children"][0]["text"], "12:00");
+    assert!(samples[0]["children"][2]["text"].as_str().unwrap().starts_with("<t:"));
+}
+
+#[test]
 fn timestamp_picker_clamps_leap_days_and_keeps_local_time() {
     let mut rig = Rig::new();
     let plugin = "SendTimestamps";

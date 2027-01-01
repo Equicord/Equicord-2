@@ -3986,6 +3986,88 @@ fn silent_typing_only_allows_recent_messages_in_known_channels_for_the_current_s
 }
 
 #[test]
+fn silent_typing_only_counts_editable_messages_and_forgets_deleted_replies() {
+    let mut rig = Rig::new();
+    let plugin = "SilentTyping";
+    settings_model::set("plugins.SilentTyping.enabled", true);
+    settings_model::put("plugins.SilentTyping.temporaryEnableThresholdDirectMessages", json!(60));
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name SilentTyping\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let history=[];
+        equicord.gateway.on("test:history", list=>history=list);
+        ((equicord)=>{
+    "#,
+            code,
+            r#"
+        })({...equicord,stores:{...equicord.stores,
+            me:()=>({id:"1"}),channel:id=>({id,type:1}),messages:()=>history,
+        }});
+    "#,
+        ]
+        .concat(),
+    );
+    let allowed = |rig: &mut Rig| {
+        matches!(
+            rig.before("equicord:typing-before", r#"{"channel_id":"77"}"#),
+            Some(Verdict::Replace(_))
+        )
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let reply = json!({"id":"22","channel_id":"77","type":19,"author":{"id":"1"},"timestamp":now});
+    for extra in [
+        json!({"type":6}),
+        json!({"flags":64}),
+        json!({"flags":8192}),
+        json!({"flags":16384}),
+        json!({"webhook_id":"33"}),
+    ] {
+        let mut message = reply.clone();
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        rig.after("MESSAGE_CREATE", &message.to_string());
+        assert!(!allowed(&mut rig), "{extra}");
+        rig.after("test:history", &json!([message]).to_string());
+        assert!(!allowed(&mut rig), "{extra}");
+        rig.after("test:history", "[]");
+    }
+    rig.after(
+        "test:history",
+        &json!([reply,{"id":"23","author":{"id":"1"},"type":0,"timestamp":now-120000}]).to_string(),
+    );
+    assert!(!allowed(&mut rig));
+    rig.after(
+        "test:history",
+        &json!([reply,{"id":"23","author":{"id":"2"},"type":0,"timestamp":now}]).to_string(),
+    );
+    assert!(allowed(&mut rig));
+    rig.after("test:history", "[]");
+    for (event, payload) in [
+        ("MESSAGE_DELETE", json!({"id":"22","channel_id":"77"})),
+        ("MESSAGE_DELETE_BULK", json!({"ids":["22"],"channel_id":"77"})),
+    ] {
+        rig.after("MESSAGE_CREATE", &reply.to_string());
+        assert!(allowed(&mut rig));
+        rig.after("MESSAGE_DELETE", r#"{"channel_id":"77","id":"23"}"#);
+        assert!(allowed(&mut rig));
+        rig.after(event, &payload.to_string());
+        assert!(!allowed(&mut rig));
+    }
+    rig.disable(plugin);
+    settings_model::remove("plugins.SilentTyping.temporaryEnableThresholdDirectMessages");
+}
+
+#[test]
 fn silent_typing_preserves_the_visible_list_or_composer() {
     use crate::plugin_api::member_list_decorators::{Row, for_row};
     let mut rig = Rig::new();

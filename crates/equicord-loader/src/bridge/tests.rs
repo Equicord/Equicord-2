@@ -1246,7 +1246,10 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
                     await options.onAction("image-pointer","up,1.50,0.55");
                     await options.onAction("export");
                 });
-                return { update({body}) {
+                return { previewGif(bytes) {
+                    equicord.storage.set("previewDelays",[...bytes]);
+                    return "equicord/preview/example.gif";
+                }, update({body}) {
                     const image = body.children[0];
                     equicord.storage.set("preview", image.src);
                     equicord.storage.set("pointer",image.pointer);
@@ -1284,7 +1287,8 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     assert_eq!(saved["tip"], 60);
     assert_eq!(saved["before"], json!([255, 255, 0]));
     assert_eq!(saved["alpha"], json!([255, 0, 0]));
-    assert_eq!(saved["preview"], "data:image/png;base64,AQ==");
+    assert_eq!(saved["preview"], "equicord/preview/example.gif");
+    assert_eq!(saved["previewDelays"], json!([40, 70]));
     assert_eq!(saved["delays"], json!([40, 70]));
     crate::api::state::ingest(
         "MESSAGE_CREATE",
@@ -1309,6 +1313,7 @@ fn gif_maker_previews_the_bubble_and_preserves_frame_delays() {
     assert_eq!(video["bounds"], json!([1024, 576]));
     assert_eq!(video["source"], "data:image/png;base64,AQ==");
     assert_eq!(video["delays"], json!([30, 40, 30]));
+    assert_eq!(video["previewDelays"], video["delays"]);
     for (item, expected) in [
         (
             json!({"id":"giphy:12","url":"https://example.org/share","preview":"https://example.org/p.gif"}),

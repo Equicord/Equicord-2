@@ -63,10 +63,23 @@ const settings = definePluginSettings({
     },
 });
 
-async function previewImage(frame: Equicord.ImageFrame) {
-    const scale = Math.min(1, 320 / frame.width, 180 / frame.height);
+async function previewImage(frames: Equicord.ImageFrame[], modal?: Equicord.CustomModalHandle) {
+    const frame = frames[0];
+    const scale = Math.min(1, 320 / frame.width, 180 / frame.height, Math.sqrt(2500000 / (frames.length * frame.width * frame.height)));
     const width = Math.max(1, Math.round(frame.width * scale)), height = Math.max(1, Math.round(frame.height * scale));
-    const png = await encodePng(await canvas(width, height, [{ image: frame, x: 0, y: 0, width, height }]));
+    const resized = [];
+    for (const image of frames) {
+        if (image.width === width && image.height === height) resized.push(image);
+        else {
+            const small = await canvas(width, height, [{ image, x: 0, y: 0, width, height, smooth: true }]);
+            resized.push({ ...small, delay: image.delay });
+        }
+    }
+    if (modal && resized.length > 1) {
+        const src = modal.previewGif(await encodeGif(resized));
+        if (src) return { type: "image" as const, src, width, height };
+    }
+    const png = await encodePng(resized[0]);
     let binary = "";
     for (let i = 0; i < png.length; i += 8192) binary += String.fromCharCode(...png.subarray(i, i + 8192));
     return { type: "image" as const, src: `data:image/png;base64,${btoa(binary)}`, width, height };
@@ -119,7 +132,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                 const bytes = await response.bytes();
                 const frames = video ? await decodeVideo(bytes, settings.store.maxWidth, settings.store.maxHeight) : await decode(bytes);
                 const source = frames[0];
-                let preview = video ? await previewImage(source)
+                let preview = video ? await previewImage([source])
                     : { type: "image" as const, src: url, width: Math.min(320, 180 * source.width / source.height), height: Math.min(180, 320 * source.height / source.width) };
                 const scale = Math.min(1, settings.store.maxWidth / source.width, settings.store.maxHeight / source.height);
                 let width = Math.max(1, Math.round(source.width * scale));
@@ -293,7 +306,8 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                                 bubble = { width, height, data, delay: 0 };
                             }
                             const output = [];
-                            for (const image of action === "preview" ? [source] : frames) {
+                            for (const image of frames) {
+                                if (closed) return;
                                 if (!strip && !bubble && w === image.width && h === image.height) output.push(image);
                                 else {
                                     const layers = [{ image, x: 0, y: top, width: w, height: h }];
@@ -306,7 +320,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             }
                             if (closed) return;
                             if (action === "preview") {
-                                preview = await previewImage(output[0]);
+                                preview = await previewImage(output, modal);
                                 if (!closed) modal.update({ body: controls() });
                             } else if (action === "attach") {
                                 const gif = await encodeGif(output);

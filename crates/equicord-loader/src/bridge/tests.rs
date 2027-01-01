@@ -16154,8 +16154,9 @@ fn friend_codes_require_confirmation_before_revoking_invites() {
                             click("create");
                             click("create");
                             await Promise.resolve();
-                            click("copy:0");
-                            equicord.storage.set("feedback", equicord.storage.get("last").children[2].children[2].label);
+                            const copy = equicord.storage.get("last").children[1].children[0].children[1];
+                            click(copy.action);
+                            equicord.storage.set("feedback", equicord.storage.get("last").children[1].children[0].children[1].label);
                             click("revoke");
                             click("cancel");
                             click("confirm");
@@ -16187,6 +16188,12 @@ fn friend_codes_require_confirmation_before_revoking_invites() {
     assert_eq!(state["copied"], "https://discord.gg/synthetic");
     assert_eq!(state["feedback"], "Copied!");
     assert!(state["last"].to_string().contains("no friend codes"));
+    let add_friend = crate::plugin_api::extensions::visible_for_slot("add_friend")
+        .into_iter()
+        .find(|entry| entry.owner == "FriendCodes")
+        .unwrap();
+    assert_eq!(add_friend.meta["node"], state["last"]);
+    assert_eq!(rig.render_ui("FriendCodes", "").unwrap(), state["last"]);
     rig.disable("FriendCodes");
 }
 

@@ -436,7 +436,10 @@ extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
     let dispatch = || {
         let result = original(window, event, cx);
         // SAFETY: dispatch still owns the live Window and App after the event returns.
-        unsafe { super::instant_screenshare::dispatch(window, cx) };
+        unsafe {
+            super::instant_screenshare::dispatch(window, cx);
+            super::open_channel::dispatch_favorites(window, cx);
+        }
         result
     };
     if PASSIVE && !matches!(kind, MOUSE_DOWN | MOUSE_UP) {

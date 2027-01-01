@@ -710,6 +710,7 @@ one_ping_per_dm.site = 0x9b44454
 open_channel.open_channel_link = 0x89f0090
 open_channel.select_channel = 0xc8ee940
 open_channel.show_channel = 0x89f4820
+open_channel.show_favorites = 0x8d6d7bf
 open_channel.update_entity = 0xb927da0
 party_mode.read = 0x2761b0
 party_mode.refresh = 0xa2be765

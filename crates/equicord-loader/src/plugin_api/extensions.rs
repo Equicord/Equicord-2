@@ -39,7 +39,6 @@ pub fn record_active_channel(channel_id: u64) {
     }
 }
 
-#[cfg(all(test, feature = "quickjs"))]
 pub fn clear_active_channel() {
     LAST_CHANNEL_ID.store(0, Ordering::Relaxed);
     LAST_GUILD_ID.store(0, Ordering::Relaxed);

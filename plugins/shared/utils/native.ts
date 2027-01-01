@@ -45,6 +45,7 @@ export const usrbgBanner = equicord.native.usrbgBanner?.bind(equicord.native);
 export const setUsrbgBanners = equicord.native.setUsrbgBanners?.bind(equicord.native);
 export const profileBanners = equicord.native.profileBanners?.bind(equicord.native);
 export const setRelativeTimeFloor = equicord.native.setRelativeTimeFloor?.bind(equicord.native);
+export const openFavorites = equicord.native.openFavorites?.bind(equicord.native);
 export const openGoLive = equicord.native.openGoLive?.bind(equicord.native);
 export const selfVoiceState = equicord.native.selfVoiceState?.bind(equicord.native);
 export const toggleSelfMute = equicord.native.toggleSelfMute?.bind(equicord.native);

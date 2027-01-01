@@ -5936,6 +5936,83 @@ fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
 }
 
 #[test]
+fn text_replace_edits_only_newly_typed_matches() {
+    const NAME: &str = "TextReplace";
+    let mut rig = Rig::new();
+    settings_model::put(
+        "plugins.TextReplace.stringRules",
+        json!([
+            {"id":"one","find":" brb ","replace":" back ","scope":"myMessages","live":true},
+            {"id":"two","find":"hi","replace":"hi!","scope":"allMessages","onlyIfNotIncludes":"skip"},
+            {"id":"three","find":"hi","replace":"hidden","scope":"othersMessages","live":true}
+        ]),
+    );
+    settings_model::put(
+        "plugins.TextReplace.regexRules",
+        json!([
+            {"find":r"/(\d+)k/i","replace":"$1,000","live":true,"onlyIfIncludes":"pay"}
+        ]),
+    );
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(label, _)| label.starts_with("textReplace"))
+        .unwrap();
+    rig.load(
+        NAME,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({
+            ...equicord,
+            native: {...equicord.native, replaceLastInDraft(...args) {
+                equicord.storage.set("edits", [...(equicord.storage.get("edits") || []), args]);
+            }},
+        });"#,
+        ]
+        .concat(),
+    );
+    let type_text = |rig: &mut Rig, channel: &str, draft: &str, inserted: Option<[usize; 2]>| {
+        rig.after(
+            "equicord:draft-change",
+            &json!({"channelId":channel,"draft":draft,"inserted":inserted}).to_string(),
+        );
+        rig.pump();
+    };
+    type_text(&mut rig, "22", "brb ", None);
+    type_text(&mut rig, "1102784112584040479", "brb ", Some([3, 4]));
+    type_text(&mut rig, "22", "brb ", Some([3, 4]));
+    type_text(&mut rig, "22", "hi", Some([1, 2]));
+    type_text(&mut rig, "22", "5K", Some([1, 2]));
+    type_text(&mut rig, "22", "pay 5K", Some([5, 6]));
+    rig.ui_action(NAME, "replace", "toggle:two", None);
+    rig.ui_action(NAME, "replace", "toggle:three", None);
+    let ui = rig.render_ui(NAME, "replace").unwrap().to_string();
+    assert!(ui.contains("field:stringRules:1:live"));
+    assert!(!ui.contains("field:stringRules:2:live"));
+    rig.ui_action(NAME, "replace", "field:stringRules:1:live", Some("true"));
+    type_text(&mut rig, "22", "skip hi", Some([6, 7]));
+    type_text(&mut rig, "22", "🦀hi hi", Some([3, 4]));
+    type_text(&mut rig, "22", "🦀hi! hi", Some([4, 5]));
+    type_text(&mut rig, "22", "hi hi", Some([0, 5]));
+    assert_eq!(
+        rig.storage(NAME)["edits"],
+        json!([
+            ["back ","22","brb ","brb ",{"start":0,"caret":4}],
+            ["5,000","22","pay 5K","5K",{"start":4,"caret":6}],
+            ["hi!","22","🦀hi hi","hi",{"start":2,"caret":4}],
+            ["hi! hi!","22","hi hi","hi hi",{"start":0,"caret":5}]
+        ])
+    );
+    assert_eq!(rig.send("hi!"), "hi!");
+    assert_eq!(rig.send("brb"), "back");
+    rig.disable(NAME);
+    settings_model::put("plugins.TextReplace.stringRules", json!([]));
+    settings_model::put("plugins.TextReplace.regexRules", json!([]));
+    plugins::unregister(NAME);
+}
+
+#[test]
 fn text_replace_keeps_a_full_channel_page_until_disabled() {
     use crate::api::{gateway, state};
     use crate::plugin_api::{extensions, message_accessories};

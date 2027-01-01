@@ -1,6 +1,6 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
-import { MessageStore } from "@api/Stores";
+import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { showToast, spawnMpv } from "@utils/native";
@@ -72,7 +72,14 @@ function launchInMpv(url: string): void {
 
 function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
     return (children, { navId, channelId, messageId, attachmentId, emojiId }) => {
-        if (!channelId || !messageId || emojiId) return;
+        if (!channelId && attachmentId) channelId = SelectedChannelStore.getChannelId() ?? undefined;
+        if (!channelId || emojiId) return;
+        if (!messageId && attachmentId) {
+            messageId = MessageStore.getMessages(channelId).find(msg =>
+                msg.attachments?.some((file: { id: string; }) => file.id === attachmentId)
+            )?.id;
+        }
+        if (!messageId) return;
         const message = MessageStore.getMessage(channelId, messageId);
         if (!attachmentId) {
             if (navId !== "image-context" || message?.attachments?.length || message?.embeds?.length !== 1) return;

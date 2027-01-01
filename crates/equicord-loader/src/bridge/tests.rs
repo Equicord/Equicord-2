@@ -22872,15 +22872,25 @@ fn mpv_menu_only_offers_the_selected_video() {
         "MESSAGE_CREATE",
         r#"{"id":"59","channel_id":"20","attachments":[{"id":"1","url":"https://cdn.discordapp.com/video.mp4"},{"id":"2","url":"https://cdn.discordapp.com/photo.png"}],"embeds":[{"video":{"url":"https://media.discordapp.net/clip.mp4"}}]}"#,
     );
-    for (id, count) in [(Some("1"), 1), (Some("2"), 0), (Some("3"), 0), (None, 0)] {
+    for (message, id, count) in [
+        (Some("59"), Some("1"), 1),
+        (Some("59"), Some("2"), 0),
+        (Some("59"), Some("3"), 0),
+        (Some("59"), None, 0),
+        (Some("61"), Some("1"), 0),
+        (None, Some("1"), 1),
+        (None, Some("2"), 0),
+        (None, Some("3"), 0),
+        (None, None, 0),
+    ] {
         let menu = json!({
             "navId":"attachment-link-context","navIds":["image-context","attachment-context","attachment-link-context"],
-            "channelId":"20","messageId":"59","attachmentId":id,"children":[[{"id":"copy-native-link","native":0}]]
+            "channelId":"20","messageId":message,"attachmentId":id,"children":[[{"id":"copy-native-link","native":0}]]
         });
         let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
             panic!("missing attachment menu");
         };
-        assert_eq!(rows.matches("open-in-mpv").count(), count, "{id:?}");
+        assert_eq!(rows.matches("open-in-mpv").count(), count, "{message:?} {id:?}");
     }
 }
 

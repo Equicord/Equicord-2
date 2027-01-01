@@ -8713,6 +8713,7 @@ fn dearrow_restores_the_latest_embed_without_reverting_unrelated_fields() {
             r#"
             })({...equicord, messages: {...equicord.messages, updateMessage(channel, id, data) {
                 equicord.storage.set(id, data.embeds[0]);
+                equicord.storage.set("all", data.embeds);
             }}}, async () => {
                 equicord.storage.set("requested", true);
                 return {ok:true, json: async () => ({
@@ -8792,6 +8793,27 @@ fn dearrow_restores_the_latest_embed_without_reverting_unrelated_fields() {
         assert_eq!(rig.storage(plugin)[&id], changed["embeds"][0]);
     }
     settings_model::remove(key);
+    let automatic = "plugins.Dearrow.dearrowByDefault";
+    settings_model::set(automatic, false);
+    let mut msg = json!({"id":"883","channel_id":"33","embeds":[video,video]});
+    let row = rig.message_accessory(plugin, 33, 883, msg.clone());
+    let second = &row["children"][1];
+    assert_eq!(second["label"], "Dearrow 2");
+    let click = json!({"slot":"message_accessory","owner":plugin,"id":plugin,"action":second["action"]});
+    rig.after("equicord:extension-action", &click.to_string());
+    rig.pump();
+    msg["embeds"][1]["title"] = json!("Changed");
+    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_UPDATE", &msg.to_string()) else {
+        panic!("missing manual branding");
+    };
+    let edited: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(edited["embeds"][0], video);
+    assert_eq!(edited["embeds"][1]["title"], "Clean");
+    crate::api::state::ingest("MESSAGE_UPDATE", &out);
+    rig.after("equicord:extension-action", &click.to_string());
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["all"], msg["embeds"]);
+    settings_model::remove(automatic);
     crate::api::state::reset();
 }
 

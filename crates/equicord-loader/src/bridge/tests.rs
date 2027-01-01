@@ -7632,6 +7632,48 @@ fn sticker_blocker_targets_the_selected_sticker_and_restores_history() {
 }
 
 #[test]
+fn message_burst_uses_the_latest_cached_message_and_respects_attachments() {
+    let mut rig = Rig::new();
+    let plugin = "MessageBurst";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name MessageBurst\n"))
+        .unwrap();
+    settings_model::set("plugins.MessageBurst.enabled", true);
+    rig.load(plugin, &[
+        "((equicord) => {\n", code, r#"
+        })({...equicord,
+            stores: {...equicord.stores, messages(channel) {
+                const now = Date.now();
+                const id = BigInt(now - 1420070400000) << 22n;
+                return [
+                    {id:String(id-1n), author:{id:"100"}, content:"older", timestamp:new Date(now-1).toISOString()},
+                    {id:String(id), author:{id:channel === "1" ? "200" : "100"}, content:"latest", attachments:[{id:"1"}]},
+                ];
+            }},
+            RestAPI: {async patch({body}) { equicord.storage.set("edit", body.content); }}
+        });
+        "#
+    ].concat());
+    rig.pump();
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"100"},"private_channels":[{"id":"3","type":3,"name":"latest"}]}"#,
+    );
+    let send = |rig: &mut Rig, channel: &str| {
+        let message = json!({"channelId":channel,"content":"next"});
+        matches!(rig.before("equicord:send", &message.to_string()), Some(Verdict::Drop))
+    };
+    assert!(!send(&mut rig, "1"));
+    assert!(!send(&mut rig, "2"));
+    settings_model::set("plugins.MessageBurst.shouldMergeWithAttachment", true);
+    assert!(!send(&mut rig, "3"));
+    assert!(send(&mut rig, "2"));
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["edit"], "latest\nnext");
+}
+
+#[test]
 fn message_burst_keeps_queued_text_when_an_earlier_edit_arrives() {
     let mut rig = Rig::new();
     let plugin = "MessageBurst";

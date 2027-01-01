@@ -11637,7 +11637,7 @@ fn message_translate_switches_display_modes_without_rewriting_history() {
     rest::set_test_mock(Some(|req: &Value| {
         REQUESTS.fetch_add(1, Ordering::Relaxed);
         assert!(req["path"].as_str().unwrap().contains("q=bonjour"));
-        let text = json!({"src":"fr","sentences":[{"trans":"hello"}]}).to_string();
+        let text = json!({"src":"fr","sentences":[{"trans":"**hello**"}]}).to_string();
         Ok(rest::Response {
             status: 200,
             headers: Default::default(),
@@ -11670,7 +11670,7 @@ fn message_translate_switches_display_modes_without_rewriting_history() {
     render(&mut rig);
     let indicator = render(&mut rig).unwrap();
     assert_eq!(indicator["children"][0]["text"], "translated from fr");
-    assert_eq!(content(), "hello");
+    assert_eq!(content(), "**hello**");
     assert_eq!(
         state::query("message", &channel.to_string(), &id.to_string())["content"],
         " bonjour "
@@ -11687,13 +11687,15 @@ fn message_translate_switches_display_modes_without_rewriting_history() {
         } else {
             assert_eq!(subtext["children"][0]["icon"], "icons/Language.svg");
             assert_eq!(subtext["children"][1]["text"], expected);
+            assert_eq!(subtext["children"][1]["weight"], 600);
+            assert_eq!(subtext["children"][1]["color"], "muted");
         }
         assert_eq!(node["children"][1]["text"], "translated from fr");
     }
     assert_eq!(content(), " bonjour ");
     settings_model::put(mode, json!("no-orig"));
     rig.engine.handle(Task::Setting(mode.to_owned()));
-    assert_eq!(content(), "hello");
+    assert_eq!(content(), "**hello**");
     rig.disable(plugin);
     assert_eq!(content(), " bonjour ");
     assert_eq!(REQUESTS.load(Ordering::Relaxed), 1);
@@ -12059,6 +12061,33 @@ fn linked_previews_format_the_linked_messages_mentions_code_and_timestamps() {
     assert_eq!(spans[6]["text"], "<@7>");
     assert_eq!(spans[7]["type"], "markdown");
     assert_eq!(spans[7]["text"], " at <t:1798000000:t> [spoiler]");
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({
+            "channel_id":"100000000000000010", "id":"100000000000000102",
+            "author":{"id":"42","username":"Alice"},
+            "content":"# Header\n```json\n{\"mention\":\"<@7>\"}\n```\n**after**"
+        })
+        .to_string(),
+    );
+    let view = rig.message_accessory(
+        plugin,
+        100000000000000010,
+        100000000000000103,
+        json!({
+            "author":{"id":"11"},
+            "content":"https://discord.com/channels/@me/100000000000000010/100000000000000102"
+        }),
+    );
+    assert_valid_ui_node(&view, plugin);
+    let lines = &view["children"][0]["children"][1]["children"];
+    assert_eq!(lines[0]["text"], "Header");
+    assert_eq!(lines[0]["weight"], 600);
+    assert_eq!(lines[1]["type"], "code");
+    assert_eq!(lines[1]["language"], "json");
+    assert_eq!(lines[1]["text"], r#"{"mention":"<@7>"}"#);
+    assert_eq!(lines[2]["text"], "after");
+    assert_eq!(lines[2]["weight"], 600);
 }
 
 #[test]

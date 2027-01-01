@@ -3,7 +3,7 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { inlineMarkdown } from "@utils/inlineMarkdown";
+import { messageMarkdown } from "@utils/inlineMarkdown";
 import { linkedChannel, messageLinks } from "@utils/messageLinks";
 import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -197,11 +197,9 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
         const text = entry.content || noContent(entry.attachmentsCount, entry.embedsCount);
         const size = compact ? 13 : 14;
         const guildId = entry.guildId === "@me" ? undefined : entry.guildId;
-        const roles = guildId && text.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
-        const { nodes: spans } = inlineMarkdown(text, { guildId, roles, mentions: entry.mentions, size });
         const children: Equicord.UiNode[] = [
             { type: "row", gap: 6, children: author },
-            spans.length === 1 ? spans[0] : { type: "row", gap: 0, wrap: true, children: spans },
+            messageMarkdown(text, guildId, entry.mentions, size),
         ];
         for (const src of entry.images) children.push({ type: "image", src, width: compact ? 180 : 300 });
         const action = path + key;

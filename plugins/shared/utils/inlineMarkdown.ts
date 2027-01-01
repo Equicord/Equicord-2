@@ -1,4 +1,4 @@
-import { ChannelStore, PermissionStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore } from "@api/Stores";
 import { PermissionsBits } from "@utils/constants";
 import { avatarUrlFor } from "@utils/mentionAccessory";
 
@@ -8,9 +8,10 @@ interface InlineContext {
     mentions: Record<string, any>[];
     size: number;
     header?: boolean;
+    color?: string;
 }
 
-export function inlineMarkdown(content: string, { guildId, roles, mentions, size, header }: InlineContext) {
+export function inlineMarkdown(content: string, { guildId, roles, mentions, size, header, color }: InlineContext) {
     const nodes: Equicord.UiNode[] = [];
     let width = 0;
     const tokens = [...content.matchAll(/\\.|``([^\n]*?)``|`([^`\n]*)`|\*\*|<@!?(\d{1,20})>|<(a?):(\w+):(\d{1,20})>|<(#|@&)(\d{1,20})>|$/g)];
@@ -24,7 +25,7 @@ export function inlineMarkdown(content: string, { guildId, roles, mentions, size
         const plain = content.slice(cursor, token.index);
         if (plain || !content) {
             const weight = bold || header ? 600 : 400;
-            nodes.push({ type: plain.includes("<t:") ? "markdown" : "text", text: plain, size, weight });
+            nodes.push({ type: plain.includes("<t:") ? "markdown" : "text", text: plain, size, weight, color });
             width += plain.length * 8;
         }
         if (!match) break;
@@ -62,4 +63,30 @@ export function inlineMarkdown(content: string, { guildId, roles, mentions, size
         }
     }
     return { nodes, width };
+}
+
+export function messageMarkdown(text: string, guildId: string | undefined, mentions: unknown, size: number, color?: string): Equicord.UiNode {
+    const roles = guildId && text.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
+    const context = { guildId, roles, mentions: Array.isArray(mentions) ? mentions : [] };
+    const blocks: Equicord.UiNode[] = [];
+    let remaining = 128;
+    const lines = text.replace(/\r\n/g, "\n").matchAll(/\x60{3}(?:([\w+-]*)\n)?([\s\S]*?)(?:\n?\x60{3}|$)\n?|([^\n]*)\n?/g);
+    for (const [match, language, code, line] of lines) {
+        if (!match) break;
+        if (remaining <= 0) return { type: "text", text, size, color };
+        if (code != null) {
+            blocks.push({ type: "code", text: code, size, language: language === "json" ? "json" : undefined });
+            remaining--;
+            continue;
+        }
+        const heading = /^(#{1,3}) +(.+)$/.exec(line);
+        const { nodes } = inlineMarkdown(heading?.[2] ?? (line || " "), {
+            ...context, color, size: heading ? size + 8 - heading[1].length * 2 : size, header: !!heading,
+        });
+        remaining -= nodes.length;
+        if (remaining < 0) return { type: "text", text, size, color };
+        blocks.push(nodes.length === 1 ? nodes[0] : { type: "row", gap: 0, wrap: true, children: nodes });
+    }
+    if (!blocks.length) return { type: "text", text, size, color };
+    return blocks.length === 1 ? blocks[0] : { type: "stack", gap: 2, children: blocks };
 }

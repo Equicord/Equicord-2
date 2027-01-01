@@ -11472,10 +11472,10 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     rig.load(plugin,&["let tick; ((equicord,fetch,setInterval,clearInterval)=>{\n",code,r#"
     })((()=>{
         const store = equicord.storage;
-        let channel = "44", step = 0;
+        let channel = "44", step = 0, attempts = 0, available = true;
         return {...equicord,
             native:{...equicord.native,readClipboard:()=>"",showToast:message=>store.set("toast",message)},
-            stores:{...equicord.stores,activeChannelId:()=>channel,me:()=>({id:"10"}),channel:()=>({type:1})},
+            stores:{...equicord.stores,activeChannelId:()=>channel,me:()=>({id:"10"}),channel:()=>available ? {type:1} : null},
             files:{...equicord.files,pickFiles:async options=>{
                 const bytes = new Uint8Array(76);
                 const view = new DataView(bytes.buffer);
@@ -11497,9 +11497,11 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             RestAPI:{post:async({url,body})=>{
                 if(url.endsWith("/attachments")){
                     store.set("reserved",step);
+                    if (step===6) available=false;
                     return {ok:true,body:{attachments:[{upload_url:"https://example.org/mock",upload_filename:"uploaded"}]}};
                 }
-                store.set("result",{url,body});
+                store.set("result",{url,body,step});
+                if (step===5 && !attempts++) return {ok:false};
                 return {ok:true};
             }},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options){
@@ -11519,6 +11521,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                         store.set("timerStopped",!tick);
                     }
                     await options.onAction("send");
+                    if (step===5) await options.onAction("send");
                 });
                 return {native:true,update:next=>{if(next.body)store.set("view",next.body);},close:options.onClose};
             }}}
@@ -11594,6 +11597,23 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
             Op::Delete
         ]
     );
+    for step in [5, 6] {
+        settings_model::set("plugins.SilentMessageToggle.silent", true);
+        rig.click(
+            "context_menu",
+            plugin,
+            "vc-send-vmsg",
+            json!({"target":"channel-attach","channelId":"44"}),
+        );
+        let data = rig.storage(plugin);
+        assert_eq!(data["reserved"], step);
+        assert_eq!(data["result"]["step"], 5);
+        assert_eq!(data["result"]["body"]["flags"], 12288);
+        assert_eq!(
+            settings_model::value("plugins.SilentMessageToggle.silent"),
+            Some(json!(step == 6))
+        );
+    }
     settings_model::remove("plugins.SilentMessageToggle.enabled");
     settings_model::remove("plugins.SilentMessageToggle.silent");
     settings_model::remove("plugins.SilentMessageToggle.autoDisable");

@@ -23,6 +23,12 @@ const settings = definePluginSettings({
     },
 });
 
+function canSend(channelId?: string) {
+    const channel = channelId && ChannelStore.getChannel(channelId);
+    return !!channel && (!channel.guild_id || (PermissionStore.can(PermissionsBits.SEND_VOICE_MESSAGES, channel)
+        && PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)));
+}
+
 let generation = 0;
 
 let removeMenu: (() => void) | null = null;
@@ -43,15 +49,12 @@ definePlugin({
             id: "vc-send-vmsg",
             label: "Send Voice Message",
             render({ channelId }) {
-                const ch = channelId ? ChannelStore.getChannel(channelId) : undefined;
-                return ch?.guild_id && !(PermissionStore.can(PermissionsBits.SEND_VOICE_MESSAGES, ch) && PermissionStore.can(PermissionsBits.SEND_MESSAGES, ch)) ? null : {};
+                return canSend(channelId) ? {} : null;
             },
             onClick(event) {
-                const ch = event.channelId ? ChannelStore.getChannel(event.channelId) : undefined;
-                if (ch?.guild_id && !(PermissionStore.can(PermissionsBits.SEND_VOICE_MESSAGES, ch) && PermissionStore.can(PermissionsBits.SEND_MESSAGES, ch))) return;
                 const channelId = event.channelId;
                 const userId = UserStore.getCurrentUser()?.id;
-                if (!channelId || !userId) return;
+                if (!channelId || !userId || !canSend(channelId)) return;
                 activePreviewModal?.close();
                 activePreviewModal = null;
                 const token = ++generation;
@@ -214,18 +217,12 @@ definePlugin({
                             }
                             return;
                         }
-                        if (action !== "send" || !picked) return;
-                        const channel = ChannelStore.getChannel(channelId);
-                        if (!channel || (channel.guild_id && !(PermissionStore.can(PermissionsBits.SEND_VOICE_MESSAGES, channel) && PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)))) return;
+                        if (action !== "send" || !picked || !canSend(channelId)) return;
                         const { bytes, duration, waveform } = picked;
-                        let flags = 1 << 13;
-                        if (isPluginEnabled("SilentMessageToggle") && Settings.uiElements.chatBarButtons.SilentMessageToggle?.enabled !== false) {
-                            const toggle = Settings.plugins.SilentMessageToggle;
-                            if (toggle?.silent) {
-                                flags |= 1 << 12;
-                                if (toggle.autoDisable !== false) toggle.silent = false;
-                            }
-                        }
+                        const toggle = isPluginEnabled("SilentMessageToggle") && Settings.uiElements.chatBarButtons.SilentMessageToggle?.enabled !== false
+                            ? Settings.plugins.SilentMessageToggle : undefined;
+                        const silent = toggle?.silent;
+                        const flags = (1 << 13) | (silent ? 1 << 12 : 0);
                         const filename = "voice-message.ogg";
                         const path = "/channels/" + channelId;
                         busy = true;
@@ -237,11 +234,11 @@ definePlugin({
                                 url: path + "/attachments",
                                 body: { files: [{ id: "0", filename, file_size: bytes.length, original_content_type: "audio/ogg" }] },
                             });
-                            if (!current()) return;
+                            if (!current() || !canSend(channelId)) return;
                             const slot = reservation.body?.attachments?.[0];
                             if (!reservation.ok || !slot?.upload_url || !slot.upload_filename) throw new Error();
                             const uploaded = await fetch(slot.upload_url, { method: "PUT", body: bytes });
-                            if (!current()) return;
+                            if (!current() || !canSend(channelId)) return;
                             if (!uploaded.ok) throw new Error();
                             const sent = await RestAPI.post({
                                 url: path + "/messages",
@@ -253,7 +250,9 @@ definePlugin({
                                 },
                             });
                             if (!sent.ok) throw new Error();
-                            if (current()) modal.close();
+                            if (!current()) return;
+                            if (silent && toggle.autoDisable !== false) toggle.silent = false;
+                            modal.close();
                         } catch {
                             if (current()) showToast?.("Could not send the voice message.", "danger");
                         } finally {

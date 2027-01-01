@@ -710,6 +710,7 @@ no_profile_themes.builder = 0x11bee9b
 no_profile_themes.call = 0x11c090d
 no_profile_themes.palette = 0xa2af83f
 no_reply_mention.begin = 0x614bff2
+no_reply_mention.read = 0x6151966
 no_reply_mention.site = 0x656bb72
 no_role_headers.activity_first_row = 0x124e3cf5
 no_role_headers.activity_section = 0xdded3f4

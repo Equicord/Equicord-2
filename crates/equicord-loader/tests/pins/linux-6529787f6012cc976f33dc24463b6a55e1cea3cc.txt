@@ -619,6 +619,7 @@ no_profile_themes.builder = 0xbcad561
 no_profile_themes.call = 0xbcaf013
 no_profile_themes.palette = 0x14049ea4
 no_reply_mention.begin = 0xea2fe95
+no_reply_mention.read = 0xea34bfd
 no_reply_mention.site = 0xeb16056
 no_role_headers.activity_first_row = 0x1145a0a4
 no_role_headers.activity_section = 0xda9f9f6

@@ -1373,6 +1373,9 @@ pub(super) fn natives() -> Vec<&'static str> {
 }
 
 pub(super) fn call_native(owner: &str, name: &str, args: &str) -> String {
+    if name == "voiceMessageReply" && owner != "VoiceMessages" {
+        return json!({"error": "Only VoiceMessages can access the current reply"}).to_string();
+    }
     if name == "restoreVoicePlayback" && owner != "VoiceMessagesInBackground" {
         return json!({"error": "Only VoiceMessagesInBackground can resume a voice message"}).to_string();
     }

@@ -14063,10 +14063,14 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     rig.load(
         plugin,
         &[
-            "((equicord)=>{\n",
+            r#"
+            let user = "1";
+            equicord.gateway.on("test:switch", () => { user = "2"; });
+            ((equicord)=>{
+            "#,
             code,
             r#"
-        })({...equicord,stores:{...equicord.stores, me:()=>({premium_type:0})},userSettings:{...equicord.userSettings,
+        })({...equicord,stores:{...equicord.stores, me:()=>({id:user,premium_type:0})},userSettings:{...equicord.userSettings,
             getSetting:()=>equicord.storage.get("applied")
                 ? {text:"",emojiId:"0",emojiName:"🌙",createdAtMs:String(+new Date(2025,1,1,14)),expiresAtMs:String(+new Date(2025,1,2))}
                 : {text:"Focus",emojiId:"0",emojiName:"📚",createdAtMs:"5000",expiresAtMs:"65000"},
@@ -14212,6 +14216,18 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     rig.ui_action(plugin, "StatusPresets", "keepDraft", Some(&moon.to_string()));
     assert_eq!(settings_model::value(key).unwrap()[""], moon);
     assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
+
+    rig.before("equicord:context-menu-patch", &menu).unwrap();
+    rig.after("test:switch", "{}");
+    for action in [
+        "status-presets-keep",
+        "status-presets-apply-0",
+        "status-presets-delete-0",
+    ] {
+        rig.click("context_menu", plugin, action, json!({"target":"account"}));
+        assert_eq!(settings_model::value(key).unwrap()[""], moon);
+        assert_eq!(rig.storage(plugin)["applied"], stored["applied"]);
+    }
     settings_model::write_quiet(key, None);
 }
 

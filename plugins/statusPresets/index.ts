@@ -162,6 +162,9 @@ definePlugin({
 
     contextMenus: {
         account(children) {
+            const userId = UserStore.getCurrentUser()?.id;
+            if (!userId) return;
+            const sameAccount = () => UserStore.getCurrentUser()?.id === userId;
             const current = getUserSettingLazy("status", "customStatus").getSetting();
             const items: Equicord.ContextMenuRow[] = [];
             const text = current?.text?.trim() ?? "";
@@ -169,6 +172,7 @@ definePlugin({
             if (current && (text || id || current.emojiName)) items.push({
                 id: "status-presets-keep", label: "Keep Current Status",
                 onClick() {
+                    if (!sameAccount()) return;
                     const emojiInfo = id || current.emojiName ? { id, name: current.emojiName || "", animated: false } : null;
                     const expires = Number(current.expiresAtMs);
                     const created = Number(current.createdAtMs) || Date.now();
@@ -184,13 +188,16 @@ definePlugin({
                     label: statusLabel(status),
                     emojiId: status.emojiInfo?.id ?? undefined,
                     disabled: status.emojiInfo?.id != null && !nitro,
-                    onClick: () => setStatus(status),
+                    onClick() {
+                        if (sameAccount()) setStatus(status);
+                    },
                     children: [{
                         id: "status-presets-delete-" + index,
                         label: "Delete Preset",
                         icon: "icons/Trash.svg",
                         danger: true,
                         onClick() {
+                            if (!sameAccount()) return;
                             const next = { ...settings.store.StatusPresets };
                             delete next[key];
                             settings.store.StatusPresets = next;

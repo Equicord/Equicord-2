@@ -3,12 +3,12 @@ import * as DataStore from "@api/DataStore";
 import { addExpressionPickerButton, updateExpressionPickerButton } from "@api/ExpressionPicker";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { ChannelStore, FrecencyStore, PermissionStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-import { inflateSync } from "fflate";
+import { deflateSync, inflateSync } from "fflate";
 import { getContextMessage } from "../viewRaw/messageContext";
 
 const STORE_KEY = "FavoriteAnything_items";
@@ -75,6 +75,7 @@ interface FavoriteEntry {
     kind?: "emoji" | "sticker";
     preview?: string;
     stickerId?: string;
+    attachmentId?: string;
     syncedUrl?: string;
     title?: string;
     description?: string;
@@ -94,10 +95,10 @@ function readFiles(settings: Equicord.FrecencySettings) {
             const data = inflateSync(bytes, { out: new Uint8Array(16384) });
             const [type, fields] = JSON.parse(new TextDecoder().decode(data));
             if (type !== 0 || !Array.isArray(fields)) continue;
-            const [, filename, size, path, contentType, title, description] = fields;
+            const [attachmentId, filename, size, path, contentType, title, description] = fields;
             if (path !== url.pathname || typeof filename !== "string") continue;
             files.push({
-                url: key, syncedUrl: key, filename,
+                url: key, syncedUrl: key, filename, attachmentId,
                 size: typeof size === "number" ? size : undefined,
                 contentType: typeof contentType === "string" ? contentType : undefined,
                 title: typeof title === "string" ? title : undefined,
@@ -126,6 +127,13 @@ const settings = definePluginSettings({
         description: "Generate file thumbnails locally instead of using an external service (placeholder.nin0.dev). Not compatible with mobile. Toggling this option will not affect existing favorites.",
     },
 });
+
+migratePluginSettings("FavoriteAnything", "FavouriteAnything");
+
+function fileSize(size = 0) {
+    const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, size)) / 10));
+    return `${Number((size / 1024 ** unit).toFixed(1))} ${["B", "KB", "MB", "GB"][unit]}`;
+}
 
 function filenameFromUrl(url: string): string {
     const parsed = URL.parse(url);
@@ -163,7 +171,12 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
 
     for (const a of msg.attachments ?? []) {
         if (attachmentId && String(a?.id) !== attachmentId) continue;
-        add(a?.url || a?.proxy_url, a?.title || a?.filename, {
+        if (a?.content_type === "image/gif" || /\.gif(?:[?#]|$)/i.test(a?.url)) continue;
+        const file = !/^(?:image|video)\//.test(a?.content_type ?? "") && !/\.(?:avif|jpe?g|png|webp|webm|mp4)$/i.test(a?.filename);
+        add(a?.url || a?.proxy_url, a?.filename, {
+            attachmentId: file ? a?.id : undefined,
+            title: a?.title,
+            description: a?.description,
             size: typeof a?.size === "number" ? a.size : undefined,
             contentType: typeof a?.content_type === "string" ? a.content_type : undefined,
             preview: typeof a?.placeholder_url === "string" ? a.placeholder_url : undefined,
@@ -206,7 +219,9 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         for (const c of nodes) {
             if (!c || typeof c !== "object") continue;
             // Components V2 File (type 13) / Media Gallery (type 12)
-            if (c.file?.url) add(c.file.url, c.name || c.file.filename, { size: c.size, contentType: c.file.content_type });
+            if (c.file?.url) add(c.file.url, c.name || c.file.filename, {
+                attachmentId: c.id, size: c.size, contentType: c.file.content_type, description: c.description,
+            });
             if (c.media?.url) add(c.media.url, c.description);
             if (Array.isArray(c.items)) visitComponents(c.items);
             if (Array.isArray(c.components)) visitComponents(c.components);
@@ -217,35 +232,65 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     return found;
 }
 
-async function toggleFavorites(items: FavoriteEntry[], messageId?: string): Promise<void> {
+let changes = Promise.resolve();
+
+function toggleFavorites(items: FavoriteEntry[], messageId?: string) {
     if (!items.length) return;
-    const ids = new Set(items.map(entryKey));
-    if ([...ids].every(id => favorites.some(f => entryKey(f) === id))) {
-        const run = currentRunId;
-        const selected = favorites.filter(f => ids.has(entryKey(f)));
-        for (const item of selected) {
-            if (!item.syncedUrl) continue;
-            try {
-                await FrecencyStore.setFavoriteGif({ url: item.syncedUrl, src: "", width: 0, height: 0, format: 0, favorite: false });
-            } catch {
-                showToast?.("Could not remove favorite.", "critical");
-                return;
+    const run = currentRunId;
+    changes = changes.then(async () => {
+        if (!active || run !== currentRunId) return;
+        const existing = new Map(favorites.map(entry => [entryKey(entry), entry]));
+        const remove = items.every(item => existing.has(entryKey(item)));
+        for (const item of items) {
+            let local = false;
+            const key = entryKey(item);
+            const previous = existing.get(key);
+            if (previous && !remove) continue;
+            const url = URL.parse(item.url);
+            if (remove && previous?.syncedUrl) {
+                await FrecencyStore.setFavoriteGif({ url: previous.syncedUrl, src: "", width: 0, height: 0, format: 0, favorite: false });
+            } else if (!remove && item.attachmentId && url?.protocol === "https:" && DISCORD_CDN_HOSTS.has(url.host)
+                && /^\/(?:ephemeral-)?attachments\//.test(url.pathname)) {
+                const name = (item.title?.trim() || item.filename).slice(0, 50);
+                const size = fileSize(item.size);
+                let thumbnail;
+                if (!settings.store.localThumbnails) {
+                    const base = new URL("https://placeholder.nin0.dev/image");
+                    base.searchParams.set("name", name);
+                    base.searchParams.set("subtitle", size);
+                    const result = await RestAPI.post({ url: "/unfurler/embed-urls", body: { urls: [base.href] } }).catch(() => null);
+                    const proxy = result?.body?.embeds?.[0]?.thumbnail?.proxy_url;
+                    if (typeof proxy === "string" && proxy.startsWith("https://")) thumbnail = proxy.split("#")[0];
+                }
+                if (!thumbnail) {
+                    const text = name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+                    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="110"><rect width="100%" height="100%" rx="10" fill="#242429"/><g font-family="sans-serif"><text x="16" y="48" fill="white" font-size="18">${text}</text><text x="16" y="78" fill="#bbb" font-size="14">${size}</text></g></svg>`;
+                    thumbnail = "data:image/svg+xml," + encodeURIComponent(svg);
+                }
+                const fields = [item.attachmentId, item.filename, item.size ?? 0, url.pathname, item.contentType ?? "", item.title, item.description];
+                const data = new TextEncoder().encode(JSON.stringify([0, fields]));
+                if (data.length > 16384) throw new Error("File metadata too large.");
+                const hash = deflateSync(data).toBase64().replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+                if (!active || run !== currentRunId) return;
+                await FrecencyStore.setFavoriteGif({
+                    url: item.url, src: thumbnail + "#" + hash, width: 160, height: 55, format: 0, favorite: true,
+                });
+                item.syncedUrl = item.url;
+                item.preview = thumbnail;
+            } else {
+                local = true;
             }
             if (!active || run !== currentRunId) return;
+            favorites = favorites.filter(f => entryKey(f) !== key);
+            if (!remove) favorites.unshift(item);
+            if (local) persistFavorites();
+            else publishFavorites();
         }
-        favorites = favorites.filter(f => !ids.has(entryKey(f)));
-        if (selected.every(item => item.syncedUrl)) {
-            publishFavorites();
-            refreshMessageAccessories(messageId);
-            return;
-        }
-    } else {
-        for (const item of items) {
-            if (!favorites.some(f => entryKey(f) === entryKey(item))) favorites.push(item);
-        }
-    }
-    persistFavorites();
-    refreshMessageAccessories(messageId);
+        refreshMessageAccessories(messageId);
+    }).catch(() => {
+        if (active && run === currentRunId) showToast?.("Could not update favorites.", "critical");
+    });
+    return changes;
 }
 
 function entryKey(entry: FavoriteEntry): string {
@@ -255,7 +300,8 @@ function entryKey(entry: FavoriteEntry): string {
     return url.href;
 }
 
-function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" {
+function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" | "file" {
+    if (entry.syncedUrl) return "file";
     if (entry.kind) return entry.kind;
     const url = URL.parse(entry.url);
     if (url && DISCORD_CDN_HOSTS.has(url.hostname)) {
@@ -279,6 +325,7 @@ function publishFavorites(): void {
             id: entryKey(entry),
             kind: entryKind(entry),
             label: entry.title?.trim() || entry.filename,
+            fileSize: entry.syncedUrl ? fileSize(entry.size) : undefined,
             src: previewSource(entry),
             unicode: entryKind(entry) === "emoji" && !entry.preview && !URL.parse(entry.url) ? entry.url : undefined,
             lottieId: entryKind(entry) === "sticker"

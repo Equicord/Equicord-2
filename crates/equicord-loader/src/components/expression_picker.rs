@@ -39,7 +39,13 @@ const COMPACT_GRID_WIDTH: f32 = 368.0;
 const TILE_GAP: f32 = 6.0;
 const SECTION_GAP: f32 = 12.0;
 const LABEL_HEIGHT: f32 = 16.0;
-const GROUPS: [(&str, &str); 3] = [("emoji", "Emoji"), ("sticker", "Stickers"), ("gif", "GIFs")];
+const GROUPS: [(&str, &str); 4] = [
+    ("emoji", "Emoji"),
+    ("sticker", "Stickers"),
+    ("gif", "GIFs"),
+    ("file", "Files"),
+];
+const ALL_FILTERS: u8 = (1 << GROUPS.len()) - 1;
 static FILTER_IDS: Places<{ GROUPS.len() }> = Places::new();
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.75, 1.0];
@@ -77,7 +83,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VIEW: AtomicU64 = AtomicU64::new(0);
 static HOVERED: AtomicU64 = AtomicU64::new(0);
-static FILTERS: AtomicU8 = AtomicU8::new(0b111);
+static FILTERS: AtomicU8 = AtomicU8::new(ALL_FILTERS);
 type StickerPreview = unsafe extern "C-unwind" fn(
     *mut [u64; 4],
     *const u8,
@@ -1004,7 +1010,7 @@ fn on_click(action: &str) {
     if let Some(index) = action
         .strip_prefix("filter:")
         .and_then(|s| s.parse::<u8>().ok())
-        .filter(|&i| i < 3)
+        .filter(|&i| usize::from(i) < GROUPS.len())
     {
         FILTERS.fetch_xor(1 << index, Relaxed);
         HOVERED.store(0, Relaxed);
@@ -1115,7 +1121,7 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
     let key = index as u64 + 1;
     let row = g.style(g.flex(g.div()), |s| {
         s.px::<2>(s.layout.size, size);
-        if kind == "gif" {
+        if matches!(kind, "gif" | "file") {
             s.px::<4>(s.layout.corner_radii, 5.0);
             s.background(SURFACE);
         }
@@ -1174,6 +1180,14 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
                     g.animated_cover_image(src, size, 5.0, hasher.finish())
                 }
                 Some(src) => g.image(src, media_size),
+                None if kind == "file" => {
+                    let title = name.chars().take(16).collect::<String>();
+                    let file = g.child(g.stack(4.0), g.text(&title, 12.0, 600.0, TEXT));
+                    g.child(
+                        file,
+                        g.text(entry["fileSize"].as_str().unwrap_or_default(), 11.0, 400.0, MUTED),
+                    )
+                }
                 None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
             }
         })
@@ -1387,7 +1401,11 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         body = g.child(body, tabs);
     }
     let category = extension.meta["mediaKind"].as_str();
-    let filters = if category.is_some() { 7 } else { FILTERS.load(Relaxed) };
+    let filters = if category.is_some() {
+        ALL_FILTERS
+    } else {
+        FILTERS.load(Relaxed)
+    };
     let mut toggles = g.style(g.flex(g.div()), |s| s.px::<2>(s.layout.gap, 6.0));
     if let Some(actions) = extension.meta["pickerActions"].as_array() {
         for action in actions {
@@ -1396,7 +1414,16 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
             }
         }
     }
-    for (index, (_, label)) in GROUPS.iter().enumerate() {
+    let entries = extension.meta["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let groups = if entries.iter().any(|item| item["kind"] == "file") {
+        &GROUPS[..]
+    } else {
+        &GROUPS[..GROUPS.len() - 1]
+    };
+    for (index, (_, label)) in groups.iter().enumerate() {
         if category.is_some() {
             break;
         }
@@ -1435,10 +1462,6 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         );
     }
     body = g.child(body, g.style(toggles, |s| s.flex_shrink(0.0)));
-    let entries = extension.meta["items"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     if category == Some("gif") {
         return g.child(body, gif_gallery(g, extension, entries, gallery_height));
@@ -1446,7 +1469,7 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
     let mut sections = g.stack(SECTION_GAP);
     let mut section_count = 0;
     let mut content_height = 0.0;
-    for (group, (kind, label)) in GROUPS.iter().enumerate() {
+    for (group, (kind, label)) in groups.iter().enumerate() {
         if category.is_some_and(|value| value != *kind) || filters & (1 << group) == 0 {
             continue;
         }

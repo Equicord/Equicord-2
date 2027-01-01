@@ -21272,6 +21272,100 @@ fn ghosted_rechecks_filtered_dms_without_waiting_for_another_message() {
 }
 
 #[test]
+fn favorite_anything_syncs_a_file_with_its_thumbnail_and_original_metadata() {
+    for local in [true, false] {
+        let mut rig = Rig::new();
+        let plugin = "FavoriteAnything";
+        settings_model::set("plugins.FavoriteAnything.localThumbnails", local);
+        crate::plugin_api::frecency::reset();
+        crate::api::state::reset();
+        let url = "https://cdn.discordapp.com/attachments/111/777/Snow.txt?ex=ffffffff";
+        crate::api::state::ingest("MESSAGE_CREATE",&json!({
+        "id":"222","channel_id":"111","message_snapshots":[{"message":{"attachments":[
+            {"id":"777","url":url,"filename":"Snow.txt","title":"雪 <&>","size":40,"content_type":"text/plain","description":"notes"}
+        ]}}]
+    }).to_string());
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = requests.clone();
+        crate::api::rest::set_test_mock(Some(move |req: &Value| {
+            sink.lock().unwrap().push(req.clone());
+            let text = if req["path"] == "/unfurler/embed-urls" {
+                json!({"embeds":[{"thumbnail":{"proxy_url":"https://images-ext-1.discordapp.net/preview"}}]})
+            } else {
+                json!({"settings":"EgIQAQ=="})
+            }
+            .to_string();
+            Ok(crate::api::rest::Response {
+                status: 200,
+                headers: Default::default(),
+                bytes: text.as_bytes().to_vec(),
+                text,
+            })
+        }));
+        rig.builtin(plugin);
+        rig.pump();
+        let item = "vc-favorite-anything";
+        let menu = json!({"navId":"message","channelId":"111","messageId":"222","attachmentId":"777",
+        "rows":[{"owner":plugin,"target":"message","id":item}],"answers":{}});
+        rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string());
+        rig.click(
+            "context_menu",
+            plugin,
+            item,
+            json!({"target":"message","channelId":"111","messageId":"222","attachmentId":"777"}),
+        );
+        let calls = requests.lock().unwrap();
+        let calls = if local {
+            calls.as_slice()
+        } else {
+            let preview = calls[0]["body"]["urls"][0].as_str().unwrap();
+            assert!(preview.starts_with("https://placeholder.nin0.dev/image?"));
+            assert!(!preview.contains("notes") && !preview.contains("attachments"));
+            &calls[1..]
+        };
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().all(|call| call["path"] == "/users/@me/settings-proto/2"));
+        assert_eq!(calls[0]["method"], "GET");
+        assert_eq!(calls[1]["method"], "PATCH");
+        let saved: Value = serde_json::from_str(&crate::plugin_api::frecency::current()).unwrap();
+        let item = &saved["favoriteGifs"]["gifs"][url];
+        assert_eq!(item["format"], 0);
+        let (thumb, meta) = item["src"].as_str().unwrap().split_once('#').unwrap();
+        if local {
+            assert!(thumb.starts_with("data:image/svg+xml,") && !thumb.contains("<&>"));
+        } else {
+            assert_eq!(thumb, "https://images-ext-1.discordapp.net/preview");
+        }
+        let bytes =
+            miniz_oxide::inflate::decompress_to_vec_with_limit(&crate::bridge::b64_decode(meta), 16384).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!([
+                0,
+                [
+                    "777",
+                    "Snow.txt",
+                    40,
+                    "/attachments/111/777/Snow.txt",
+                    "text/plain",
+                    "雪 <&>",
+                    "notes"
+                ]
+            ])
+        );
+        let picker = crate::plugin_api::extensions::visible_for_slot("expression_picker")
+            .into_iter()
+            .find(|e| e.owner == plugin)
+            .unwrap();
+        assert_eq!(picker.meta["items"][0]["label"], "雪 <&>");
+        assert_eq!(picker.meta["items"][0]["kind"], "file");
+        assert_eq!(picker.meta["items"][0]["fileSize"], "40 B");
+        crate::api::state::reset();
+        crate::plugin_api::frecency::reset();
+    }
+}
+
+#[test]
 fn favorite_anything_reads_synced_files_without_importing_them_locally() {
     let mut rig = Rig::new();
     let plugin = "FavoriteAnything";

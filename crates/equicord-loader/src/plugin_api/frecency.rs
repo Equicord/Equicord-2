@@ -133,13 +133,15 @@ pub fn gif_patch(input: &Value) -> Option<String> {
     }
     if add {
         let src = input["src"].as_str()?.as_bytes();
-        if !src.starts_with(b"https://") || src.len() > 4096 || order >= u64::from(u32::MAX) {
+        let format = input["format"].as_u64()?.min(2);
+        let thumbnail = format == 0 && src.starts_with(b"data:image/svg+xml,") && src.contains(&b'#');
+        if (!src.starts_with(b"https://") && !thumbnail) || src.len() > 4096 || order >= u64::from(u32::MAX) {
             return None;
         }
         let mut value = Vec::new();
         put_len(&mut value, 2, src);
         for (key, n) in [
-            (1, input["format"].as_u64()?.min(2)),
+            (1, format),
             (3, input["width"].as_u64()?.clamp(1, 65535)),
             (4, input["height"].as_u64()?.clamp(1, 65535)),
             (5, order + 1),

@@ -2305,6 +2305,52 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
+#[cfg(test)]
+fn text_input_label(image: &Image, new: usize, child: usize) -> Result<usize, String> {
+    let site = anchor(image, b"ti-helper")?;
+    let (start, end) = image.function_bounds(site).ok_or("text input story missing")?;
+    let first = usize::from(!image.arm64);
+    let mut previous = None;
+    let mut labels = Vec::new();
+    flow::walk::<()>(image, start, end, |ins, state| {
+        let target = match ins.op {
+            Op::Call(ops::Target::Direct(at)) => Some(at),
+            Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+            Op::Call(_) => None,
+            _ => return ControlFlow::Continue(()),
+        };
+        if ins.at > site
+            && previous == Some(new)
+            && let Some(setter) = target
+            && matches!(state.argument(first), Value::Stack(_))
+            && let Value::Address(text) = state.argument(first + 1)
+            && let Value::Constant(len) = state.argument(first + 2)
+            && let Some(label @ (b"Example Label" | b"Read Only" | b"Character count")) = image.read(text, len as usize)
+        {
+            labels.push((label, setter));
+        }
+        previous = target;
+        ControlFlow::Continue(())
+    });
+    let [
+        (b"Example Label", setter),
+        (b"Read Only", second),
+        (b"Character count", third),
+    ] = labels[..]
+    else {
+        return Err("text input labels missing".into());
+    };
+    if setter != second || setter != third {
+        return Err("text input label setters disagree".into());
+    }
+    let (_, end) = image.function_bounds(setter).ok_or("text input label setter missing")?;
+    if output_size(image, setter, end - setter) != Some(text_input_size(image, child)?) {
+        return Err("text input label size differs".into());
+    }
+    arguments::forwards(image, setter, first + 3).map_err(|err| err.describe("text input label"))?;
+    Ok(setter)
+}
+
 fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
     let release = image
         .function_start(anchor(image, b"focus handle missing")?)
@@ -4966,6 +5012,11 @@ mod tests {
         pins.pin("status.field_offset", Offset(editor.field));
         pins.pin("status.timer_offset", Offset(editor.timer));
         let editor_at = i.value_at + size_of::<SharedString>();
+        pins.address(
+            "inputs.label",
+            text_input_label(&image, i.input_new, i.input_child).unwrap(),
+        );
+        assert!(text_input_label(&image, i.field_new, i.input_child).is_err());
         pins.address("inputs.focus", field_focus(&image, i.lookup, editor_at).unwrap());
         assert!(field_focus(&image, i.lookup, editor_at + 8).is_err());
         pins.address("inputs.lookup", i.lookup.function);

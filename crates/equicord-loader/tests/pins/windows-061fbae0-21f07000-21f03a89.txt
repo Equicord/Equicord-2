@@ -646,6 +646,7 @@ modal.functions.inputs.focus = 0xb35e060
 modal.functions.inputs.input_child = 0xf54a8cb
 modal.functions.inputs.input_new = 0xa6cdea0
 modal.functions.inputs.input_size = 0x310
+modal.functions.inputs.label = 0xf50e156
 modal.functions.inputs.lookup = 0xb8ed1a0
 modal.functions.inputs.value_offset = 0x98
 modal.functions.profile.context = 0xa2afbe3

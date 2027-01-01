@@ -5825,6 +5825,76 @@ fn relationship_notifier_uses_ready_before_an_older_sync_finishes() {
 }
 
 #[test]
+fn relationship_notifier_fetches_removed_users_it_has_no_name_for() {
+    use crate::api::{datastore, rest, state};
+    use crate::plugin_api::notifications;
+
+    let mut rig = Rig::new();
+    state::reset();
+    rest::set_test_mock(Some(|req: &Value| {
+        let (status, text) = match req["path"].as_str().unwrap() {
+            "/users/848339671629299742" => (200, r#"{"username":"thororen","avatar":"hash"}"#),
+            "/users/1" => (200, r#"{"username":"nobody"}"#),
+            _ => (404, "{}"),
+        };
+        Ok(rest::Response {
+            status,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text: text.to_owned(),
+        })
+    }));
+    notifications::clear_log();
+    for (key, value) in [
+        ("guilds", json!({"equicord:Map":[]})),
+        ("groups", json!({"equicord:Map":[]})),
+        (
+            "friends",
+            json!({"friends":["848339671629299742","2"],"requests":["1"]}),
+        ),
+    ] {
+        datastore::set(None, format!("relationship-notifier-{key}-5"), value).unwrap();
+    }
+    rig.builtin("RelationshipNotifier");
+    let ready = json!({
+        "user":{"id":"5"}, "guilds":[], "private_channels":[],
+        "relationships":[{"id":"848339671629299742","type":3},{"id":"3","type":1}]
+    });
+    rig.after("READY", &ready.to_string());
+    rig.pump();
+    let drain = || {
+        let entries = notifications::log_entries();
+        notifications::clear_log();
+        let mut entries = entries.as_array().unwrap().clone();
+        entries.reverse();
+        entries
+    };
+    let entries = drain();
+    let bodies: Vec<_> = entries.iter().map(|entry| &entry["body"]).collect();
+    assert_eq!(
+        bodies,
+        [
+            "You are no longer friends with thororen.",
+            "You are no longer friends with 2.",
+            "Friend request from nobody has been revoked.",
+        ]
+    );
+    assert!(entries[0].to_string().contains("/avatars/848339671629299742/hash.png"));
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"848339671629299742","type":3}"#);
+    rig.pump();
+    assert_eq!(drain()[0]["body"], "A friend request from thororen has been removed.");
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"3","type":1}"#);
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"6"},"guilds":[],"private_channels":[],"relationships":[]}"#,
+    );
+    rig.pump();
+    assert!(drain().is_empty());
+    rest::clear_test_mock();
+    state::reset();
+}
+
+#[test]
 fn relationship_notifier_toasts_removals_offline_and_live() {
     use crate::plugin_api::notifications::{CARDS, card};
 

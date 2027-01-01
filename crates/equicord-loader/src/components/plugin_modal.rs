@@ -1092,6 +1092,24 @@ pub(super) fn render_checkbox(g: &Gpui, node: &Value) -> Div {
     g.child(g.child(row, box_div), label)
 }
 
+pub(crate) fn render_mention(
+    g: &Gpui,
+    node: &Value,
+    color: [f32; 4],
+    place: impl FnOnce(&str) -> Option<&'static str>,
+) -> Div {
+    let id = node["userId"].as_str().unwrap_or_default();
+    let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+    if let Ok(user) = id.parse()
+        && crate::plugin_api::extensions::is_snowflake(user)
+        && let Some(place) = place(id)
+        && let Some(mention) = g.user_mention(place, name, user)
+    {
+        return mention;
+    }
+    g.text(name, 14.0, 600.0, color)
+}
+
 pub(crate) fn render_scroll(g: &Gpui, id: &'static str, node: &Value, mut render: impl FnMut(&Value) -> Div) -> Div {
     let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
     let mut inner = g.stack(gap);
@@ -1362,18 +1380,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             })
         }
         "badge" => render_badge(g, node),
-        "user_mention" => {
-            let id = node["userId"].as_str().unwrap_or_default();
-            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-            if let Ok(user) = id.parse()
-                && crate::plugin_api::extensions::is_snowflake(user)
-                && let Some(place) = place(PlaceKind::Button, id)
-                && let Some(mention) = g.user_mention(place, name, user)
-            {
-                return mention;
-            }
-            g.text(name, 14.0, 600.0, TEXT)
-        }
+        "user_mention" => render_mention(g, node, TEXT, |id| place(PlaceKind::Button, id)),
         "avatar" => render_avatar(g, node),
         "perm_icon" => {
             let allowed = node["state"].as_str() != Some("denied");

@@ -93,7 +93,7 @@ function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode
         align: "center",
         gap: 8,
         children: [
-            u.iconURL ? { type: "image", src: u.iconURL, size: 24, radius: 12 } : { type: "avatar", userId: u.id, name: u.username, size: 24 },
+            { type: "avatar", userId: u.id, name: u.username, src: u.iconURL, size: 24 },
             { type: "user_mention", userId: u.id, name: u.tag },
             { type: "text", text: (owner ? "(owner) " : "") + seen, color: "muted" },
             ...(openUserProfile ? [{

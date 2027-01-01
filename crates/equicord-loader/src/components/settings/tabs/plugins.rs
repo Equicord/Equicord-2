@@ -1050,7 +1050,7 @@ fn maybe_mark_component_restart(plugin: &str, key: &str) {
     }
 }
 
-fn component_button(token: &'static str) {
+fn component_button(token: &str) {
     mask_component_input();
     let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
@@ -1852,16 +1852,7 @@ fn render_extension_tree(
         }
         "avatar" => crate::components::plugin_modal::render_avatar(g, node),
         "user_mention" => {
-            let id = node["userId"].as_str().unwrap_or_default();
-            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-            if let Ok(user) = id.parse()
-                && crate::plugin_api::extensions::is_snowflake(user)
-                && let Some(place) = next()
-                && let Some(mention) = g.user_mention(place, name, user)
-            {
-                return mention;
-            }
-            g.text(name, 14.0, 600.0, extension_text_color(None))
+            crate::components::plugin_modal::render_mention(g, node, extension_text_color(None), |_| next())
         }
         "badge" => crate::components::plugin_modal::render_badge(g, node),
         "text" => {
@@ -2025,6 +2016,19 @@ fn drag_target(g: &Gpui, div: Div, plugin: &str, key: &str, node: &Value) -> Div
     })
 }
 
+fn component_places(plugin: &'static str, key: &'static str) -> impl Fn() -> Option<&'static str> {
+    static TAB_CONTROLS: Places<16384> = Places::new();
+    let controls = Cell::new(0);
+    move || {
+        let index = controls.replace(controls.get() + 1);
+        if key == "$tab" {
+            TAB_CONTROLS.get(index, || format!("settings-tab-control-{index}"))
+        } else {
+            interned(&format!("component\x1f{plugin}\x1f{key}\x1f{index}")).ok()
+        }
+    }
+}
+
 pub(in crate::components::settings) fn render_ui_node(
     g: &Gpui,
     plugin: &'static str,
@@ -2032,6 +2036,18 @@ pub(in crate::components::settings) fn render_ui_node(
     node: &Value,
     depth: usize,
     scroll: Option<(f32, f32)>,
+) -> Div {
+    render_component(g, plugin, key, node, depth, scroll, &component_places(plugin, key))
+}
+
+fn render_component(
+    g: &Gpui,
+    plugin: &'static str,
+    key: &'static str,
+    node: &Value,
+    depth: usize,
+    scroll: Option<(f32, f32)>,
+    next: NextPlace,
 ) -> Div {
     if depth >= MAX_UI_NODE_DEPTH {
         return g.div();
@@ -2043,14 +2059,14 @@ pub(in crate::components::settings) fn render_ui_node(
                 return g.div();
             };
             crate::components::plugin_modal::render_scroll(g, place, node, |child| {
-                render_ui_node(g, plugin, key, child, depth + 1, None)
+                render_component(g, plugin, key, child, depth + 1, None, next)
             })
         }
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                stack = g.child(stack, render_component(g, plugin, key, child, depth + 1, scroll, next));
             }
             drag_target(g, stack, plugin, key, node)
         }
@@ -2067,7 +2083,10 @@ pub(in crate::components::settings) fn render_ui_node(
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                container = g.child(
+                    container,
+                    render_component(g, plugin, key, child, depth + 1, scroll, next),
+                );
             }
             container
         }
@@ -2084,7 +2103,10 @@ pub(in crate::components::settings) fn render_ui_node(
             };
             let mut container = g.card(gap, padding, background, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                container = g.child(
+                    container,
+                    render_component(g, plugin, key, child, depth + 1, scroll, next),
+                );
             }
             drag_target(g, container, plugin, key, node)
         }
@@ -2097,6 +2119,7 @@ pub(in crate::components::settings) fn render_ui_node(
             }
             g.text(raw.split('~').nth(1).unwrap_or(raw), 13.0, 0.0, TEXT)
         }
+        "user_mention" => crate::components::plugin_modal::render_mention(g, node, TEXT, |_| next()),
         "avatar" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
@@ -2249,7 +2272,7 @@ pub(in crate::components::settings) fn render_ui_node(
             input["type"] = "input".into();
             let field = g.child(
                 row(g, 8.0, START),
-                render_ui_node(g, plugin, key, &input, depth + 1, scroll),
+                render_component(g, plugin, key, &input, depth + 1, scroll, next),
             );
             let action = node["action"].as_str().unwrap_or_default();
             let (false, Ok(token)) = (node["disabled"] == true, node_token(plugin, key, action, node)) else {
@@ -2347,18 +2370,22 @@ pub(in crate::components::settings) fn render_ui_node(
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let Ok(token) = node_token(plugin, key, action, node) else {
-                return g.div();
-            };
+
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             if let Some((image, size)) = g.button_image(node, 28.0) {
+                let Ok(token) = node_token(plugin, key, action, node) else {
+                    return g.div();
+                };
                 let tooltip = node["tooltip"].as_str().unwrap_or(raw_label);
                 let (_, _, bg) = Gpui::slot_icon_colors(node);
                 return g.slot_glyph_button(token, tooltip, image, size, 4.0, bg, component_button);
             }
             if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
+                let Ok(token) = node_token(plugin, key, action, node) else {
+                    return g.div();
+                };
                 let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
                 g.slot_icon_button(
@@ -2386,11 +2413,23 @@ pub(in crate::components::settings) fn render_ui_node(
                     Some("medium") => MEDIUM,
                     _ => SMALL,
                 };
-                if !disabled && icon.is_some() {
-                    g.button_for_icon(g.div(), token, label, variant, size, icon, component_button)
-                } else {
-                    g.button_for_with(g.div(), token, label, variant, size, disabled, component_button)
+                let Some(place) = next() else { return g.div() };
+                if disabled {
+                    return g.button_for_with(g.div(), place, label, variant, size, true, component_button);
                 }
+                let token = format!("{plugin}\x1f{key}\x1f{action}");
+                let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty());
+                g.button_for_owned(
+                    g.div(),
+                    place,
+                    &token,
+                    label,
+                    variant,
+                    size,
+                    icon,
+                    tooltip,
+                    component_button,
+                )
             }
         }
         "icon_grid" => {
@@ -3135,6 +3174,20 @@ mod tests {
         assert_eq!(super::picked_color(&alpha, 0.0), Some((token, "#0a801e00".into())));
         let blue = super::color_slider_arg(token, "0a801e00", 4);
         assert_eq!(super::picked_color(&blue, 1.0), Some((token, "#0a80ff00".into())));
+    }
+
+    #[test]
+    fn settings_tabs_reuse_places_across_large_user_lists() {
+        let next = super::component_places("IRememberYou", "$tab");
+        let first = next().unwrap();
+        for _ in 1..3000 {
+            assert_ne!(next().unwrap(), first);
+        }
+        assert!(core::ptr::eq(
+            first,
+            super::component_places("IRememberYou", "$tab")().unwrap()
+        ));
+        assert_ne!(first, super::component_places("IRememberYou", "other")().unwrap());
     }
 
     #[test]

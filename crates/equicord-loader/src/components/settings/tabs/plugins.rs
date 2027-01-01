@@ -2049,7 +2049,7 @@ pub(in crate::components::settings) fn render_ui_node(
                 color[3] *= 0.15;
                 color
             } else {
-                SURFACE
+                crate::components::plugin_modal::parse_color(node["background"].as_str(), SURFACE)
             };
             let mut container = g.card(gap, padding, background, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
@@ -2089,13 +2089,8 @@ pub(in crate::components::settings) fn render_ui_node(
             let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
-            let color = match node["color"].as_str() {
-                Some("muted") => MUTED,
-                Some("danger") => RED,
-                Some("link") => LINK,
-                _ => TEXT,
-            };
-            let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
+            let raw = node["color"].as_str();
+            let color = crate::components::plugin_modal::node_text_color(g, raw, extension_text_color(raw));
             let label = g.text(text, size, weight, color);
             if let Some(width) = node["width"].as_f64().filter(|&w| w > 0.0) {
                 let box_div = g.style(g.div(), |style| {

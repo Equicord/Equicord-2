@@ -2514,6 +2514,8 @@ fn parse_edit_lines(val: &Value) -> Vec<EditHistoryLine> {
 /// messages, hidden media, edited text, deleted styling, colored edit diffs, or injected embeds
 /// even for uncached historical rows.
 pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool {
+    use crate::api::gateway::PatchMode;
+
     let Some(fields) = patch.as_object() else {
         return false;
     };
@@ -2532,7 +2534,11 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
                 .or_else(|| state.channels.get(channel_id)?.0.as_deref());
             let fields = Map::from_iter([("content".to_owned(), Value::String(text.to_owned()))]);
             Some(crate::api::gateway::queue_message_patch(
-                channel_id, message_id, guild, &fields, false,
+                channel_id,
+                message_id,
+                guild,
+                &fields,
+                PatchMode::Display,
             ))
         })
         .flatten()
@@ -2582,7 +2588,7 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
                     message_id,
                     guild_id.as_deref(),
                     fields,
-                    !cached,
+                    if cached { PatchMode::Cached } else { PatchMode::Refresh },
                 );
             refresh_after_delivery = native && !cached;
             if native {
@@ -2948,6 +2954,46 @@ mod tests {
             next_history_read(worker, 765432109876543210, second),
             HistoryWork::Done
         ));
+    }
+
+    #[test]
+    fn display_updates_coalesce_without_filling_the_local_event_queue() {
+        use crate::api::gateway;
+
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let channel = "123456789012345678";
+        let first = 234567890123456789u64;
+        reset();
+        gateway::enable_local();
+        let mut accepted = 0;
+        for index in 0..80 {
+            let id = (first + index).to_string();
+            ingest(
+                "MESSAGE_CREATE",
+                &json!({"id":id,"channel_id":channel,"content":"original"}).to_string(),
+            );
+            for text in ["translated", "original"] {
+                let patch = json!({"__equicordDisplayContent":{"original":"original","text":text}});
+                accepted += usize::from(patch_message(channel, &id, &patch));
+            }
+        }
+        ingest(
+            "MESSAGE_UPDATE",
+            &json!({"id":first.to_string(),"channel_id":channel,"content":"edited"}).to_string(),
+        );
+        let queued = gateway::dispatch_local("TYPING_START", "{}");
+        let frames: Vec<_> = std::iter::from_fn(gateway::next_local_frame).collect();
+        gateway::disable_local();
+        assert_eq!(accepted, 160);
+        assert!(queued.is_ok());
+        assert_eq!(frames.len(), 80);
+        for (i, frame) in frames[..79].iter().enumerate() {
+            let event: Value = serde_json::from_slice(&frame.bytes).unwrap();
+            assert_eq!(event["d"]["content"], "original");
+            assert_eq!(event["d"]["id"], (first + i as u64 + 1).to_string());
+        }
+        assert!(frames.last().unwrap().updated_message.is_none());
+        reset();
     }
 
     #[test]

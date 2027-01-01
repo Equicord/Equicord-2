@@ -198,6 +198,13 @@ pub const LOCAL_EVENTS: [&str; 11] = [
     "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
+const DISPLAY_QUEUE: usize = 256;
+
+pub(crate) enum PatchMode {
+    Display,
+    Cached,
+    Refresh,
+}
 
 enum LocalEvent {
     Gateway(&'static str, String),
@@ -206,8 +213,22 @@ enum LocalEvent {
         message_id: String,
         guild_id: Option<String>,
         fields: Map<String, Value>,
-        refresh_accessories: bool,
+        mode: PatchMode,
     },
+}
+
+impl LocalEvent {
+    fn display_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::MessagePatch {
+                channel_id,
+                message_id,
+                mode: PatchMode::Display,
+                ..
+            } => Some((channel_id, message_id)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct LocalFrame {
@@ -256,8 +277,19 @@ fn enqueue_local_event(event: LocalEvent) -> Result<(), String> {
     if !LOCAL_READY.load(Ordering::Acquire) {
         return Err("local events are not available".to_owned());
     }
-    if local.len() >= LOCAL_QUEUE {
-        return Err(format!("{LOCAL_QUEUE} local events are already waiting"));
+    let display = event.display_target();
+    if let Some(target) = display {
+        local.retain(|queued| queued.display_target() != Some(target));
+    }
+    let limit = if display.is_some() { DISPLAY_QUEUE } else { LOCAL_QUEUE };
+    if local.len() >= limit
+        && local
+            .iter()
+            .filter(|e| e.display_target().is_some() == display.is_some())
+            .count()
+            >= limit
+    {
+        return Err(format!("{limit} local events are already waiting"));
     }
     local.push_back(event);
     LOCAL_PENDING.store(true, Ordering::Release);
@@ -273,7 +305,7 @@ pub fn queue_message_patch(
     message_id: &str,
     guild_id: Option<&str>,
     fields: &Map<String, Value>,
-    refresh_accessories: bool,
+    mode: PatchMode,
 ) -> bool {
     if !LOCAL_READY.load(Ordering::Acquire)
         || ![channel_id, message_id]
@@ -293,7 +325,7 @@ pub fn queue_message_patch(
             message_id: message_id.to_owned(),
             guild_id: guild_id.map(str::to_owned),
             fields,
-            refresh_accessories,
+            mode,
         })
         .is_ok()
 }
@@ -339,7 +371,7 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
             message_id,
             guild_id,
             mut fields,
-            refresh_accessories,
+            mode,
         } => {
             fields.insert("channel_id".into(), Value::String(channel_id.clone()));
             fields.insert("id".into(), Value::String(message_id.clone()));
@@ -352,7 +384,7 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
                 Some(LocalMessageUpdate {
                     channel_id,
                     message_id,
-                    refresh_accessories,
+                    refresh_accessories: matches!(mode, PatchMode::Refresh),
                 }),
             )
         }

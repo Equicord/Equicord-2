@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::locate::functions_referencing;
+use super::media_playback_speed::SPEEDS;
 use crate::components::gpui::{self, Gpui};
 use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Holder, Value};
@@ -59,8 +60,7 @@ impl Restore {
             position,
             rate: request["rate"]
                 .as_f64()
-                .filter(|r| [0.5, 0.75, 1., 1.25, 1.5, 2.].contains(r))
-                .map(|r| r as f32),
+                .and_then(|rate| SPEEDS.iter().copied().find(|&speed| f64::from(speed) == rate)),
             playing: request["playing"].as_bool()?,
             requested: Instant::now(),
         })
@@ -590,7 +590,9 @@ fn voice_restore_only_reaches_the_requested_row_once() {
     assert!(request.playing);
     assert_eq!(request.rate, None);
     for (rate, expected) in [
+        (0.25, Some(0.25)),
         (0.5, Some(0.5)),
+        (3.5, Some(3.5)),
         (1.25, Some(1.25)),
         (1.33, None),
         (0., None),

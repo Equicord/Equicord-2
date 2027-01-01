@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use crate::api::settings_model;
 use crate::patches::locate::follow_tail_branches;
+use crate::patches::media_playback_speed::SPEEDS;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Value};
 use crate::utils::image::{Callees, Image};
@@ -82,6 +84,11 @@ pub(super) extern "C-unwind" fn next(current: f32) -> f32 {
     if let Some(requested) = REQUESTED.take() {
         return requested;
     }
+    if settings_model::get("plugins.MediaPlaybackSpeed.enabled")
+        && let Some(i) = SPEEDS.iter().position(|&speed| speed == current)
+    {
+        return SPEEDS[(i + 1) % SPEEDS.len()];
+    }
     // SAFETY: this is the original f32 speed cycle called between reading and saving the rate.
     let original: extern "C-unwind" fn(f32) -> f32 = unsafe { std::mem::transmute(RATE.get().unwrap().next) };
     original(current)
@@ -89,15 +96,19 @@ pub(super) extern "C-unwind" fn next(current: f32) -> f32 {
 
 #[test]
 fn voice_restore_rate_only_changes_one_click() {
+    use crate::api::settings_model::tests::{LOCK, swap_store};
+
     extern "C-unwind" fn original(current: f32) -> f32 {
-        assert_eq!(current, 1.);
-        1.5
+        current + 0.5
     }
     extern "C-unwind" fn change(_: *mut u8, cx: usize) {
         assert_eq!(cx, 73);
         assert_eq!(next(1.), 1.25);
         assert_eq!(next(1.), 1.5);
     }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut previous = std::collections::BTreeMap::new();
+    swap_store(&mut previous);
     let rate = RATE.get_or_init(|| Rate {
         change: change as *const () as usize,
         site: 0,
@@ -106,4 +117,12 @@ fn voice_restore_rate_only_changes_one_click() {
     // SAFETY: the test handler ignores the player and calls the local speed cycle.
     unsafe { rate.apply(std::ptr::null_mut(), 73, 1.25) };
     assert_eq!(next(1.), 1.5);
+    swap_store(&mut std::collections::BTreeMap::from([(
+        "plugins.MediaPlaybackSpeed.enabled".into(),
+        true.into(),
+    )]));
+    assert_eq!(next(1.), 1.25);
+    assert_eq!(next(2.75), 3.);
+    assert_eq!(next(3.5), 0.25);
+    swap_store(&mut previous);
 }

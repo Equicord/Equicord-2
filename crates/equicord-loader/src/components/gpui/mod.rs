@@ -2152,7 +2152,7 @@ impl Gpui {
             wide,
             icon,
             disabled,
-            false,
+            None,
             action,
             &BUTTON_CALLBACK,
         )
@@ -2179,7 +2179,7 @@ impl Gpui {
             false,
             icon,
             false,
-            false,
+            None,
             action,
             &BUTTON_FOR_CALLBACK,
         )
@@ -2197,6 +2197,22 @@ impl Gpui {
         icon: Option<&'static str>,
         click: fn(&str),
     ) -> Div {
+        self.button_for_owned(parent, id, arg, label, variant, size, icon, None, click)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_for_owned(
+        &self,
+        parent: Div,
+        id: &'static str,
+        arg: &str,
+        label: &str,
+        variant: u8,
+        size: u8,
+        icon: Option<&'static str>,
+        tooltip: Option<&str>,
+        click: fn(&str),
+    ) -> Div {
         let [arg, len] = leaked_text::leak(arg);
         self.any_button_with(
             parent,
@@ -2207,7 +2223,7 @@ impl Gpui {
             false,
             icon,
             false,
-            false,
+            tooltip,
             [click as usize, arg, len],
             &OWNED_BUTTON_FOR_CALLBACK,
         )
@@ -2234,7 +2250,7 @@ impl Gpui {
             false,
             None,
             disabled,
-            false,
+            None,
             action,
             &BUTTON_FOR_CALLBACK,
         )
@@ -2249,7 +2265,13 @@ impl Gpui {
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
-        self.any_button_with(parent, id, label, variant, 1, false, None, false, false, action, vtable)
+        self.any_button_with(parent, id, label, variant, 1, false, None, false, None, action, vtable)
+    }
+
+    fn tooltip_fields() -> Option<(usize, usize)> {
+        let &(text, position) = modal::TOOLTIP.get()?;
+        let size = CONTROLS.get()?.builders.button_size;
+        (text.checked_add(size_of::<SharedString>())? <= size && position < size).then_some((text, position))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2263,7 +2285,7 @@ impl Gpui {
         wide: bool,
         icon: Option<&'static str>,
         disabled: bool,
-        tooltip: bool,
+        tooltip: Option<&str>,
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
@@ -2307,8 +2329,18 @@ impl Gpui {
             if let (true, Some(&(_, at))) = (disabled, BUTTON_FIELDS.get()) {
                 button.0[at] = 1;
             }
-            // With a position and no text Mana shows the label.
-            if let (true, Some(&(_, position))) = (tooltip, modal::TOOLTIP.get()) {
+            if let Some(hint) = tooltip
+                && let Some((at, position)) = Self::tooltip_fields()
+            {
+                if hint != label {
+                    // SAFETY: the fresh button owns its initially empty Option<SharedString>.
+                    button
+                        .0
+                        .as_mut_ptr()
+                        .add(at)
+                        .cast::<SharedString>()
+                        .write_unaligned(SharedString::owned(hint));
+                }
                 button.0[position] = 0;
             }
             if !disabled {
@@ -2957,7 +2989,7 @@ impl Gpui {
             true,
             None,
             false,
-            !tooltip.is_empty(),
+            (!tooltip.is_empty()).then_some(tooltip),
             action,
             vtable,
         );

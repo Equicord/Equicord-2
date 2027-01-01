@@ -1981,7 +1981,17 @@ fn render_extension_tree(
             if disabled {
                 g.button_for_with(g.div(), place, label, variant, SMALL, true, ext_node_button)
             } else {
-                g.button_for_icon_owned(g.div(), place, &token, label, variant, SMALL, icon, ext_node_button)
+                g.button_for_owned(
+                    g.div(),
+                    place,
+                    &token,
+                    label,
+                    variant,
+                    SMALL,
+                    icon,
+                    node["tooltip"].as_str().filter(|s| !s.is_empty()),
+                    ext_node_button,
+                )
             }
         }
         _ => g.div(),

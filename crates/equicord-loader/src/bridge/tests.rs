@@ -11037,6 +11037,74 @@ fn who_reacted_renders_profiles_and_caches_history() {
 }
 
 #[test]
+fn voice_message_transcriber_chooses_language_and_action_per_modal() {
+    let mut rig = Rig::new();
+    let name = "VoiceMessageTranscriber";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(label, _)| label.starts_with("voiceMessageTranscriber"))
+        .unwrap();
+    settings_model::set("plugins.VoiceMessageTranscriber.embed", false);
+    settings_model::put("plugins.VoiceMessageTranscriber.language", json!("auto"));
+    settings_model::set("plugins.VoiceMessageTranscriber.translate", false);
+    rig.load(name, &[
+        "((equicord) => {\n", code,
+        r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, message: () => ({id:"22",attachments:[{url:"https://example.invalid/test.ogg",filename:"test.ogg"}]})},
+            native: { transcribeVoiceMessage(request) {
+                equicord.storage.set("requests", [...(equicord.storage.get("requests") || []), request]);
+                return true;
+            }},
+            ui: {...equicord.ui, modals: {...equicord.ui.modals,
+                open(options) {
+                    equicord.storage.set("title", options.title);
+                    Promise.resolve().then(() => {
+                        options.onAction("search", "hawa");
+                        options.onAction("language:haw");
+                        options.onAction("task", "translate");
+                        options.onAction("start");
+                    });
+                    return {close() {}, update({body}) {
+                        if (!equicord.storage.get("filtered")) equicord.storage.set("filtered", body);
+                    }};
+                },
+                confirm(options) { equicord.storage.set("result", [options.title, options.body]); }
+            }}
+        });
+        "#,
+    ].concat());
+    let click = r#"{"channelId":"11","messageId":"22"}"#;
+    rig.after("equicord:transcribe-voice", click);
+    rig.pump();
+    let state = rig.storage(name);
+    assert_eq!(state["title"], "Transcription Options");
+    assert!(state["filtered"].to_string().contains("Hawaiian"));
+    assert!(!state["filtered"].to_string().contains("Spanish"));
+    let request = &state["requests"][0];
+    assert_eq!(request["language"], "haw");
+    assert_eq!(request["translate"], true);
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id": request["id"], "text":"Blue umbrella"}).to_string(),
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage(name)["result"],
+        json!(["Voice Message Translation", "Blue umbrella"])
+    );
+    assert_eq!(
+        settings_model::value("plugins.VoiceMessageTranscriber.language"),
+        Some(json!("auto"))
+    );
+    assert!(!settings_model::get("plugins.VoiceMessageTranscriber.translate"));
+    rig.after("equicord:transcribe-voice", click);
+    rig.pump();
+    assert_eq!(rig.storage(name)["requests"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() {
     use crate::plugin_api::extensions::visible_for_slot;
     use crate::plugin_api::message_accessories::{POPOVER, resolve_nodes};

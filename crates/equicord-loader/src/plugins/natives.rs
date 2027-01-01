@@ -755,6 +755,7 @@ try {
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
+    register("setUwuLabels", super::more_commands::set_labels);
     register("relaunch", relaunch);
     register("listPluginSettings", list_plugin_settings);
     register("openSettingsFolder", |_| {

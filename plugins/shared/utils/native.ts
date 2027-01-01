@@ -6,6 +6,7 @@ export const openAccountPanelProfile = equicord.native.openAccountPanelProfile?.
 export const anonymisedUploads = equicord.native.anonymisedUploads?.bind(equicord.native);
 export const mediaHoverBlur = equicord.native.mediaHoverBlur?.bind(equicord.native);
 export const inviteDefaults = equicord.native.inviteDefaults?.bind(equicord.native);
+export const setUwuLabels = equicord.native.setUwuLabels?.bind(equicord.native);
 export const setChannelBadges = equicord.native.setChannelBadges?.bind(equicord.native);
 export const setChannelTyping = equicord.native.setChannelTyping?.bind(equicord.native);
 export const setChannelUnread = equicord.native.setChannelUnread?.bind(equicord.native);

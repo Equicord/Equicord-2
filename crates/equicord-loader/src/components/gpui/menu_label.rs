@@ -74,6 +74,10 @@ unsafe extern "C-unwind" fn add(div: usize, text: usize, out: usize) -> ResultWo
         style.put(style.layout.text_color, 1u32);
         style.put(style.layout.text_color + 4, color);
     }
+    let replacement = unsafe { crate::plugins::more_commands::label(text as *const u8) };
+    let text = replacement
+        .as_ref()
+        .map_or(text, |label| std::ptr::from_ref(label) as usize);
     #[cfg(target_arch = "aarch64")]
     unsafe {
         crate::utils::arm64::call_sret(original, out as *mut u8, [div, text, 0, 0, 0, 0, 0, 0])

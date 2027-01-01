@@ -804,6 +804,24 @@ fn super_reaction_limit_keeps_burst_counts_intact() {
 }
 
 #[test]
+fn more_commands_only_enables_ui_text_while_running() {
+    let mut rig = Rig::new();
+    static CONFIG: std::sync::Mutex<Value> = std::sync::Mutex::new(Value::Null);
+    plugins::natives::register("setUwuLabels", |args| {
+        *CONFIG.lock().unwrap() = args[0].clone();
+        Ok(Value::Null)
+    });
+    settings_model::set("plugins.MoreCommands.uwuEverything", true);
+    rig.builtin("MoreCommands");
+    assert_eq!(rig.send("hello world"), "hello world");
+    let config = CONFIG.lock().unwrap().clone();
+    assert_eq!(config["replacements"][0], json!(["small", "smol"]));
+    assert!(config["endings"].as_array().unwrap().contains(&json!("UwU")));
+    rig.disable("MoreCommands");
+    assert!(CONFIG.lock().unwrap().is_null());
+}
+
+#[test]
 fn more_commands_resizes_gifs_and_builds_an_avatar_cloud() {
     use crate::api::{rest, state};
     let mut rig = Rig::new();

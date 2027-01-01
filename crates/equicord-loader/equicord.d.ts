@@ -878,6 +878,7 @@ declare namespace Equicord {
         anonymisedUploads?(): boolean[];
         mediaHoverBlur?(): boolean;
         inviteDefaults?(): boolean;
+        setUwuLabels?(config: { replacements: [string, string][]; endings: string[]; } | null): void;
         setChannelBadges?(badges: Record<string, { text: string; color: string; defaultColor?: string; }> | null, single?: boolean): boolean;
         setChannelTyping?(channels: Record<string, ChannelTypingIndicator> | null): void;
         setChannelUnread?(counts: Record<string, number> | null, limit?: boolean): void;

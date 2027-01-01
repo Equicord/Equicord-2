@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "status_editor.rs"]
+mod status;
+
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::borrow::Cow;
@@ -4816,6 +4820,27 @@ mod tests {
         pins.address("profile.drop", profile_drop(&p).unwrap());
 
         let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
+        let basics = super::super::locate::basics(&image).unwrap();
+        let editor = status::locate(&image, entity.lookup, basics.div_child)
+            .unwrap_or_else(|refusal| refused("status editor", refusal));
+        assert!(
+            status::locate(
+                &image,
+                EntityLookup {
+                    entities: entity.lookup.entities + 8,
+                    ..entity.lookup
+                },
+                basics.div_child
+            )
+            .is_err()
+        );
+        assert!(status::locate(&image, entity.lookup, basics.div_child_text).is_err());
+        pins.address("status.render", editor.render);
+        pins.address("status.caller", editor.caller);
+        pins.address("status.body", editor.body);
+        pins.address("status.save", editor.save);
+        pins.pin("status.field_offset", Offset(editor.field));
+        pins.pin("status.timer_offset", Offset(editor.timer));
         pins.address("inputs.lookup", i.lookup.function);
         pins.address("inputs.field_new", i.field_new);
         pins.address("inputs.field_value", i.field_value);

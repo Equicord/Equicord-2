@@ -17289,6 +17289,35 @@ fn batch4_plus_reacts_cancel_friend_and_voice_chat_utils() {
 }
 
 #[test]
+fn cancel_friend_request_adds_its_profile_button_when_enabled_mid_session() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "848339671629299742" },
+            "relationships": [
+                { "id": "1", "type": 4, "user": { "id": "1", "username": "nobody" } },
+                { "id": "2", "type": 3, "user": { "id": "2", "username": "incoming" } }
+            ]
+        })
+        .to_string(),
+    );
+    rig.builtin("CancelFriendRequest");
+    let targets = || {
+        crate::plugin_api::extensions::visible_for_slot("profile_section")
+            .into_iter()
+            .filter(|entry| entry.owner == "CancelFriendRequest")
+            .map(|entry| entry.target)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets(), ["1"]);
+    rig.disable("CancelFriendRequest");
+    assert!(targets().is_empty());
+    crate::api::state::reset();
+}
+
+#[test]
 fn shared_stores_commands_registry_and_send_bot_message_work_end_to_end() {
     let mut rig = Rig::new();
     static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());

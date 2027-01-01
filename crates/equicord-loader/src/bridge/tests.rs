@@ -37689,8 +37689,13 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
             code,
             r#"
     })({...equicord,stores:{...equicord.stores,activeChannelId:()=>"123",
-        channel:()=>({type:3,icon:"group"}),profile:()=>({user:{avatar:"photo"},user_profile:{banner:"a_banner"}})},
-        ui:{...equicord.ui,modals:{...equicord.ui.modals,open:opts=>equicord.storage.set("image",opts.body)}}});
+        channel:()=>({type:3,icon:"group"}),guild:()=>({banner:"server"}),profile:()=>({user:{avatar:"photo"},user_profile:{banner:"a_banner"}})},
+        ui:{...equicord.ui,overlay:{viewport:()=>equicord.storage.get("server") ? {width:1600,height:520} :
+            equicord.storage.get("image") ? {width:496,height:640} : {width:1600,height:900}},
+            modals:{...equicord.ui.modals,open:opts=>{
+                equicord.storage.set("image",opts.body);
+                if(opts.body.height===160) equicord.storage.set("server",true);
+            }}}});
     "#,
         ]
         .concat(),
@@ -37711,7 +37716,8 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
         &json!({"owner":plugin,"slot":"profile_section","action":section["children"][1]["action"]}).to_string(),
     );
     let banner = rig.storage(plugin)["image"].clone();
-    assert_eq!(banner["height"], 288);
+    assert_eq!(banner["width"], 1024);
+    assert_eq!(banner["height"], 410);
     assert_eq!(banner["animated"], true);
     assert_eq!(
         banner["src"],
@@ -37720,12 +37726,32 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
     rig.click("header_bar", plugin, plugin, json!({}));
     let icon = rig.storage(plugin)["image"].clone();
     assert_eq!(icon["animated"], false);
-    assert_eq!(icon["width"], 512);
-    assert_eq!(icon["height"], 512);
+    assert_eq!(icon["width"], 400);
+    assert_eq!(icon["height"], 400);
     assert_eq!(
         icon["src"],
         "https://cdn.discordapp.com/channel-icons/123/group.png?size=1024"
     );
+    rig.after(
+        "equicord:extension-click",
+        &json!({"owner":plugin,"slot":"profile_section","action":section["children"][1]["action"]}).to_string(),
+    );
+    let banner = rig.storage(plugin)["image"].clone();
+    assert_eq!(banner["width"], 400);
+    assert_eq!(banner["height"], 160);
+    rig.before(
+        "equicord:context-menu-patch",
+        r#"{"navId":"guild-context","navIds":["guild-context"],"guildId":"123","children":[]}"#,
+    );
+    rig.click(
+        "context_menu",
+        plugin,
+        "view-banner",
+        json!({"target":"guild-context","guildId":"123"}),
+    );
+    let server = rig.storage(plugin)["image"].clone();
+    assert_eq!(server["width"], 640, "{server}");
+    assert_eq!(server["height"], 360);
     settings_model::remove("plugins.ViewIcons.format");
 }
 

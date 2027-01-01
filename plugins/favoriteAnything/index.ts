@@ -72,7 +72,10 @@ interface FavoriteEntry {
     filename: string;
     size?: number;
     contentType?: string;
-    kind?: "emoji" | "sticker";
+    kind?: "emoji" | "sticker" | "file";
+    format?: 1 | 2;
+    width?: number;
+    height?: number;
     preview?: string;
     stickerId?: string;
     attachmentId?: string;
@@ -81,12 +84,20 @@ interface FavoriteEntry {
     description?: string;
 }
 
-function readFiles(settings: Equicord.FrecencySettings) {
-    const files: FavoriteEntry[] = [];
+function readFavorites(settings: Equicord.FrecencySettings) {
+    const synced: FavoriteEntry[] = [];
     for (const [key, item] of Object.entries(settings.favoriteGifs.gifs).sort(([, a], [, b]) => b.order - a.order)) {
-        if (item.format !== 0) continue;
         const url = URL.parse(key);
-        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
+        if (!url || url.protocol !== "https:") continue;
+        if (item.format === 1 || item.format === 2) {
+            if (/\.gif$/i.test(url.pathname) || !item.src.startsWith("https://")) continue;
+            synced.push({
+                url: key, syncedUrl: key, filename: filenameFromUrl(key), preview: item.src,
+                format: item.format, width: item.width, height: item.height,
+            });
+            continue;
+        }
+        if (item.format !== 0 || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
         const hash = item.src.indexOf("#");
         if (hash < 0 || item.src.length > 4096) continue;
         try {
@@ -97,8 +108,8 @@ function readFiles(settings: Equicord.FrecencySettings) {
             if (type !== 0 || !Array.isArray(fields)) continue;
             const [attachmentId, filename, size, path, contentType, title, description] = fields;
             if (path !== url.pathname || typeof filename !== "string") continue;
-            files.push({
-                url: key, syncedUrl: key, filename, attachmentId,
+            synced.push({
+                kind: "file", url: key, syncedUrl: key, filename, attachmentId,
                 size: typeof size === "number" ? size : undefined,
                 contentType: typeof contentType === "string" ? contentType : undefined,
                 title: typeof title === "string" ? title : undefined,
@@ -109,7 +120,7 @@ function readFiles(settings: Equicord.FrecencySettings) {
             continue;
         }
     }
-    favorites = [...files, ...favorites.filter(entry => !entry.syncedUrl)];
+    favorites = [...synced, ...favorites.filter(entry => !entry.syncedUrl)];
     publishFavorites();
 }
 
@@ -180,11 +191,14 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         const file = !/^(?:image|video)\//.test(a?.content_type ?? "") && !/\.(?:avif|jpe?g|png|webp|webm|mp4)$/i.test(a?.filename);
         add(a?.url || a?.proxy_url, a?.filename, {
             attachmentId: file ? a?.id : undefined,
+            format: file ? undefined : a?.content_type?.startsWith("video/") || /\.(?:webm|mp4)$/i.test(a?.filename) ? 2 : 1,
+            width: a?.width,
+            height: a?.height,
             title: a?.title,
             description: a?.description,
             size: typeof a?.size === "number" ? a.size : undefined,
             contentType: typeof a?.content_type === "string" ? a.content_type : undefined,
-            preview: typeof a?.placeholder_url === "string" ? a.placeholder_url : undefined,
+            preview: a?.proxy_url ?? a?.placeholder_url,
         });
     }
     if (attachmentId) return found;
@@ -193,12 +207,16 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         if (e.video) {
             const proxy = e.video.proxy_url ?? e.video.proxyURL;
             const preview = proxy ?? e.thumbnail?.proxy_url ?? e.thumbnail?.proxyURL ?? e.video.url;
-            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, { preview });
+            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, {
+                preview, format: proxy ? 2 : 1, width: e.video.width, height: e.video.height,
+            });
             continue;
         }
         for (const image of Array.isArray(e.images) && e.images.length ? e.images : [e.image]) {
             if (!image?.url || image.animated || /\.gif(?:[?#]|$)/i.test(image.url)) continue;
-            add(image.url, e.title, { preview: image.proxy_url ?? image.proxyURL });
+            add(image.url, e.title, {
+                preview: image.proxy_url ?? image.proxyURL, format: 1, width: image.width, height: image.height,
+            });
         }
     }
     for (const sticker of msg.sticker_items ?? msg.stickers ?? []) {
@@ -227,7 +245,10 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
             if (c.file?.url) add(c.file.url, c.name || c.file.filename, {
                 attachmentId: c.id, size: c.size, contentType: c.file.content_type, description: c.description,
             });
-            if (c.media?.url) add(c.media.url, c.description);
+            if (c.media?.url) add(c.media.url, c.description, {
+                preview: c.media.proxy_url, width: c.media.width, height: c.media.height,
+                format: c.media.content_type?.startsWith("video/") ? 2 : 1,
+            });
             if (Array.isArray(c.items)) visitComponents(c.items);
             if (Array.isArray(c.components)) visitComponents(c.components);
         }
@@ -254,6 +275,12 @@ function toggleFavorites(items: FavoriteEntry[], messageId?: string) {
             const url = URL.parse(item.url);
             if (remove && previous?.syncedUrl) {
                 await FrecencyStore.setFavoriteGif({ url: previous.syncedUrl, src: "", width: 0, height: 0, format: 0, favorite: false });
+            } else if (!remove && item.format && url?.protocol === "https:") {
+                await FrecencyStore.setFavoriteGif({
+                    url: item.url, src: item.preview || item.url, format: item.format,
+                    width: item.width || 160, height: item.height || 55, favorite: true,
+                });
+                item.syncedUrl = item.url;
             } else if (!remove && item.attachmentId && url?.protocol === "https:" && DISCORD_CDN_HOSTS.has(url.host)
                 && /^\/(?:ephemeral-)?attachments\//.test(url.pathname)) {
                 const name = (item.title?.trim() || item.filename).slice(0, 50);
@@ -281,6 +308,7 @@ function toggleFavorites(items: FavoriteEntry[], messageId?: string) {
                     url: item.url, src: thumbnail + "#" + hash, width: 160, height: 55, format: 0, favorite: true,
                 });
                 item.syncedUrl = item.url;
+                item.kind = "file";
                 item.preview = thumbnail;
             } else {
                 local = true;
@@ -306,7 +334,6 @@ function entryKey(entry: FavoriteEntry): string {
 }
 
 function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" | "file" {
-    if (entry.syncedUrl) return "file";
     if (entry.kind) return entry.kind;
     const url = URL.parse(entry.url);
     if (url && DISCORD_CDN_HOSTS.has(url.hostname)) {
@@ -319,6 +346,7 @@ function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" | "file" {
 function previewSource(entry: FavoriteEntry): string | undefined {
     const url = URL.parse(entry.preview ?? entry.url);
     if (!url || url.protocol !== "https:") return;
+    if (entry.format === 2) return;
     if (entry.syncedUrl && entry.preview) return url.href;
     if (/\.(?:avif|gif|jpe?g|png|webp)$/i.test(url.pathname)
         || (entry.preview === undefined && entry.contentType?.startsWith("image/"))) return url.href;
@@ -330,13 +358,13 @@ function publishFavorites(): void {
             id: entryKey(entry),
             kind: entryKind(entry),
             label: entry.title?.trim() || entry.filename,
-            fileSize: entry.syncedUrl ? fileSize(entry.size) : undefined,
+            fileSize: entry.kind === "file" ? fileSize(entry.size) : undefined,
             src: previewSource(entry),
             unicode: entryKind(entry) === "emoji" && !entry.preview && !URL.parse(entry.url) ? entry.url : undefined,
             lottieId: entryKind(entry) === "sticker"
                 ? URL.parse(entry.url)?.pathname.match(/^\/stickers\/(\d+)\.json$/)?.[1]
                 : undefined,
-            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
+            video: entry.format === 2 || /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
         })),
     });
 }
@@ -347,7 +375,7 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         const run = currentRunId;
         const synced = await FrecencyStore.load().catch(() => null);
         if (!active || run !== currentRunId) return;
-        if (synced) readFiles(synced);
+        if (synced) readFavorites(synced);
         const pending = favorites.flatMap(entry => [entry.url, entry.preview].filter((url): url is string => Boolean(url)));
         await refreshDiscordUrls([...new Set(pending)]);
         return;
@@ -364,7 +392,7 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         if (!channel) return;
         const dm = channel.type === 1 || channel.type === 3;
         const canUpload = dm || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel);
-        if (target.syncedUrl ? !canUpload : !dm && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
+        if (target.kind === "file" ? !canUpload : !dm && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
         try {
             await sendFavorite(event.channelId, target, canUpload);
         } catch {
@@ -380,7 +408,7 @@ async function sendFavorite(channelId: string, target: FavoriteEntry, canUpload:
     const runId = currentRunId;
     if (!stickerId) await refreshDiscordUrls([target.url]);
     if (!active || runId !== currentRunId || !favorites.includes(target)) return;
-    if (target.syncedUrl || (settings.store.uploadMedia && kind === "gif" && canUpload && url && DISCORD_CDN_HOSTS.has(url.host))) {
+    if (kind === "file" || (settings.store.uploadMedia && kind === "gif" && canUpload && url && DISCORD_CDN_HOSTS.has(url.host))) {
         if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host)) return;
         const response = await fetch(target.url);
         if (!response.ok) throw new Error("Could not download favorite.");
@@ -492,7 +520,7 @@ definePlugin({
             }),
         );
         const synced = FrecencyStore.getCurrentValue();
-        if (synced) readFiles(synced);
+        if (synced) readFavorites(synced);
         else publishFavorites();
     },
 
@@ -505,7 +533,7 @@ definePlugin({
         USER_SETTINGS_PROTO_UPDATE(data) {
             if ((data.settings ?? data).type !== 2) return;
             const synced = FrecencyStore.getCurrentValue();
-            if (synced) readFiles(synced);
+            if (synced) readFavorites(synced);
         },
     },
 

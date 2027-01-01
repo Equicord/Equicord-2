@@ -21520,24 +21520,49 @@ fn favorite_anything_refreshes_expiring_links_in_batches() {
 fn favorite_anything_stars_only_the_selected_forwarded_embed() {
     let mut rig = Rig::new();
     let plugin = "FavoriteAnything";
-    rig.builtin(plugin);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FavoriteAnything\n"))
+        .unwrap();
+    settings_model::set("plugins.FavoriteAnything.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            "const gifs={}; ((equicord)=>{\n",
+            code,
+            r#"
+        })({...equicord,stores:{...equicord.stores,
+            frecency:()=>({favoriteGifs:{gifs}}),
+            loadFrecency:async()=>({favoriteGifs:{gifs}}),
+            async setFavoriteGif(item) {
+                equicord.storage.set("change",item);
+                if (item.favorite) gifs[item.url]={...item,order:1};
+                else delete gifs[item.url];
+            }
+        }});"#,
+        ]
+        .concat(),
+    );
     rig.pump();
     let rest = rig.record_rest();
     let message = json!({"message_snapshots":[{"message":{"embeds":[
-        {"images":[{"url":"https://example.invalid/a.png"},{"url":"https://example.invalid/mosaic.png","proxy_url":"https://example.invalid/preview.png"}]},
+        {"images":[{"url":"https://example.invalid/a.png"},{"url":"https://example.invalid/mosaic.png","proxy_url":"https://example.invalid/preview.png","width":400,"height":180}]},
         {"url":"https://example.invalid/watch","video":{"url":"https://example.invalid/b.mp4"},"thumbnail":{"proxy_url":"https://example.invalid/poster.png"}},
         {"type":"gifv","video":{"url":"https://example.invalid/animated.mp4"}},
         {"image":{"url":"https://example.invalid/animated.gif?width=10"}},
         {"image":{"url":"https://example.invalid/a.png"}},
-        {"thumbnail":{"url":"https://example.invalid/ignore.png"}}
+        {"thumbnail":{"url":"https://example.invalid/ignore.png"}},
+        {"video":{"url":"https://example.invalid/clip.mp4","proxy_url":"https://example.invalid/video.webm","width":200,"height":240}}
     ]}}]});
     let node = rig.message_accessory(plugin, 31, 32, message.clone());
     assert_valid_ui_node(&node, plugin);
-    assert_eq!(node["children"].as_array().unwrap().len(), 3);
-    for (index, selected, id, src) in [
-        (1, true, "mosaic.png", "preview.png"),
-        (1, false, "mosaic.png", "preview.png"),
-        (2, true, "watch", "poster.png"),
+    assert_eq!(node["children"].as_array().unwrap().len(), 4);
+    for (index, selected, id, src, format) in [
+        (1, true, "mosaic.png", "preview.png", 1),
+        (1, false, "mosaic.png", "preview.png", 1),
+        (2, true, "watch", "poster.png", 1),
+        (2, false, "watch", "poster.png", 1),
+        (3, true, "clip.mp4", "video.webm", 2),
     ] {
         let row = rig.message_accessory(plugin, 31, 32, message.clone());
         rig.after(
@@ -21549,13 +21574,29 @@ fn favorite_anything_stars_only_the_selected_forwarded_embed() {
             .to_string(),
         );
         rig.pump();
+        let changed = &rig.storage(plugin)["change"];
+        assert_eq!(changed["url"], format!("https://example.invalid/{id}"));
+        assert_eq!(changed["favorite"], selected);
+        if selected {
+            assert_eq!(changed["format"], format);
+            assert_eq!(changed["src"], format!("https://example.invalid/{src}"));
+            if index == 1 {
+                assert_eq!(changed["width"], 400);
+                assert_eq!(changed["height"], 180);
+            }
+        }
+        rig.after("USER_SETTINGS_PROTO_UPDATE", r#"{"settings":{"type":2}}"#);
+        rig.pump();
         let entries = crate::plugin_api::extensions::visible_for_slot("expression_picker");
         let picker = entries.iter().find(|entry| entry.owner == plugin).unwrap();
         let items = picker.meta["items"].as_array().unwrap();
         assert_eq!(items.len(), usize::from(selected));
         if selected {
             assert_eq!(items[0]["id"], format!("https://example.invalid/{id}"));
-            assert_eq!(items[0]["src"], format!("https://example.invalid/{src}"));
+            assert_eq!(
+                items[0][if format == 2 { "video" } else { "src" }],
+                format!("https://example.invalid/{src}")
+            );
         }
     }
     assert!(rest.lock().unwrap().is_empty());

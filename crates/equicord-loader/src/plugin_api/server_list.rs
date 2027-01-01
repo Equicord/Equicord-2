@@ -1393,6 +1393,9 @@ extern "C-unwind" fn render_guild_tooltip(capture: *const u8, window: usize, app
     // SAFETY: The nonempty variant owns one initialized AnyElement, moved into the stack below.
     let mut stack = g.push_any(g.stack(4.0), unsafe { out.0.assume_init() });
     for entry in entries {
+        if let Some(event) = super::extensions::take_show_action(&entry) {
+            crate::bridge::dispatch_event("equicord:extension-action", event);
+        }
         let node = crate::components::settings::tabs::plugins::render_extension_node(
             &g,
             SLOT,

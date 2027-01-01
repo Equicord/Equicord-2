@@ -1,4 +1,5 @@
 import { addMemberListItem, updateMemberListItem } from "@api/MemberList";
+import { RestAPI } from "@api/RestAPI";
 import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, PresenceStore, SelectedChannelStore, VoiceStateStore } from "@api/Stores";
@@ -30,6 +31,7 @@ const ICON = "icons/Friends.svg";
 const VOICE_ICON = "icons/VoiceNormal.svg";
 const counts = new Map<string, { online?: number; total?: number }>();
 const guildSlots = new Map<string, {
+    loading?: boolean;
     list?: () => void;
     tooltip?: () => void;
     online?: number;
@@ -154,16 +156,30 @@ function syncGuildSlot(guildId: string): void {
     }
     const id = `member-count-${guildId}`;
     const slots = guildSlots.get(guildId) ?? {};
+    const load = guildOnline == null && /^\d{1,20}$/.test(guildId) ? {
+        showAction: "load-count",
+        async onAction() {
+            if (slots.loading || guildSlots.get(guildId) !== slots || counts.get(guildId)?.online != null) return;
+            slots.loading = true;
+            const result = await RestAPI.get({ url: `/guilds/${guildId}`, query: { with_counts: true } }).catch(() => undefined);
+            slots.loading = false;
+            const current = counts.get(guildId);
+            const online = result?.body?.approximate_presence_count;
+            if (guildSlots.get(guildId) !== slots || current?.online != null || !Number.isSafeInteger(online) || online < 0) return;
+            counts.set(guildId, { ...current, online });
+            syncGuildSlot(guildId);
+        },
+    } : undefined;
     if (showList) {
         const meta = buildGuildMeta(guildId, online, total, voice);
         if (slots.list) updateMemberListItem(id, meta, guildId);
-        else slots.list = addMemberListItem(id, meta, guildId);
+        else slots.list = addMemberListItem(id, { ...meta, ...load }, guildId);
     }
     if (showTooltip && (!slots.tooltip || slots.online !== guildOnline || slots.total !== total)) {
         const meta = buildGuildMeta(guildId, guildOnline, total);
         meta.position = "guildTooltip";
         if (slots.tooltip) updateServerListElement(id, meta, guildId);
-        else slots.tooltip = addServerListElement(id, meta, guildId);
+        else slots.tooltip = addServerListElement(id, { ...meta, ...load }, guildId);
         slots.online = guildOnline;
         slots.total = total;
     }

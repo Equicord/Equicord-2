@@ -293,6 +293,25 @@ fn retire_accessory_factory(owner: String, id: String) {
     );
 }
 
+pub(crate) fn take_show_action(entry: &ExtensionEntry) -> Option<Value> {
+    let action = entry.meta.get("showAction")?.as_str()?;
+    let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let live = reg.iter_mut().find(|e| {
+        !e.hidden && e.owner == entry.owner && e.slot == entry.slot && e.target == entry.target && e.id == entry.id
+    })?;
+    if live.meta["showAction"] != action {
+        return None;
+    }
+    live.meta.as_object_mut()?.remove("showAction");
+    Some(json!({
+        "slot": entry.slot,
+        "owner": entry.owner,
+        "target": entry.target,
+        "id": entry.id,
+        "action": action
+    }))
+}
+
 pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();

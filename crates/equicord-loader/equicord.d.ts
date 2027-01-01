@@ -1270,6 +1270,7 @@ declare namespace Equicord {
         onMouseLeave?: (event: UiClickEvent) => void;
         /** chatBox: a middle click. */
         onAuxClick?: (event: UiClickEvent) => void;
+        showAction?: string;
         onAction?: (event: UiClickEvent & { action?: string }) => void;
         [k: string]: any;
     }

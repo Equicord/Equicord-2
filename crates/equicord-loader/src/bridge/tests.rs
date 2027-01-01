@@ -31187,6 +31187,59 @@ fn better_role_dot_copies_rendered_colors_and_respects_the_profile_option() {
 }
 
 #[test]
+fn member_count_loads_missing_counts_only_once_when_shown() {
+    use crate::plugin_api::{extensions, server_list::guild_tooltip_entries};
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = requests.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        sink.lock().unwrap().push(req.clone());
+        let text = r#"{"approximate_presence_count":23,"approximate_member_count":999}"#.to_owned();
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    rig.builtin("MemberCount");
+    rig.after("READY",r#"{"guilds":[{"id":"123","member_count":42},{"id":"234","member_count":55},{"id":"345","member_count":50,"approximate_presence_count":0}]}"#);
+    rig.pump();
+    assert!(requests.lock().unwrap().is_empty());
+    let tooltip = |id| {
+        guild_tooltip_entries(id)
+            .into_iter()
+            .find(|e| e.owner == "MemberCount")
+            .unwrap()
+    };
+    assert!(extensions::take_show_action(&tooltip(345)).is_none());
+    let view = tooltip(123);
+    let list = extensions::visible_for_slot("member_list")
+        .into_iter()
+        .find(|e| e.id == "member-count-123")
+        .unwrap();
+    for entry in [&view, &list] {
+        let event = extensions::take_show_action(entry).unwrap();
+        assert!(extensions::take_show_action(entry).is_none());
+        rig.after("equicord:extension-action", &event.to_string());
+    }
+    rig.pump();
+    assert_eq!(tooltip(123).meta["tooltip"], "23 online · 42 members");
+    {
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["path"], "/guilds/123?with_counts=true");
+    }
+    let event = extensions::take_show_action(&tooltip(234)).unwrap();
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.after("ONLINE_GUILD_MEMBER_COUNT_UPDATE", r#"{"guildId":"234","count":40}"#);
+    rig.pump();
+    assert_eq!(tooltip(234).meta["tooltip"], "40 online · 55 members");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn member_count_guild_tooltips_work_without_the_member_list() {
     use crate::plugin_api::{
         extensions,

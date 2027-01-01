@@ -34,20 +34,20 @@ const settings = definePluginSettings({
 });
 
 const expiry = getUserSettingLazy<string>("status", "statusExpiresAtMs");
-let updating = false;
+const updating = new Set<string>();
 
-async function setTimeoutForStatus(duration: number, status?: string) {
-    if (updating) return;
-    updating = true;
+async function setTimeoutForStatus(userId: string, duration: number, status?: string) {
+    if (UserStore.getCurrentUser()?.id !== userId || updating.has(userId)) return;
+    updating.add(userId);
     try {
         const statusExpiresAtMs = duration ? String(Date.now() + duration) : "0";
         if (status) await equicord.userSettings.updateGroup("status", { status, statusExpiresAtMs });
         else await expiry.updateSetting(statusExpiresAtMs);
-        showToast?.(duration ? "Status timeout updated" : "Status timeout removed", "success");
+        if (UserStore.getCurrentUser()?.id === userId) showToast?.(duration ? "Status timeout updated" : "Status timeout removed", "success");
     } catch {
-        showToast?.("Could not update status timeout", "danger");
+        if (UserStore.getCurrentUser()?.id === userId) showToast?.("Could not update status timeout", "danger");
     } finally {
-        updating = false;
+        updating.delete(userId);
     }
 }
 
@@ -81,7 +81,7 @@ function presets() {
     return (status?: string) => items.map(([duration, label]) => ({
         id: status ? `status-duration-${status}-${duration}` : "status-duration-" + duration,
         label,
-        onClick: () => { if (userId && UserStore.getCurrentUser()?.id === userId) void setTimeoutForStatus(duration, status); },
+        onClick: () => { if (userId) void setTimeoutForStatus(userId, duration, status); },
     }));
 }
 

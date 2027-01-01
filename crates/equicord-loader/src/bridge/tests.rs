@@ -13938,16 +13938,21 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
         plugin,
         &[
             r#"
-            let user = "1", now = 1000;
+            let user = "1", now = 1000, release;
             equicord.gateway.on("test:clock", data => {now = data.now; user = data.user;});
+            equicord.gateway.on("test:finish", () => release());
             ((equicord, Date) => {
             "#,
             code,
             r#"
             })({...equicord, stores: {...equicord.stores, me: () => ({id:user})},
+                native: {...equicord.native, showToast: message => equicord.storage.set("toast", message)},
                 userSettings: {...equicord.userSettings,
                     updateSetting: async (group, key, value) => equicord.storage.set("change", [group, key, value]),
-                    updateGroup: async (group, values) => equicord.storage.set("change", [group, values])}
+                    updateGroup: async (group, values) => {
+                        equicord.storage.set("change", [group, values]);
+                        if (user === "1" && now === 10000) await new Promise(resolve => { release = resolve; });
+                    }}
             }, {now: () => now});
             "#,
         ]
@@ -14043,6 +14048,23 @@ fn custom_status_timeouts_merge_presets_and_apply_them_only_to_the_same_account(
         rig.storage(plugin)["change"],
         json!(["status", {"status":"invisible", "statusExpiresAtMs":"0"}])
     );
+    rig.after("test:clock", &json!({"user":"1","now":10000}).to_string());
+    for action in ["status-duration-online-60000", "status-duration-idle-0"] {
+        rig.click("context_menu", plugin, action, json!({"target":"account"}));
+    }
+    assert_eq!(rig.storage(plugin)["change"][1]["status"], "online");
+    rig.after("test:clock", &json!({"user":"2","now":11000}).to_string());
+    rig.before("equicord:context-menu-patch", &menu.to_string()).unwrap();
+    rig.click(
+        "context_menu",
+        plugin,
+        "status-duration-dnd-0",
+        json!({"target":"account"}),
+    );
+    assert_eq!(rig.storage(plugin)["change"][1]["status"], "dnd");
+    rig.after("test:finish", "{}");
+    assert_eq!(rig.storage(plugin)["toast"], "Status timeout removed");
+
     settings_model::remove(top);
     for key in fields {
         settings_model::remove(&format!("plugins.{plugin}.{key}"));

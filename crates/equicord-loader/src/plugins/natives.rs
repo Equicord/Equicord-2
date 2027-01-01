@@ -777,6 +777,8 @@ try {
     register("resolveTimeZone", resolve_time_zone);
     register("listTimeZones", list_time_zones);
     register("getSpotifyState", get_spotify_state);
+    #[cfg(target_os = "macos")]
+    register("setSpotifyVolume", crate::plugin_api::user_area::set_spotify_volume);
     register("setContentWarnings", crate::plugin_api::content_warning::set);
     register("setUserAvatars", crate::plugin_api::user_avatars::set);
     register("setEditUserImages", crate::patches::decor::set_edited_images);

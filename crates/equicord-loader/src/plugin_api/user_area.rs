@@ -278,6 +278,7 @@ struct MusicPlayerState {
     updated_at: Instant,
     shuffling: bool,
     repeating: bool,
+    volume: Option<u8>,
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -604,6 +605,7 @@ pub fn spotify_state_json() -> Value {
         "durationMs": track.duration_ms,
         "shuffling": track.shuffling,
         "repeating": track.repeating,
+        "volume": track.volume,
     })
 }
 
@@ -807,6 +809,7 @@ pub fn set_external_music_state(val: &Value) {
         updated_at: Instant::now(),
         shuffling,
         repeating,
+        volume: None,
     });
     drop(guard);
     request_main_thread_redraw();
@@ -833,7 +836,11 @@ fn poll_spotify_macos() -> Option<MusicPlayerState> {
             set tId to id of current track
             set tShuf to shuffling
             set tRep to repeating
-            return pState & linefeed & tName & linefeed & tArtist & linefeed & tAlbum & linefeed & tDur & linefeed & tPos & linefeed & tArt & linefeed & tId & linefeed & tShuf & linefeed & tRep
+            set tVolume to ""
+            try
+                set tVolume to sound volume
+            end try
+            return pState & linefeed & tName & linefeed & tArtist & linefeed & tAlbum & linefeed & tDur & linefeed & tPos & linefeed & tArt & linefeed & tId & linefeed & tShuf & linefeed & tRep & linefeed & tVolume
         end if
     end tell
 end if"#;
@@ -919,6 +926,10 @@ end if"#;
         updated_at: Instant::now(),
         shuffling,
         repeating,
+        volume: lines
+            .get(10)
+            .and_then(|line| line.trim().parse().ok())
+            .filter(|&v| v <= 100),
     })
 }
 
@@ -991,6 +1002,32 @@ fn ensure_spotify_poller() {
             }
         });
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_spotify_volume(args: &Value) -> Result<Value, String> {
+    let id = args[0]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Missing Spotify track")?;
+    let volume = args[1]
+        .as_u64()
+        .filter(|&n| n <= 100)
+        .ok_or("Expected volume from 0 to 100")?;
+    if !settings_model::get_or("plugins.MusicControls.enabled", false)
+        || !settings_model::get_or("plugins.MusicControls.showSpotifyControls", false)
+        || !SPOTIFY_STATE.lock().ok().is_some_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|track| track.track_id == id && track.volume.is_some())
+        })
+    {
+        return Ok(Value::Bool(false));
+    }
+    run_spotify_applescript(format!(
+        r#"if application "Spotify" is running then tell application "Spotify" to set sound volume to {volume}"#
+    ));
+    Ok(Value::Bool(true))
 }
 
 #[cfg(target_os = "macos")]

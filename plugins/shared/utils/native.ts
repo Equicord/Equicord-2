@@ -27,6 +27,7 @@ export const toggleDevTools = equicord.native.toggleDevTools?.bind(equicord.nati
 export const resolveTimeZone = equicord.native.resolveTimeZone?.bind(equicord.native);
 export const replaceLastInDraft = equicord.native.replaceLastInDraft?.bind(equicord.native);
 export const getSpotifyState = equicord.native.getSpotifyState?.bind(equicord.native);
+export const setSpotifyVolume = equicord.native.setSpotifyVolume?.bind(equicord.native);
 export const setDevBanner = equicord.native.setDevBanner?.bind(equicord.native);
 export const setTypingTweaks = equicord.native.setTypingTweaks?.bind(equicord.native);
 export const setMusicLyrics = equicord.native.setMusicLyrics?.bind(equicord.native);

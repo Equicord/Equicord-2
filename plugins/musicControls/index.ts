@@ -6,7 +6,7 @@ import { PresenceStore } from "@api/Stores";
 import { registerStyle, setStyleEnabled } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { getSpotifyState, openExternal, setExternalMusicState, setMusicLyrics, showToast } from "@utils/native";
+import { getSpotifyState, openExternal, setExternalMusicState, setMusicLyrics, setSpotifyVolume, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const CACHE_KEY = "lyricsCache";
@@ -206,6 +206,7 @@ let tidalRepeat: 0 | 1 | 2 = 0;
 let tidalShuffle = false;
 let tidalVolume: number | undefined;
 let trackInfo: Equicord.CustomModalHandle | undefined;
+let volumeTimer: number | undefined;
 let removeHoverStyle: (() => void) | null = null;
 let overrideProvider: ProviderKey | null = null;
 let lyricsSyncTimer: number | undefined;
@@ -758,6 +759,7 @@ definePlugin({
 
     stop() {
         tidalDestroyed = true;
+        clearTimeout(volumeTimer);
         trackInfo?.close();
         trackInfo = undefined;
         if (lyricsSyncTimer !== undefined) {
@@ -812,9 +814,12 @@ definePlugin({
                     ],
                 });
             }
-            if (data.service === "Tidal" && tidalConnected && tidalVolume !== undefined) {
+            const spotify = data.service === "Spotify" && setSpotifyVolume ? getSpotifyState?.() : null;
+            const level = data.service === "Tidal" && tidalConnected ? tidalVolume
+                : data.link && spotify?.link === data.link ? spotify.volume : undefined;
+            if (level != null && level >= 0 && level <= 100) {
                 children.push({ type: "text", text: "Volume" }, {
-                    type: "slider", id: "volume", action: "volume", value: tidalVolume,
+                    type: "slider", id: "volume", action: "volume", value: level,
                     markers: [0, 25, 50, 75, 100], stickToMarkers: false,
                 });
             }
@@ -823,10 +828,15 @@ definePlugin({
                 title: "Now Playing", size: "sm", body: { type: "stack", gap: 8, children },
                 onAction(action, value) {
                     if (modal !== trackInfo) return;
-                    if (action === "volume" && data.service === "Tidal") {
+                    if (action === "volume" && level != null) {
                         const volume = Number(value);
-                        if (Number.isFinite(volume) && volume >= 0 && volume <= 100 && sendTidalAction({ action: "volume", volume }))
+                        if (!Number.isFinite(volume) || volume < 0 || volume > 100) return;
+                        if (spotify) {
+                            clearTimeout(volumeTimer);
+                            volumeTimer = setTimeout(() => setSpotifyVolume?.(spotify.id, Math.round(volume)), 100);
+                        } else if (tidalConnected && sendTidalAction({ action: "volume", volume })) {
                             tidalVolume = volume;
+                        }
                         return;
                     }
                     const link = links.get(action);

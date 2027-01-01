@@ -24764,13 +24764,22 @@ fn music_controls_copy_full_track_details_and_adjust_tidal_volume() {
     rig.load(
         plugin,
         &[
-            "((equicord) => {\n",
+            r#"
+            const timers = new Map();
+            let timer = 0;
+            equicord.gateway.on("test:flush", () => {
+                for (const run of timers.values()) run();
+                timers.clear();
+            });
+            ((equicord,setTimeout,clearTimeout) => {
+            "#,
             code,
             r#"
         })({
             ...equicord,
             native: {...equicord.native,showToast(){},setExternalMusicState(){},setMusicLyrics(){},
-                getSpotifyState: () => null,
+                getSpotifyState: () => ({id:"abc",link:"https://open.spotify.com/track/abc",volume:31}),
+                setSpotifyVolume: (id,n) => equicord.storage.set("spotifyVolume",[...equicord.storage.get("spotifyVolume",[]),[id,n]]),
                 openExternal: url => equicord.storage.set("links",[...equicord.storage.get("links",[]),url]),
                 copyToClipboard: text => {equicord.storage.set("copied",text);return true;}
             },
@@ -24787,6 +24796,7 @@ fn music_controls_copy_full_track_details_and_adjust_tidal_volume() {
                 equicord.storage.set("body",options.body);
                 Promise.resolve().then(() => {
                     options.onAction("Track");
+                    options.onAction("volume","29");
                     options.onAction("volume","55");
                     options.onAction("volume","101");
                     options.onAction("openArtist");
@@ -24794,7 +24804,7 @@ fn music_controls_copy_full_track_details_and_adjust_tidal_volume() {
                 });
                 return {close:options.onClose};
             }}}
-        });
+        }, run => { timers.set(++timer,run); return timer; }, id => timers.delete(id));
         "#,
         ]
         .concat(),
@@ -24812,10 +24822,14 @@ fn music_controls_copy_full_track_details_and_adjust_tidal_volume() {
         rig.pump();
         let data = rig.storage(plugin);
         assert_valid_ui_node(&data["body"], plugin);
+        rig.after("test:flush", "{}");
         if id == "old" {
             assert!(data["links"].is_null());
+            assert!(rig.storage(plugin)["spotifyVolume"].is_null());
         } else {
             assert_eq!(data["body"]["children"][1]["children"][1]["action"], "openArtist");
+            assert_eq!(data["body"]["children"][5]["value"], 31);
+            assert_eq!(rig.storage(plugin)["spotifyVolume"], json!([["abc", 55]]));
             assert_eq!(
                 data["links"],
                 json!([

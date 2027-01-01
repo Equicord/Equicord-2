@@ -931,7 +931,9 @@ declare namespace Equicord {
             durationMs: number;
             shuffling?: boolean;
             repeating?: boolean;
+            volume?: number | null;
         } | null;
+        setSpotifyVolume?(trackId: string, volume: number): boolean;
         setDevBanner?(text: string | null): boolean;
         setTypingTweaks?(data: {
             showAvatars: boolean;

@@ -195,6 +195,7 @@ fn on_attach() {
         components::expression_picker::install,
     ));
     if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::inbox::install(image));
         status.push(crate::plugin_api::incoming_call::install(image));
         status.push(crate::plugin_api::media_tooltips::install(image));
     }

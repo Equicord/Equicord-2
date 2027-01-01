@@ -133,6 +133,7 @@ pub const VALID_SLOTS: &[&str] = &[
     "chat_panel",
     "add_friend",
     "incoming_call",
+    "inbox_tab",
     "user_area",
     "header_bar",
     "member_list",
@@ -177,6 +178,7 @@ fn slot_bit(slot: &str) -> u32 {
         "chat_panel" => 1 << 14,
         "add_friend" => 1 << 15,
         "incoming_call" => 1 << 16,
+        "inbox_tab" => 1 << 17,
         _ => 0,
     }
 }
@@ -203,8 +205,10 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
         return Err("extension id is required".to_owned());
     }
     let hidden = is_hidden(slot, owner, id);
-    let redraw = matches!(slot, "header_bar" | "server_list" | "chat_panel" | "add_friend")
-        || slot == "chat_button" && meta["chat"] == "edit";
+    let redraw = matches!(
+        slot,
+        "header_bar" | "server_list" | "chat_panel" | "add_friend" | "inbox_tab"
+    ) || slot == "chat_button" && meta["chat"] == "edit";
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     if slot == "message_accessory" {
         let scoped = reg
@@ -306,7 +310,10 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     if changed && slot == "chat_button" {
         crate::plugin_api::chat_buttons::sync_menu();
     }
-    if changed && matches!(slot, "server_list" | "chat_panel" | "add_friend") {
+    if changed && slot == "inbox_tab" {
+        super::inbox::removed(owner, Some(id));
+    }
+    if changed && matches!(slot, "server_list" | "chat_panel" | "add_friend" | "inbox_tab") {
         crate::components::gpui::redraw_workspace();
     }
     if changed && (slot == "message_accessory" || factory_removed) {
@@ -319,7 +326,7 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
 /// Enables dynamic inline text, labels, badge counters, and `UiNode` updates without
 /// unregistering or losing click handlers.
 pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
-    let redraw = matches!(slot, "server_list" | "chat_panel" | "add_friend")
+    let redraw = matches!(slot, "server_list" | "chat_panel" | "add_friend" | "inbox_tab")
         || slot == "header_bar" && patch["location"] == "dmheader"
         || patch.get("menu").is_some()
         || patch.get("submenu").is_some()
@@ -360,12 +367,14 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
 pub fn clear_owner(owner: &str) {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
+    let mut inbox_removed = false;
     let mut accessories_removed = false;
     let mut factory_removed = false;
     reg.retain(|entry| {
         if entry.owner != owner {
             return true;
         }
+        inbox_removed |= entry.slot == "inbox_tab";
         accessories_removed |= entry.slot == "message_accessory";
         factory_removed |= super::message_accessories::is_factory(entry);
         false
@@ -374,6 +383,10 @@ pub fn clear_owner(owner: &str) {
         recompute_active_slots(&reg);
         drop(reg);
         crate::plugin_api::chat_buttons::sync_menu();
+        if inbox_removed {
+            super::inbox::removed(owner, None);
+            crate::components::gpui::redraw_workspace();
+        }
         if accessories_removed || factory_removed {
             redraw_accessories(factory_removed);
         }

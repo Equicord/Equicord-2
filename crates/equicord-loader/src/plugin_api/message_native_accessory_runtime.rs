@@ -121,6 +121,8 @@ enum HostedContent {
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     ProfileTabs(crate::plugin_api::profile_sections::tabs::Panel),
     FriendsToolbar,
+    InboxTabs,
+    InboxPage,
     IncomingCall(u64),
     Decorations(HeaderDecorations),
     TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
@@ -224,6 +226,58 @@ unsafe extern "C-unwind" fn eq_accessory_render(
     let g = Gpui;
     let state = match state {
         HostedContent::Accessory(state) => state,
+        HostedContent::InboxTabs => {
+            use crate::plugin_api::inbox;
+            let (tabs, selected) = inbox::tabs();
+            let mut row = g.style(g.flex(g.div()), |s| {
+                s.px::<4>(s.layout.padding, 6.0);
+                s.px::<2>(s.layout.gap, 4.0);
+                s.put(s.layout.flex_wrap, 1u8);
+            });
+            let color = g.theme_color("text-default").unwrap_or([0.0, 0.0, 0.85, 1.0]);
+            let hover = g
+                .theme_color("interactive-background-hover")
+                .unwrap_or([0.0, 0.0, 0.5, 0.18]);
+            let back = selected.map(|_| ("Inbox", String::new(), false));
+            let buttons = tabs.iter().enumerate().map(|(i, tab)| {
+                let label = tab.meta["label"].as_str().unwrap_or(&tab.owner);
+                let key = serde_json::json!([tab.owner, tab.id]).to_string();
+                (label, key, selected == Some(i))
+            });
+            for (label, key, active) in back.into_iter().chain(buttons) {
+                let button = g.style(g.div(), |s| {
+                    s.px::<4>(s.layout.padding, 6.0);
+                    s.px::<4>(s.layout.corner_radii, 6.0);
+                    if active {
+                        s.background(hover);
+                    }
+                });
+                let button = g.child(button, g.text(label, 14.0, 600.0, color));
+                let button =
+                    g.attach_left_click_owned(button, &key, |key, _| inbox::select(serde_json::from_str(key).ok()));
+                row = g.child(row, g.hover_background(button, hover));
+            }
+            g.into_any(row, out.cast());
+            return out;
+        }
+        HostedContent::InboxPage => {
+            let (tabs, selected) = crate::plugin_api::inbox::tabs();
+            let page = selected.map_or_else(
+                || g.div(),
+                |i| {
+                    let tab = &tabs[i];
+                    crate::components::settings::tabs::plugins::render_extension_node(
+                        &g,
+                        "inbox_tab",
+                        &tab.owner,
+                        &tab.id,
+                        &tab.meta["node"],
+                    )
+                },
+            );
+            g.into_any(page, out.cast());
+            return out;
+        }
         HostedContent::IncomingCall(key) => {
             let mut row = g.flex(g.div());
             for entry in crate::plugin_api::incoming_call::actions(*key) {
@@ -480,6 +534,34 @@ pub(crate) extern "C-unwind" fn append_friends_toolbar(parent: usize, toolbar: u
         toolbar
     };
     append(parent, toolbar)
+}
+
+pub(crate) extern "C-unwind" fn inbox_frame(header: usize, page: usize, theme: usize) -> usize {
+    use crate::plugin_api::inbox;
+
+    let &(frame, release) = inbox::ORIGINAL.get().unwrap();
+    if !gpui::is_ready() || !extensions::has_visible_slot("inbox_tab") {
+        return frame(header, page, theme);
+    }
+    let (tabs, active) = inbox::tabs();
+    if tabs.is_empty() {
+        return frame(header, page, theme);
+    }
+    if active.is_none() {
+        return frame(append_view(header, HostedContent::InboxTabs), page, theme);
+    }
+    let (Some((buttons, targets)), Some((content, _))) = (
+        prepare_view(HostedContent::InboxTabs),
+        prepare_view(HostedContent::InboxPage),
+    ) else {
+        return frame(header, page, theme);
+    };
+    // SAFETY: the frame call transfers both owned boxes. Only the replacements reach the original builder.
+    unsafe {
+        crate::patches::leyline::drop_node(release, header);
+        crate::patches::leyline::drop_node(release, page);
+    }
+    frame(buttons.into_node(targets), content.into_node(targets), theme)
 }
 
 pub(crate) extern "C-unwind" fn append_call_actions(node: usize, label: *const u8, len: usize, key: u64) -> usize {

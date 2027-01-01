@@ -13393,6 +13393,83 @@ fn better_forwards_shows_private_channel_icons_and_names() {
 }
 
 #[test]
+fn image_zoom_animates_the_lens_until_scrubbed_or_closed() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ImageZoom\n"))
+        .unwrap();
+    settings_model::set("plugins.ImageZoom.enabled", true);
+    rig.load("ImageZoom", &[
+        r#"
+        let advance, delay;
+        ((equicord, fetch, setTimeout, clearTimeout) => {
+        "#,
+        code,
+        r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, message: () => ({attachments:[{id:"3",filename:"anim.gif",url:"https://example.invalid/anim.gif"}]})},
+            images: {...equicord.images,
+                async decode() {return [80,130].map(delay => ({width:1,height:1,delay,data:new Uint8Array([delay,0,0,255])}));},
+                async encodePng(frame) {
+                    const center = (Math.floor(frame.height/2)*frame.width + Math.floor(frame.width/2))*4;
+                    return frame.data.slice(center, center+1);
+                }
+            },
+            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+                equicord.gateway.on("tick", () => { const fn = advance; advance = undefined; fn?.(); });
+                equicord.gateway.on("scrub", () => options.onAction("frame", "1"));
+                equicord.gateway.on("resume", () => options.onAction("playback"));
+                equicord.gateway.on("close-preview", () => {
+                    options.onClose();
+                    equicord.storage.set("stopped", !advance);
+                });
+                return {native:true, update() {}, previewPng(bytes) {
+                    equicord.storage.set("pixel", [bytes[0], advance ? delay : null]);
+                    return "lens.png";
+                }};
+            }}}
+        }, async () => ({ok:true,bytes:()=>new Uint8Array()}),
+        (fn,ms) => {advance=fn; delay=ms; return 1;},
+        id => {if(id === 1) advance=undefined;});
+        "#,
+    ].concat());
+    rig.before(crate::plugin_api::context_menu::PATCH_EVENT,
+        r#"{"navId":"image-context","navIds":["image-context"],"channelId":"2","messageId":"1","attachmentId":"3","children":[]}"#);
+    rig.click(
+        "context_menu",
+        "ImageZoom",
+        "vc-zoom",
+        json!({"target":"image-context","channelId":"2","messageId":"1","attachmentId":"3"}),
+    );
+    for (event, expected) in [
+        ("", json!([80, 80])),
+        ("tick", json!([130, 130])),
+        ("tick", json!([80, 80])),
+        ("scrub", json!([80, null])),
+        ("resume", json!([80, 80])),
+    ] {
+        if !event.is_empty() {
+            rig.after(event, "{}");
+        }
+        for _ in 0..12 {
+            if rig.storage("ImageZoom")["pixel"] == expected {
+                break;
+            }
+            let Ok(task) = rig.tasks.recv_timeout(Duration::from_secs(1)) else {
+                break;
+            };
+            rig.engine.handle(task);
+        }
+        assert_eq!(rig.storage("ImageZoom")["pixel"], expected, "{event}");
+    }
+    rig.after("close-preview", "{}");
+    assert_eq!(rig.storage("ImageZoom")["stopped"], true);
+    rig.disable("ImageZoom");
+}
+
+#[test]
 fn image_zoom_scales_wheel_input_over_the_preview_and_respects_session_settings() {
     use crate::api::state;
 

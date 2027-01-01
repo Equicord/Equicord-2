@@ -8835,6 +8835,91 @@ fn command_plugins_google_that_friend_invites_custom_commands_more_commands_and_
 }
 
 #[test]
+fn scheduled_attachments_stay_with_the_sender_and_survive_a_failed_post() {
+    let mut rig = Rig::new();
+    let plugin = "ScheduledMessages";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ScheduledMessages\n"))
+        .unwrap();
+    settings_model::set("plugins.ScheduledMessages.enabled", true);
+    settings_model::set("plugins.ScheduledMessages.showPhantomMessages", false);
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let viewer="100", now=1800000000000, modal, tick;
+        Date.now=()=>now;
+        equicord.gateway.on("test:tick",({user})=>{viewer=user; now+=600000; tick();});
+        equicord.gateway.on("test:save",()=>modal.onAction("schedule"));
+        ((equicord,setInterval,clearInterval) => {
+    "#,
+            code,
+            r#"
+        })({...equicord,
+            stores:{...equicord.stores,me:()=>({id:viewer}),channel:id=>({id,name:"chat",type:0})},
+            RestAPI:{...equicord.RestAPI,post:async({url,body})=>{
+                const posts=equicord.storage.get("posts")??[];
+                equicord.storage.set("posts",[...posts,{url,body}]);
+                if(!posts.length) throw new Error("Unavailable");
+                return {body:{id:"123"}};
+            }},
+            native:{...equicord.native,showToast:text=>equicord.storage.set("toast",text)},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts){
+                modal=opts;
+                equicord.storage.set("view",opts.body);
+                return {native:true,close(){modal=null;}};
+            }}}
+        },fn=>{tick=fn;return 1;},()=>{});
+    "#,
+        ]
+        .concat(),
+    );
+    let files = json!([{"id":0,"filename":"SPOILER_test.png","uploaded_filename":"u/test.png","description":"alt"},{"id":"1","filename":"doc.txt","uploaded_filename":"u/doc.txt"}]);
+    let toggle = |rig: &mut Rig| {
+        rig.click(
+            "chat_button",
+            plugin,
+            "scheduled-messages-toggle",
+            json!({"channelId":"55"}),
+        )
+    };
+    toggle(&mut rig);
+    let send = json!({"channelId":"55","content":"","uploads":files});
+    assert!(matches!(
+        rig.before("equicord:send", &send.to_string()),
+        Some(Verdict::Drop)
+    ));
+    let body = rig.storage(plugin)["view"].to_string();
+    assert!(body.contains("SPOILER_test.png") && body.contains("doc.txt"));
+    rig.after("test:save", "{}");
+    let saved = rig.storage(plugin);
+    assert_eq!(saved["scheduledQueue"][0]["attachments"], files);
+    assert_eq!(saved["scheduledQueue"][0]["authorId"], "100");
+    rig.after("test:tick", r#"{"user":"101"}"#);
+    rig.pump();
+    assert!(rig.storage(plugin)["posts"].is_null());
+    for count in 1..=2 {
+        rig.after("test:tick", r#"{"user":"100"}"#);
+        rig.pump();
+        let saved = rig.storage(plugin);
+        let posts = saved["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), count);
+        assert_eq!(posts[count - 1]["url"], "/channels/55/messages");
+        assert_eq!(posts[count - 1]["body"]["attachments"], files);
+        assert_eq!(saved["scheduledQueue"].as_array().unwrap().len(), 2 - count);
+    }
+    toggle(&mut rig);
+    let incomplete = json!({"channelId":"55","content":"caption","uploads":[{"filename":"test.png","id":"0"}]});
+    assert!(matches!(
+        rig.before("equicord:send", &incomplete.to_string()),
+        Some(Verdict::Drop)
+    ));
+    assert!(rig.storage(plugin)["toast"].as_str().unwrap().contains("upload"));
+    settings_model::write_quiet("plugins.ScheduledMessages.showPhantomMessages", None);
+}
+
+#[test]
 fn scheduled_messages_delete_one_pending_item_while_another_is_sending() {
     let mut rig = Rig::new();
     let plugin = "ScheduledMessages";

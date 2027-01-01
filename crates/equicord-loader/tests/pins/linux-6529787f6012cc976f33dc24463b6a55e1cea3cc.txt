@@ -847,3 +847,5 @@ vc_double_click.join = 0xed8786d
 volume_booster.amp_to_perceptual = 0x140bb76c
 volume_booster.amplitude_sites = 2
 volume_booster.perceptual_sites = 5
+whitelisted_emojis.drop_slice = 0x18298254
+whitelisted_emojis.sort = 0x1829e2fd

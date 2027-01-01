@@ -21528,17 +21528,11 @@ fn tenor_command_interleaves_providers_and_only_inserts_in_the_original_channel(
             ...equicord,
             stores: {...equicord.stores, activeChannelId: () => "123"},
             composer: { insertText(text) { equicord.storage.set("draft", text); } },
-            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                return { close() {}, update({body}) {
-                    equicord.storage.set("ids", body.children.map(row => row.action));
-                    options.onAction(body.children[1].action);
-                }};
-            }}}
         }, async url => {
             const {searchParams,hostname} = new URL(url);
             if (searchParams.get("q") !== "sleepy cat" || searchParams.get("limit") !== "20") throw Error("wrong query");
             return {ok:true, json: async () => hostname === "api.tenor.com"
-                ? {results:[{id:"a",itemurl:"https://example.invalid/a"},{id:"c",itemurl:"https://example.invalid/c"}]}
+                ? {results:[{id:"a",itemurl:"https://example.invalid/a",media:[{tinygif:{url:"https://example.invalid/a.gif"}}]},{id:"c",itemurl:"https://example.invalid/c"}]}
                 : {data:[{id:"b",url:"https://example.invalid/b"}]}};
         });"#,
     ].concat());
@@ -21550,8 +21544,27 @@ fn tenor_command_interleaves_providers_and_only_inserts_in_the_original_channel(
         ));
         rig.engine.fire_all_timers();
         rig.pump();
+        let panel = || {
+            crate::plugin_api::extensions::visible_for_slot("chat_panel")
+                .into_iter()
+                .find(|entry| entry.owner == "GifProviderSwitcher")
+        };
+        let entry = panel().unwrap();
+        assert_eq!(entry.meta["channelId"], channel);
+        let tiles = &entry.meta["node"]["children"][1]["children"];
+        assert_eq!(tiles[0]["children"][0]["src"], "https://example.invalid/a.gif");
+        assert_eq!(tiles[0]["children"][0]["animated"], true);
+        let ids: Vec<_> = tiles.as_array().unwrap().iter().map(|item| &item["action"]).collect();
+        assert_eq!(ids, ["tenor:a", "giphy:b", "tenor:c"]);
+        for action in ["giphy:b", "dismiss"] {
+            rig.after(
+                "equicord:extension-action",
+                &json!({"slot":"chat_panel","owner":entry.owner,"id":entry.id,"action":action}).to_string(),
+            );
+            rig.pump();
+            assert_eq!(panel().is_none(), channel == "123" || action == "dismiss");
+        }
         let state = rig.storage("GifProviderSwitcher");
-        assert_eq!(state["ids"], json!(["tenor:a", "giphy:b", "tenor:c"]));
         assert_eq!(
             state["draft"].as_str(),
             (channel == "123").then_some("https://example.invalid/b")

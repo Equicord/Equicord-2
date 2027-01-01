@@ -1703,6 +1703,13 @@ fn render_extension_tree(
             let width = width.min(240.0 / ratio);
             g.wide_image(asset, width, width * ratio)
         }
+        "image"
+            if slot == "chat_panel"
+                && node["animated"] == true
+                && node["src"].as_str().is_some_and(|src| src.starts_with("https://")) =>
+        {
+            crate::components::plugin_modal::render_node(g, node, 0)
+        }
         "image" if matches!(slot, "profile_tab" | "message_decoration") => {
             let Some((src, size, radius)) = square_image(slot, node) else {
                 return g.div();

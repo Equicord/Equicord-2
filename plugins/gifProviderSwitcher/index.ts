@@ -1,3 +1,4 @@
+import { addChatPanel, updateChatPanel } from "@api/ChatButtons";
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption } from "@api/Commands";
 import { addGifPickerButton, updateGifPickerButton } from "@api/GifPicker";
 import { isPluginEnabled } from "@api/PluginManager";
@@ -9,7 +10,6 @@ import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
 import { log } from "@utils/Logger";
-import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { readPublicKlipyGifs } from "./klipyWeb";
@@ -605,6 +605,66 @@ const settings = definePluginSettings({
     },
 });
 
+let removeResults: (() => void) | undefined;
+
+function closeResults() {
+    removeResults?.();
+    removeResults = undefined;
+}
+
+async function searchCommand(channelId: string, term: string) {
+    closeResults();
+    let page = 0;
+    let results: GifItem[] = [];
+    let status = "Searching...";
+    const pageSize = 6;
+    function render(): Equicord.UiNode {
+        const pages = Math.ceil(results.length / pageSize);
+        const header: Equicord.UiNode[] = [{ type: "text", text: status }];
+        if (pages > 1) header.push(
+            { type: "button", id: "prev", label: "‹", action: "prev", disabled: !page },
+            { type: "text", text: `${page + 1} / ${pages}` },
+            { type: "button", id: "next", label: "›", action: "next", disabled: page + 1 === pages },
+        );
+        header.push({ type: "button", id: "close", label: "", icon: "icons/XSmall.svg", tooltip: "Close", action: "dismiss" });
+        const children: Equicord.UiNode[] = [{ type: "row", gap: 4, align: "center", children: header }];
+        if (results.length) children.push({
+            type: "row", gap: 4, width: 308, wrap: true,
+            children: results.slice(page * pageSize, (page + 1) * pageSize).map((item): Equicord.UiNode => ({
+                type: "row", width: 100, action: item.id,
+                children: [item.preview
+                    ? { type: "image", src: item.preview, animated: true, width: 100, height: 72, radius: 4 }
+                    : { type: "text", text: item.title.slice(0, 32) }],
+            })),
+        });
+        return { type: "stack", gap: 6, children };
+    }
+
+    const remove = addChatPanel("tenor", {
+        channelId, node: render(),
+        onAction({ action }) {
+            if (action === "dismiss") return closeResults();
+            if (action === "prev" || action === "next") {
+                const next = page + (action === "prev" ? -1 : 1);
+                if (next < 0 || next * pageSize >= results.length) return;
+                page = next;
+                updateChatPanel("tenor", { node: render() });
+                return;
+            }
+            const item = results.find(gif => gif.id === action);
+            if (!item || SelectedChannelStore.getChannelId() !== channelId) return;
+            closeResults();
+            insertTextIntoChatInputBox(item.url);
+        },
+    });
+    removeResults = remove;
+    const pages = await Promise.allSettled(selectedProviders().map(provider => searchProvider(provider, term, 20)));
+    if (removeResults !== remove) return;
+    results = interleave(pages, 20);
+    status = results.length ? "GIFs" : pages.every(page => page.status === "rejected") ? "GIF search failed." : "No GIFs found.";
+    updateChatPanel("tenor", { node: render() });
+}
+
 migrateSettingsFromPlugin("GifProviderSwitcher", "TenorGifSearch", "enabled", "provider");
 
 definePlugin({
@@ -622,46 +682,7 @@ definePlugin({
         options: [{ name: "query", description: "Search GIFs", type: ApplicationCommandOptionType.STRING, required: true }],
         execute(args, { channel }) {
             const term = findOption(args, "query", "").trim();
-            if (!term) return;
-            let closed = false;
-            let results: GifItem[] = [];
-            const modal = openModal({
-                title: `GIFs for ${term}`,
-                body: { type: "text", text: "Searching..." },
-                onClose() { closed = true; },
-                onAction(action) {
-                    const item = results.find(gif => gif.id === action);
-                    if (!active || closed || !item) return;
-                    if (SelectedChannelStore.getChannelId() !== channel.id) {
-                        showToast?.("Switch back to the original channel to insert this GIF.", "danger");
-                        return;
-                    }
-                    closed = true;
-                    insertTextIntoChatInputBox(item.url);
-                    modal.close();
-                },
-            });
-            const providers = selectedProviders();
-            void Promise.allSettled(providers.map(provider => searchProvider(provider, term, 20))).then(pages => {
-                if (!active || closed) return;
-                results = interleave(pages, 20);
-                if (!results.length) {
-                    const failed = pages.every(page => page.status === "rejected");
-                    modal.update({ body: { type: "text", text: failed ? "GIF search failed." : "No GIFs found." } });
-                    return;
-                }
-                modal.update({ body: {
-                    type: "scroll", maxHeight: 440, gap: 8,
-                    children: results.map((item): Equicord.UiNode => ({
-                        type: "row", align: "center", gap: 10, action: item.id,
-                        children: [
-                            ...(item.preview ? [{ type: "image" as const, src: item.preview, width: 96, height: 72, radius: 4 }] : []),
-                            { type: "text", text: item.title, flexGrow: 1 },
-                            { type: "button", id: item.id, label: "Insert", action: item.id },
-                        ],
-                    })),
-                } });
-            });
+            if (term) void searchCommand(channel.id, term);
         },
     }],
 
@@ -676,6 +697,7 @@ definePlugin({
 
     stop() {
         active = false;
+        closeResults();
         clearTimeout(pickerTimer);
         pickerRequest++;
         pickerQuery = "";

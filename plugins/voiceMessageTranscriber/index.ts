@@ -33,6 +33,7 @@ let pending: {
     key: string;
     status: string;
     partial?: string;
+    retry: () => void;
     options?: Options;
     progress?: Equicord.CustomModalHandle;
 } | undefined;
@@ -266,7 +267,6 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
         refreshMessageAccessories(messageId);
         return;
     }
-    const id = `${messageId}:${Date.now()}:${++nextRunId}`;
     const options = settings.store.embed ? undefined : {
         language: settings.store.language.trim().toLowerCase() || "auto", translate: settings.store.translate,
     };
@@ -279,6 +279,7 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
             return;
         }
         try {
+            const id = `${messageId}:${Date.now()}:${++nextRunId}`;
             const { selectedModel, useGpu, quantized } = settings.store;
             const { language, translate } = options ?? settings.store;
             const result = transcribeVoiceMessage({
@@ -298,7 +299,10 @@ async function handleTranscribeClick(event: { channelId?: string; messageId?: st
                 });
                 return;
             }
-            pending = { id, messageId, key: cacheKey(messageId, options), options, status: download ? "Loading Model..." : "Downloading Audio..." };
+            pending = {
+                id, messageId, key: cacheKey(messageId, options), options, retry: start,
+                status: download ? "Loading Model..." : "Downloading Audio...",
+            };
             failure = undefined;
             if (!options) {
                 opened.add(messageId);
@@ -435,7 +439,7 @@ definePlugin({
             id: string; text?: string; error?: string; status?: string; partial?: string; cancelled?: boolean;
         }) {
             if (!running || !pending || pending.id !== id) return;
-            const { messageId, key, options, progress } = pending;
+            const { messageId, key, options, progress, retry } = pending;
             if (status || partial) {
                 if (status) pending.status = status;
                 if (partial) pending.partial = formatTranscript(partial, false);
@@ -452,9 +456,13 @@ definePlugin({
                 return;
             }
             if (!text?.trim()) {
-                failure = { key, error: error || "No speech detected." };
-                if (!options) refreshMessageAccessories(messageId);
-                else showToast?.(failure.error, "critical");
+                const reason = error || "No speech detected.";
+                if (options) {
+                    confirmAction({ title: "Transcription Error", body: reason, confirmText: "Retry", onConfirm: () => retry() });
+                } else {
+                    failure = { key, error: reason };
+                    refreshMessageAccessories(messageId);
+                }
                 return;
             }
             Storage.set(CACHE_KEY, { ...getCache(), [key]: text });

@@ -11080,7 +11080,10 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
                         if (!equicord.storage.get("filtered")) equicord.storage.set("filtered", body);
                     }};
                 },
-                confirm(options) { equicord.storage.set("result", [options.title, options.body]); }
+                confirm(options) {
+                    equicord.storage.set("retry", [options.confirmText, options.body]);
+                    if (options.confirmText === "Retry") options.onConfirm();
+                }
             }}
         });
         "#,
@@ -11122,7 +11125,22 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
     assert_eq!(request["translate"], true);
     rig.after(
         "equicord:voice-transcript",
-        &json!({"id": request["id"], "text":"[00:00:00.000 --> 00:00:01.200]  Blue\r\n[00:00:01.200 --> 00:00:03.750]  umbrella"}).to_string(),
+        &json!({"id":request["id"],"error":"Audio interrupted"}).to_string(),
+    );
+    rig.pump();
+    assert_eq!(rig.storage(name)["retry"], json!(["Retry", "Audio interrupted"]));
+    let retry = &rig.storage(name)["requests"][2];
+    assert_ne!(request["id"], retry["id"]);
+    assert_eq!(retry["language"], "haw");
+    assert_eq!(retry["translate"], true);
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id":request["id"], "text":"Stale response"}).to_string(),
+    );
+    assert!(rig.storage(name)["whisperCache"].is_null());
+    rig.after(
+        "equicord:voice-transcript",
+        &json!({"id": retry["id"], "text":"[00:00:00.000 --> 00:00:01.200]  Blue\r\n[00:00:01.200 --> 00:00:03.750]  umbrella"}).to_string(),
     );
     rig.pump();
     assert_eq!(
@@ -11140,7 +11158,7 @@ fn voice_message_transcriber_chooses_language_and_action_per_modal() {
     assert!(!settings_model::get("plugins.VoiceMessageTranscriber.translate"));
     rig.after("equicord:transcribe-voice", click);
     rig.pump();
-    assert_eq!(rig.storage(name)["requests"].as_array().unwrap().len(), 2);
+    assert_eq!(rig.storage(name)["requests"].as_array().unwrap().len(), 3);
 }
 
 #[test]

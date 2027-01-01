@@ -41216,3 +41216,60 @@ fn parity_e_and_f_plugins_run_their_core_paths() {
     );
     plugins::unregister("FriendCodes");
 }
+
+#[test]
+fn permission_dialog_shows_role_icons() {
+    use crate::api::{gateway, state};
+    use crate::plugin_api::extensions::visible_for_slot;
+
+    let name = "PermissionsViewer";
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest(
+        "GUILD_CREATE",
+        r#"{"id":"10","roles":[{"id":"11","name":"Mod","icon":"shield","unicode_emoji":"x","position":2,"permissions":"8"},{"id":"13","name":"Fan","unicode_emoji":"y","position":1,"permissions":"0"}],"members":[{"user":{"id":"12","username":"Ada"}}],"channels":[{"id":"20","type":0,"name":"chat","permission_overwrites":[{"id":"11","type":0,"allow":"8","deny":"0"},{"id":"13","type":0,"allow":"8","deny":"0"},{"id":"12","type":1,"allow":"4","deny":"0"},{"id":"1","type":1,"allow":"4","deny":"0"}]}]}"#,
+    );
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name PermissionsViewer\n"))
+        .unwrap();
+    settings_model::set("plugins.PermissionsViewer.enabled", true);
+    rig.load(
+        name,
+        &[
+            r#"
+    let modal;
+    equicord.gateway.on("test:context", () => modal.onAction("context:0", undefined, {clientX:30,clientY:40}));
+    ((equicord) => {
+    "#,
+            code,
+            r#"
+    })({...equicord, ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+        modal = options;
+        equicord.storage.set("body", options.body);
+        return { update({body}) { equicord.storage.set("body", body); }, close() {} };
+    }}}});"#,
+        ]
+        .concat(),
+    );
+    let menu = json!({"navId":"channel-context","navIds":["channel-context"],"channelId":"20","children":[[{"id":"mute-channel","native":0}]]});
+    rig.before("equicord:context-menu-patch", &menu.to_string());
+    gateway::drain_queued_sends();
+    rig.click(
+        "context_menu",
+        name,
+        "perm-viewer-permissions",
+        json!({"target":"channel-context","channelId":"20"}),
+    );
+    rig.pump();
+    let label =
+        |rig: &Rig, row: usize| rig.storage(name)["body"]["children"][0]["children"][row]["children"][1].clone();
+    assert_eq!(
+        label(&rig, 0)["src"],
+        "https://cdn.discordapp.com/role-icons/11/shield.webp?size=32"
+    );
+    assert_eq!(label(&rig, 1)["text"], "y");
+    gateway::drain_queued_sends();
+    rig.disable(name);
+    state::reset();
+}

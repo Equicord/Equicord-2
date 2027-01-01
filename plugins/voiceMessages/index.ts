@@ -57,16 +57,22 @@ definePlugin({
                 const token = ++generation;
                 const current = () => generation === token && SelectedChannelStore.getChannelId() === channelId
                     && UserStore.getCurrentUser()?.id === userId;
-                let picked: { bytes: Uint8Array; duration: number; waveform: string; } | undefined;
+                let picked: { bytes: Uint8Array; duration: number; waveform: string; progress(position: number): void; } | undefined;
                 let preview: Equicord.AudioPlayer | undefined;
-                let playing = false;
+                let timer: number | undefined;
+                let revision = 0;
+                function stopTimer() {
+                    clearInterval(timer);
+                    timer = undefined;
+                    revision++;
+                }
                 let busy = false;
                 function refresh() {
                     if (!current()) return;
                     modal.update({
                         footer: [
                             { label: "Upload File", action: "choose" },
-                            ...(preview ? [{ label: playing ? "Pause" : "Play", action: "preview" }] : []),
+                            ...(preview ? [{ label: timer != null ? "Pause" : "Play", action: "preview" }] : []),
                             { label: "Send", variant: "primary", action: "send", disabled: !picked },
                         ],
                     });
@@ -79,21 +85,43 @@ definePlugin({
                     async onAction(action) {
                         if (!current() || busy) return;
                         if (action === "preview" && preview) {
-                            if (playing) preview.pause();
-                            else preview.play();
-                            playing = !playing;
+                            if (timer != null) {
+                                stopTimer();
+                                preview.pause();
+                            } else {
+                                preview.play();
+                                let reading = false;
+                                timer = setInterval(async () => {
+                                    if (!current()) {
+                                        stopTimer();
+                                        preview?.pause();
+                                        return;
+                                    }
+                                    if (reading) return;
+                                    reading = true;
+                                    const read = revision;
+                                    const position = await preview?.time?.catch(() => null);
+                                    reading = false;
+                                    if (read === revision && position != null && Number.isFinite(position)) picked?.progress(position);
+                                }, 200);
+                            }
                             refresh();
                             return;
                         }
                         if (action.startsWith("seek:") && preview && picked) {
                             const fraction = Number(action.slice(5));
-                            if (fraction >= 0 && fraction < 1) preview.seek(fraction * picked.duration);
+                            if (fraction >= 0 && fraction < 1) {
+                                revision++;
+                                const position = fraction * picked.duration;
+                                preview.seek(position);
+                                picked.progress(position);
+                            }
                             return;
                         }
                         if (action === "choose") {
                             busy = true;
+                            stopTimer();
                             preview?.pause();
-                            playing = false;
                             try {
                                 const file = (await pickFiles({ accept: ".ogg,.opus,.wav,.mp3,.flac,.m4a,.aac,.webm", audio: true }))?.[0];
                                 if (!file || !current()) return;
@@ -130,39 +158,54 @@ definePlugin({
                                 }
                                 if (!duration) throw new Error();
                                 preview?.delete();
-                                preview = file.preview?.({
+                                const player = file.preview?.({
                                     onEnded() {
-                                        playing = false;
+                                        if (preview !== player || !current()) return;
+                                        stopTimer();
+                                        picked?.progress(0);
                                         refresh();
                                     },
                                     onError() {
-                                        if (!current()) return;
-                                        playing = false;
+                                        if (preview !== player || !current()) return;
+                                        stopTimer();
                                         refresh();
                                         showToast?.("Could not play this file.", "danger");
                                     },
                                 });
-                                picked = { bytes, duration, waveform: audio?.waveform ?? "AAAAAAAAAAAA" };
-                                const children: Equicord.UiNode[] = [{ type: "text", text: name + " (" + duration.toFixed(1) + " s)" }];
-                                if (audio) {
-                                    const bins = atob(audio.waveform);
-                                    const count = Math.min(64, bins.length);
-                                    const bars: Equicord.UiNode[] = [];
-                                    for (let i = 0; i < count; i++) {
-                                        let peak = 0;
-                                        for (let j = Math.floor(i * bins.length / count); j < Math.floor((i + 1) * bins.length / count); j++) {
-                                            peak = Math.max(peak, bins.charCodeAt(j));
-                                        }
-                                        bars.push({
-                                            type: "stack", height: 36, width: 4, align: "center", justify: "center",
-                                            action: "seek:" + i / count,
-                                            children: [{ type: "stack", width: 3, height: Math.max(3, 32 * peak / 255), radius: 2, background: "brand", children: [] }],
-                                        });
+                                preview = player;
+                                const waveform = audio?.waveform ?? "AAAAAAAAAAAA";
+                                const bins = atob(waveform);
+                                const count = Math.min(64, bins.length);
+                                const heights: number[] = [];
+                                for (let i = 0; i < count; i++) {
+                                    let peak = 0;
+                                    for (let j = Math.floor(i * bins.length / count); j < Math.floor((i + 1) * bins.length / count); j++) {
+                                        peak = Math.max(peak, bins.charCodeAt(j));
                                     }
-                                    children.push({ type: "row", gap: 0, justify: "center", children: bars });
+                                    heights.push(Math.max(3, 32 * peak / 255));
                                 }
-                                if (!opus) children.push({ type: "text", text: "Only Ogg Opus voice messages are playable on iOS." });
-                                modal.update({ body: { type: "stack", gap: 8, children } });
+                                picked = {
+                                    bytes, duration, waveform,
+                                    progress(seconds) {
+                                        const position = Math.max(0, Math.min(seconds, this.duration));
+                                        const time = player ? position.toFixed(1) + " / " : "";
+                                        const children: Equicord.UiNode[] = [{ type: "text", text: name + " (" + time + this.duration.toFixed(1) + " s)" }];
+                                        if (player) children.push({
+                                            type: "row", gap: 0, justify: "center",
+                                            children: heights.map((height, i) => ({
+                                                type: "stack", height: 36, width: 4, align: "center", justify: "center",
+                                                action: "seek:" + i / count,
+                                                children: [{
+                                                    type: "stack", width: 3, height, radius: 2, children: [],
+                                                    background: i / count < position / this.duration ? "brand" : "muted",
+                                                }],
+                                            })),
+                                        });
+                                        if (!opus) children.push({ type: "text", text: "Only Ogg Opus voice messages are playable on iOS." });
+                                        modal.update({ body: { type: "stack", gap: 8, children } });
+                                    },
+                                };
+                                picked.progress(0);
                             } catch {
                                 if (current()) showToast?.("Could not decode this file. Choose an Ogg Opus file or install FFmpeg for other formats.", "danger");
                             } finally {
@@ -186,7 +229,7 @@ definePlugin({
                         const filename = "voice-message.ogg";
                         const path = "/channels/" + channelId;
                         busy = true;
-                        playing = false;
+                        stopTimer();
                         preview?.stop();
                         modal.update({ footer: [{ label: "Uploading", action, disabled: true }] });
                         try {
@@ -219,6 +262,7 @@ definePlugin({
                         }
                     },
                     onClose() {
+                        stopTimer();
                         preview?.delete();
                         if (token !== generation) return;
                         generation++;

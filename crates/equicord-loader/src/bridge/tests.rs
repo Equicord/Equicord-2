@@ -11469,7 +11469,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
         .iter()
         .find(|(_, code)| code.starts_with("// @name VoiceMessages\n"))
         .unwrap();
-    rig.load(plugin,&["((equicord,fetch)=>{\n",code,r#"
+    rig.load(plugin,&["let tick; ((equicord,fetch,setInterval,clearInterval)=>{\n",code,r#"
     })((()=>{
         const store = equicord.storage;
         let channel = "44", step = 0;
@@ -11488,7 +11488,9 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                 view.setUint32(53,72312,true);
                 if (step===4) return [{
                     name:"sample.wav",bytes:new Uint8Array(15),audio:options.audio && {duration:2.75,waveform:"AH7/AA=="},
-                    preview:callbacks=>equicord.audio.createAudioPlayer("blob:preview",callbacks,"UklGRg=="),
+                    preview:callbacks=>Object.create(equicord.audio.createAudioPlayer("blob:preview",callbacks,"UklGRg=="),{
+                        time:{get:()=>Promise.resolve(0.75)}
+                    }),
                 }];
                 return [{name:"sample.ogg",bytes}];
             }},
@@ -11508,8 +11510,13 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                     if(step===2) channel="45";
                     if(step===4) {
                         await options.onAction("preview");
+                        await tick?.();
+                        store.set("progress",store.get("view"));
+                        const pending = tick();
                         await options.onAction("seek:0.5");
+                        await pending;
                         await options.onAction("preview");
+                        store.set("timerStopped",!tick);
                     }
                     await options.onAction("send");
                 });
@@ -11519,7 +11526,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     })(),async(url,options)=>{
         equicord.storage.set("put",[options.method,options.body.length]);
         return {ok:true};
-    });
+    },fn=>{tick=fn;return 1;},()=>{tick=undefined;});
     "#].concat());
     for _ in 0..2 {
         rig.click(
@@ -11561,7 +11568,13 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     );
     let data = rig.storage(plugin);
     assert_eq!(data["put"], json!(["PUT", 15]));
+    let progress = &data["progress"]["children"];
+    assert_eq!(progress[0]["text"], "sample.wav (0.8 / 2.8 s)");
+    assert_eq!(progress[1]["children"][0]["children"][0]["background"], "brand");
+    assert_eq!(progress[1]["children"][2]["children"][0]["background"], "muted");
+    assert_eq!(data["view"]["children"][0]["text"], "sample.wav (1.4 / 2.8 s)");
     assert_eq!(data["view"]["children"][1]["children"][2]["action"], "seek:0.5");
+    assert_eq!(data["timerStopped"], true);
     assert_eq!(data["result"]["body"]["flags"], 12288);
     assert_eq!(
         settings_model::value("plugins.SilentMessageToggle.silent"),

@@ -320,6 +320,7 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
 pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
     let redraw = matches!(slot, "server_list" | "chat_panel" | "add_friend")
         || patch.get("menu").is_some()
+        || patch.get("submenu").is_some()
         || slot == "chat_button" && (patch.get("chatBarButtonWrapper").is_some() || patch.get("messageIds").is_some());
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = reg

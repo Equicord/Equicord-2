@@ -1670,7 +1670,7 @@
                 const encodeItem = (item, root) => ({
                     id: String(item.id),
                     label: String(item.label ?? item.id),
-                    ...(root && slot === "window_menu" && item.children?.length ? {
+                    ...(root && (slot === "window_menu" || slot === "user_area") && item.children?.length ? {
                         children: menuItems(item.children).map(child => encodeItem(child, false)),
                     } : {}),
                     ...(typeof item.icon === "string" ? { icon: item.icon } : {}),

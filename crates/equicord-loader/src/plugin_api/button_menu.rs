@@ -82,7 +82,7 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
             continue;
         };
         let label = item["label"].as_str().unwrap_or(item_id);
-        let has_children = matches!(placement, Placement::Window { .. })
+        let has_children = matches!(entry.slot.as_str(), "window_menu" | "user_area")
             && item["children"].as_array().is_some_and(|children| !children.is_empty());
         let mark = if has_children {
             MenuMark::Submenu
@@ -114,25 +114,35 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
         panel = g.child(panel, row);
     }
     let height = rows.len() as f32 * ROW_HEIGHT + 2.0 * PADDING;
-    if let Placement::Window { at, size } = placement
+    if matches!(entry.slot.as_str(), "window_menu" | "user_area")
         && let Some(parent) = entry.meta["submenu"].as_str()
         && let Some(index) = rows.iter().position(|row| row.as_deref() == Some(parent))
         && let Some(children) = items[index]["children"]
             .as_array()
             .filter(|children| !children.is_empty())
     {
-        let [left, top] = window_position(at, size, height);
         let count = children.len().min(MOST_CHILDREN);
-        let height = (count as f32 * ROW_HEIGHT).min((size[1] - 2.0 * (GAP + PADDING)).max(ROW_HEIGHT));
-        let x = if left + WIDTH * 2.0 + GAP <= size[0] {
-            WIDTH
+        let list_height = count as f32 * ROW_HEIGHT;
+        let row = index as f32 * ROW_HEIGHT;
+        let (key, x, y, height) = if let Placement::Window { at, size } = placement {
+            let [left, top] = window_position(at, size, height);
+            let height = list_height.min((size[1] - 2.0 * (GAP + PADDING)).max(ROW_HEIGHT));
+            let x = if left + WIDTH * 2.0 + GAP <= size[0] {
+                WIDTH
+            } else {
+                (-WIDTH).max(GAP - left)
+            };
+            let y = row.min(size[1] - top - height - GAP - 2.0 * PADDING).max(GAP - top);
+            ("window-menu-children", x, y, height)
         } else {
-            (-WIDTH).max(GAP - left)
+            let visible = list_height.min(8.0 * ROW_HEIGHT);
+            (
+                "user-area-menu-children",
+                WIDTH,
+                row.min(height - visible - 2.0 * PADDING),
+                visible,
+            )
         };
-        let y = (index as f32 * ROW_HEIGHT)
-            .min(size[1] - top - height - GAP - 2.0 * PADDING)
-            .max(GAP - top);
-        let key = "window-menu-children";
         g.menu_navigation_panel(1, Some((key, height, ROW_HEIGHT)));
         let mut list = g.stack(0.0);
         rows.resize(MOST_ROWS, None);
@@ -302,7 +312,10 @@ fn on_item(row: &'static str) {
             "button_menu: row {index} of the {owner} menu {id} changed from {drawn_item} to {item_id} since it was drawn, the click is left alone"
         ));
     }
-    if slot == "window_menu" && parent.is_none() && item["children"].as_array().is_some_and(|rows| !rows.is_empty()) {
+    if matches!(slot.as_str(), "window_menu" | "user_area")
+        && parent.is_none()
+        && item["children"].as_array().is_some_and(|rows| !rows.is_empty())
+    {
         extensions::update(owner, slot, target, id, json!({ "submenu": item_id, "popout": null }));
         return;
     }
@@ -313,8 +326,12 @@ fn on_item(row: &'static str) {
         }
         None => item["dontCloseOnAction"].as_bool() == Some(true),
     };
-    let menu = if open { Value::Array(items) } else { Value::Null };
-    extensions::update(owner, slot, target, id, json!({ "menu": menu }));
+    let patch = if open {
+        json!({"menu":items})
+    } else {
+        json!({"menu":null,"submenu":null})
+    };
+    extensions::update(owner, slot, target, id, patch);
     let mut event = json!({ "slot": slot, "target": target, "owner": owner, "id": id, "item": item_id, "open": open });
     if let Some(parent) = parent {
         event["parent"] = json!(parent);
@@ -331,7 +348,7 @@ fn dismiss(app: *mut c_void) {
                 &entry.slot,
                 &entry.target,
                 &entry.id,
-                json!({ "menu": null }),
+                json!({ "menu": null, "submenu": null }),
             );
         }
     }
@@ -408,6 +425,31 @@ mod tests {
         assert_eq!(drawn_menu[0]["checked"], json!(false));
         assert_eq!(drawn_menu[1]["checked"], json!(true));
         assert_eq!(other_menu, spotify_menu());
+    }
+
+    #[test]
+    fn user_area_submenus_stay_open_until_a_duration_is_chosen() {
+        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
+        let owner = "activity-duration";
+        let menu = json!([{"id":"pause","children":[{"id":"hour"}]}]);
+        extensions::register(owner, "user_area", "", "activity", json!({"menu":menu})).unwrap();
+        draw(owner);
+        on_item(row_id(0).unwrap());
+        let entry = extensions::all_entries()
+            .into_iter()
+            .find(|e| e.owner == owner)
+            .unwrap();
+        assert_eq!(entry.meta["submenu"], "pause");
+        assert_eq!(entry.meta["menu"], menu);
+        let mut rows = vec![None; MOST_ROWS];
+        rows.push(Some("hour".into()));
+        record_drawn(&entry, rows);
+        let id = super::CHILD_ROWS
+            .get(0, || format!("{}{MOST_ROWS}", super::ROW_PREFIX))
+            .unwrap();
+        on_item(id);
+        assert!(menu_of(owner).is_null());
+        extensions::clear_owner(owner);
     }
 
     #[test]

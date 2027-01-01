@@ -1,14 +1,21 @@
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
 import { addUserAreaButton, openUserAreaButtonMenu, updateUserAreaButton } from "@api/UserArea";
-import { getUserSettingLazy, onUserSettingsChange } from "@api/UserSettings";
+import { UserStore } from "@api/Stores";
+import { getUserSettingLazy, getUserSettingsProto, onUserSettingsChange } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 const BUTTON_ID = "game-activity-toggle";
 
 const settings = definePluginSettings({
+    resumeTimes: {
+        type: OptionType.CUSTOM,
+        description: "",
+        default: {} as Record<string, number>,
+    },
     oldIcon: {
         type: OptionType.BOOLEAN,
         description: "Use the old icon style before Discord icon redesign",
@@ -33,8 +40,62 @@ let removeSettingsListener: (() => void) | undefined;
 let spotifyAccounts: Connection[] | undefined;
 let spotifyRequest = 0;
 
-function toggleActivity() {
-    void ShowCurrentGame.updateSetting(old => old === false);
+const durations = [
+    ["For 15 Minutes", 15],
+    ["For 1 Hour", 60],
+    ["For 8 Hours", 480],
+    ["For 24 Hours", 1440],
+    ["For 3 Days", 4320],
+    ["Forever", 0],
+] as const;
+
+let resumeInterval: number | undefined;
+let changingGame = false;
+
+function setResume(id: string, minutes: number) {
+    const times = { ...settings.store.resumeTimes };
+    if (minutes) times[id] = Date.now() + minutes * 60_000;
+    else if (id in times) delete times[id];
+    else return;
+    settings.store.resumeTimes = times;
+}
+
+async function toggleActivity(minutes?: number, resume = false) {
+    if (changingGame || !started) return;
+    const owner = UserStore.getCurrentUser()?.id;
+    if (minutes && !owner) return;
+    changingGame = true;
+    try {
+        await ShowCurrentGame.updateSetting(minutes === undefined ? old => old === false : resume);
+        if (owner && started) setResume(owner, minutes ?? 0);
+    } catch {
+        if (!resume) showToast?.("Could not change game activity.", "warning");
+    } finally {
+        changingGame = false;
+        refreshButton();
+    }
+}
+
+function resumeActivities() {
+    const owner = UserStore.getCurrentUser()?.id;
+    if (!started || !owner) return;
+    const time = settings.store.resumeTimes[owner];
+    if (time && !changingGame && getUserSettingsProto()) {
+        if (ShowCurrentGame.getSetting() !== false) setResume(owner, 0);
+        else if (time <= Date.now()) void toggleActivity(0, true);
+    }
+}
+
+function gameChoices() {
+    const owner = UserStore.getCurrentUser()?.id;
+    if (!owner || ShowCurrentGame.getSetting() === false) return [];
+    return durations.map(([label, minutes]) => ({
+        id: `game-${minutes}`,
+        label,
+        action() {
+            if (owner === UserStore.getCurrentUser()?.id && ShowCurrentGame.getSetting() !== false) void toggleActivity(minutes);
+        },
+    }));
 }
 
 function buttonState() {
@@ -45,7 +106,7 @@ function buttonState() {
             : showGameActivity ? "equicord/user-area/game-controller.svg" : "equicord/user-area/game-controller-slash.svg",
         tooltip: showGameActivity ? "Disable Game Activity" : "Enable Game Activity",
         slash: settings.store.oldIcon && !showGameActivity,
-        contextMenu: spotifyAccounts?.length !== 0,
+        contextMenu: true,
         redGlow: !showGameActivity,
     };
 }
@@ -78,14 +139,25 @@ function spotifyMenu(): Equicord.UiMenuItem[] {
     });
 }
 
-async function openSpotifyMenu(): Promise<void> {
+async function openActivityMenu(): Promise<void> {
     if (!spotifyAccounts) {
         const request = ++spotifyRequest;
         const response = await RestAPI.get<Connection[]>("/users/@me/connections").catch(() => null);
-        if (!started || !removeSlot || request !== spotifyRequest || !Array.isArray(response?.body)) return;
-        updateConnections(response.body);
+        if (!started || !removeSlot || request !== spotifyRequest) return;
+        if (Array.isArray(response?.body)) updateConnections(response.body);
     }
-    if (spotifyAccounts?.length) openUserAreaButtonMenu(BUTTON_ID, spotifyMenu);
+    const owner = UserStore.getCurrentUser()?.id;
+    const enabled = ShowCurrentGame.getSetting() !== false;
+    const request = spotifyRequest;
+    openUserAreaButtonMenu(BUTTON_ID, [{
+        id: "vc-toggle-game-activity",
+        label: enabled ? "Disable Game Activity" : "Enable Game Activity",
+        children: gameChoices(),
+        action() {
+            if (request !== spotifyRequest || owner !== UserStore.getCurrentUser()?.id) return;
+            if (enabled === (ShowCurrentGame.getSetting() !== false)) void toggleActivity();
+        },
+    }, ...spotifyMenu()]);
 }
 
 function registerButton() {
@@ -95,9 +167,9 @@ function registerButton() {
     if (!started || settings.store.location === "TOOLBOX") return;
     removeSlot = addUserAreaButton(BUTTON_ID, {
         ...buttonState(),
-        onClick: toggleActivity,
+        onClick: () => void toggleActivity(),
         onContextMenu: () => {
-            void openSpotifyMenu();
+            void openActivityMenu();
         },
     });
 }
@@ -112,7 +184,7 @@ interface Connection {
 
 definePlugin({
     name: "GameActivityToggle",
-    description: "Adds a button next to the mic and deafen button to toggle game activity. Right click it to toggle Spotify activity.",
+    description: "Toggle game and Spotify activity or pause game activity for a set time.",
     tags: ["Activity", "Shortcuts"],
     authors: [Devs.Nuckyz, Devs.RuukuLada],
     isVencord: true,
@@ -120,18 +192,29 @@ definePlugin({
 
     toolboxActions() {
         if (settings.store.location !== "TOOLBOX") return null;
-        return { "Enable Game Activity": { checked: ShowCurrentGame.getSetting() !== false, action: toggleActivity } };
+        const choices = gameChoices().map(choice => ({ ...choice, checked: false }));
+        const actions: Equicord.ToolboxActions = {
+            "Enable Game Activity": { checked: ShowCurrentGame.getSetting() !== false, action: () => void toggleActivity() },
+        };
+        if (choices.length) actions["Pause Game Activity"] = { choices };
+        return actions;
     },
 
     start() {
         started = true;
         registerButton();
-        removeSettingsListener = onUserSettingsChange(refreshButton);
+        removeSettingsListener = onUserSettingsChange(() => {
+            refreshButton();
+            resumeActivities();
+        });
+        resumeActivities();
+        resumeInterval = setInterval(resumeActivities, 30_000);
     },
 
     gateway: {
         READY(data: { connected_accounts?: Connection[]; }) {
             updateConnections(Array.isArray(data.connected_accounts) ? data.connected_accounts : undefined);
+            resumeActivities();
         },
         USER_CONNECTIONS_UPDATE() {
             updateConnections();
@@ -140,6 +223,8 @@ definePlugin({
 
     stop() {
         started = false;
+        clearInterval(resumeInterval);
+        resumeInterval = undefined;
         removeSlot?.();
         removeSlot = undefined;
         removeSettingsListener?.();

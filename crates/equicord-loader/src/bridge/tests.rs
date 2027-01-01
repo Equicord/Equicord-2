@@ -18644,6 +18644,139 @@ fn custom_idle_disabled_preserves_manual_status_and_phone_notifications() {
 }
 
 #[test]
+fn game_activity_durations_resume_only_the_matching_account() {
+    let mut rig = Rig::new();
+    let plugin = "GameActivityToggle";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GameActivityToggle\n"))
+        .unwrap();
+    settings_model::set("plugins.GameActivityToggle.enabled", true);
+    settings_model::put("plugins.GameActivityToggle.location", json!("PANEL"));
+    settings_model::put("plugins.GameActivityToggle.resumeTimes", json!({}));
+    rig.load(
+        plugin,
+        &[
+            r#"
+        let now = 1000, tick, game = true, owner = "11", fail = false;
+        Date.now = () => now;
+        equicord.gateway.on("test:tick", data => {
+            now = data.now;
+            owner = data.owner ?? owner;
+            game = data.game ?? game;
+            fail = Boolean(data.fail);
+            tick?.();
+        });
+        ((equicord, setInterval, clearInterval) => {
+        "#,
+            code,
+            r#"
+        })({...equicord, stores: {...equicord.stores, me: () => ({id:owner})},
+            userSettings: {...equicord.userSettings,
+                getSetting: () => game,
+                getProto: () => ({}),
+                async updateSetting(group, name, value) {
+                    if (fail) throw new Error("offline");
+                    game = typeof value === "function" ? value(game) : value;
+                    equicord.storage.set("game", game);
+                }
+            }
+        }, (fn, delay) => { if (delay === 30000) tick = fn; return delay; }, () => { tick = undefined; });
+        "#,
+        ]
+        .concat(),
+    );
+    rig.after("READY", r#"{"connected_accounts":[]}"#);
+    let open = |rig: &mut Rig| {
+        rig.after(
+            "equicord:extension-context",
+            r#"{"slot":"user_area","owner":"GameActivityToggle","id":"game-activity-toggle"}"#,
+        );
+        rig.pump();
+        crate::plugin_api::extensions::visible_for_slot("user_area")
+            .into_iter()
+            .find(|entry| entry.owner == plugin)
+            .unwrap()
+            .meta["menu"]
+            .clone()
+    };
+    let pick = |rig: &mut Rig, id: &Value| {
+        rig.after(
+            "equicord:extension-menu",
+            &json!({"slot":"user_area","owner":plugin,"id":"game-activity-toggle",
+            "parent":"vc-toggle-game-activity","item":id})
+            .to_string(),
+        );
+        rig.pump();
+    };
+    let menu = open(&mut rig);
+    let choices = &menu[0]["children"];
+    assert_eq!(menu[0]["label"], "Disable Game Activity");
+    assert_eq!(
+        choices
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "For 15 Minutes",
+            "For 1 Hour",
+            "For 8 Hours",
+            "For 24 Hours",
+            "For 3 Days",
+            "Forever"
+        ]
+    );
+    pick(&mut rig, &choices[0]["id"]);
+    assert_eq!(rig.storage(plugin)["game"], false);
+    let key = "plugins.GameActivityToggle.resumeTimes";
+    assert_eq!(settings_model::value(key), Some(json!({"11":901000})));
+    assert_eq!(open(&mut rig)[0]["label"], "Enable Game Activity");
+    rig.after("test:tick", r#"{"now":900999}"#);
+    rig.after("test:tick", r#"{"now":901000,"owner":"22"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["game"], false);
+    rig.after("test:tick", r#"{"now":901001,"owner":"11","fail":true}"#);
+    rig.pump();
+    assert_eq!(settings_model::value(key), Some(json!({"11":901000})));
+    rig.after("test:tick", r#"{"now":931001}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["game"], true);
+    assert_eq!(settings_model::value(key), Some(json!({})));
+    open(&mut rig);
+    pick(&mut rig, &choices[4]["id"]);
+    assert_eq!(settings_model::value(key), Some(json!({"11":260131001})));
+    rig.after("test:tick", r#"{"now":931002,"game":true}"#);
+    rig.pump();
+    assert_eq!(settings_model::value(key), Some(json!({})));
+    #[cfg(windows)]
+    {
+        let location = "plugins.GameActivityToggle.location";
+        settings_model::put(location, json!("TOOLBOX"));
+        rig.engine.handle(Task::Setting(location.to_owned()));
+        rig.engine.handle(Task::ToolboxRefresh);
+        let activity = plugins::all().into_iter().find(|p| p.name == plugin).unwrap();
+        let pauses = toolbox_choices(activity, "Pause Game Activity");
+        assert_eq!(pauses.len(), 6);
+        toolbox_click(activity, pauses[1].0);
+        rig.pump();
+        assert_eq!(settings_model::value(key), Some(json!({"11":4531002})));
+        toolbox_click(activity, "Enable Game Activity");
+        rig.pump();
+        assert_eq!(settings_model::value(key), Some(json!({})));
+        settings_model::put(location, json!("PANEL"));
+        rig.engine.handle(Task::Setting(location.to_owned()));
+    }
+    open(&mut rig);
+    pick(&mut rig, &choices[5]["id"]);
+    rig.after("test:tick", r#"{"now":999999999}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["game"], false);
+    rig.disable(plugin);
+}
+
+#[test]
 fn game_activity_toggle_discards_stale_spotify_accounts() {
     let mut rig = Rig::new();
     let plugin = "GameActivityToggle";
@@ -18671,10 +18804,10 @@ fn game_activity_toggle_discards_stale_spotify_accounts() {
                 update(_id, state) { equicord.storage.set("context", state.contextMenu); },
                 remove() {}, list() {},
                 openMenu(id, build) {
-                    const rows = build();
+                    const rows = (typeof build === "function" ? build() : build).filter(row => row.id.startsWith("vc-toggle-spotify-"));
                     equicord.storage.set("rows", rows.map(row => row.id));
                     equicord.storage.set("checked", rows.map(row => row.checked));
-                    select = rows[0].action;
+                    select = rows[0]?.action;
                 }
             }}
         });
@@ -18706,8 +18839,9 @@ fn game_activity_toggle_discards_stale_spotify_accounts() {
         "READY",
         r#"{"connected_accounts":[{"type":"spotify","id":"closed","revoked":true}]}"#,
     );
-    assert_eq!(rig.storage(plugin)["context"], false);
+    assert_eq!(rig.storage(plugin)["context"], true);
     rig.after("test:open", "{}");
+    assert_eq!(rig.storage(plugin)["rows"], json!([]));
     rig.after(
         "READY",
         r#"{"connected_accounts":[{"type":"spotify","id":"new","show_activity":true}]}"#,

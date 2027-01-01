@@ -56,9 +56,17 @@ static ACTIVITY_STACK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static PROFILE_PALETTE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct ProfileArt {
+    user: u64,
+    side_bar: bool,
+    height: f32,
+    background: Option<&'static str>,
+}
+
 thread_local! {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    static ART: std::cell::Cell<Option<(&'static str, u64, f32)>> = const { std::cell::Cell::new(None) };
+    static ART: std::cell::Cell<Option<ProfileArt>> = const { std::cell::Cell::new(None) };
     pub(crate) static COLLECTION_COLORS: std::cell::Cell<[Option<[f32; 4]>; 2]> = const { std::cell::Cell::new([None; 2]) };
 }
 
@@ -1482,15 +1490,47 @@ extern "C-unwind" fn banner_art(out: *mut u8, id: usize, len: usize, element: *m
     unsafe {
         let original: extern "C-unwind" fn(*mut u8, usize, usize, *mut [u64; 4]) -> *mut u8 =
             core::mem::transmute(BANNER_ART.load(Ordering::Acquire));
-        if let Some((asset, user, height)) = ART.take() {
+        if let Some(art) = ART.take() {
             let g = Gpui;
-            let image = g.animated_cover_fill_width(asset, height, 0., user);
-            let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-            let hidden = g.push_any(hidden, element.read_unaligned());
-            g.into_any(g.child(image, hidden), element.cast());
+            if let Some(asset) = art.background {
+                let image = g.animated_cover_fill_width(asset, art.height, 0., art.user);
+                let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+                let hidden = g.push_any(hidden, element.read_unaligned());
+                g.into_any(g.child(image, hidden), element.cast());
+            } else if let Some(action) = view_icon_action(art.user, art.side_bar, "banner") {
+                let frame = g.style(g.div(), |style| {
+                    style.put(style.layout.size, [(u64::from(1.0f32.to_bits()) << 32) | 2; 2]);
+                    style.put(style.layout.mouse_cursor, 5u8);
+                });
+                let frame = g.attach_left_click_owned(frame, &action, |action, _| {
+                    crate::components::settings::tabs::plugins::dispatch_ext_action(
+                        "profile_section",
+                        "ViewIcons",
+                        "ViewIcons",
+                        action,
+                        None,
+                    );
+                });
+                g.into_any(g.push_any(frame, element.read_unaligned()), element.cast());
+            }
         }
         original(out, id, len, element)
     }
+}
+
+#[cfg(any(all(test, feature = "quickjs"), all(windows, target_arch = "x86_64")))]
+pub(crate) fn view_icon_action(user: u64, side_bar: bool, button: &str) -> Option<String> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    let profile = registry.profiles.get(&(user, View::Card(side_bar)))?;
+    let (_, rendered) = profile
+        .nodes
+        .iter()
+        .find(|(key, _)| key.owner == "ViewIcons" && key.kind == Kind::Section)?;
+    let node = rendered.node["children"]
+        .as_array()?
+        .iter()
+        .find(|node| node["type"] == "button" && node["id"] == button)?;
+    node["action"].as_str().map(str::to_owned)
 }
 
 #[cfg(any(all(test, feature = "quickjs"), all(windows, target_arch = "x86_64")))]
@@ -1521,18 +1561,22 @@ extern "C-unwind" fn banner(out: *mut u8, card: usize, a: usize, b: usize, cx: u
     };
     // SAFETY: The banner builder reads this float from its live profile props.
     let height = unsafe { ((a + BANNER_HEIGHT.load(Ordering::Relaxed)) as *const f32).read_unaligned() };
-    let result = if BANNER_ART.load(Ordering::Acquire) != 0
-        && (24.0..=1024.0).contains(&height)
-        && let Some(url) = usrbg_source(user, side_bar)
-        && let Some((asset, _)) = super::notifications::loaded_image(&url)
-    {
-        struct Restore(Option<(&'static str, u64, f32)>);
+    let result = if BANNER_ART.load(Ordering::Acquire) != 0 && (24.0..=1024.0).contains(&height) {
+        struct Restore(Option<ProfileArt>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                ART.set(self.0);
+                ART.set(self.0.take());
             }
         }
-        let _restore = Restore(ART.replace(Some((asset, user, height))));
+        let background = usrbg_source(user, side_bar)
+            .and_then(|url| super::notifications::loaded_image(&url))
+            .map(|(asset, _)| asset);
+        let _restore = Restore(ART.replace(Some(ProfileArt {
+            user,
+            side_bar,
+            height,
+            background,
+        })));
         gpui::render_with_app(app, || original(out, card, a, b, cx))
     } else {
         original(out, card, a, b, cx)

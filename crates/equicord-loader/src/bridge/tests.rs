@@ -37673,7 +37673,7 @@ fn jump_to_top_skips_forum_posts_and_ignores_late_responses() {
 
 #[test]
 fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
-    use crate::plugin_api::profile_sections::test_sections;
+    use crate::plugin_api::profile_sections::{test_sections, view_icon_action};
     let mut rig = Rig::new();
     let plugin = "ViewIcons";
     settings_model::set("plugins.ViewIcons.enabled", true);
@@ -37705,6 +37705,17 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
     rig.pump();
     let section = test_sections(user, false)[0].2.clone();
     assert_valid_ui_node(&section, plugin);
+    assert_eq!(
+        view_icon_action(user, false, "avatar").as_deref(),
+        section["children"][0]["action"].as_str()
+    );
+    assert_eq!(
+        view_icon_action(user, false, "banner").as_deref(),
+        section["children"][1]["action"].as_str()
+    );
+    assert!(view_icon_action(user, true, "avatar").is_none());
+    assert!(view_icon_action(user + 1, false, "avatar").is_none());
+    assert!(view_icon_action(user, false, "host").is_none());
     assert!(
         section["children"][0]["action"]
             .as_str()

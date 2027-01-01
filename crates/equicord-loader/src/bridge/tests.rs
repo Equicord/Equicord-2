@@ -40292,6 +40292,63 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
 }
 
 #[test]
+fn pause_invites_forever_names_its_action_and_hides_without_permission() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    state::reset();
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"848339671629299742"},"guilds":[
+            {"id":"10","properties":{"owner_id":"848339671629299742","features":["COMMUNITY"]}},
+            {"id":"20","owner_id":"1","features":[]}
+        ]}"#,
+    );
+    let (plugin, id) = ("PauseInvitesForever", "vc-pause-invites-forever");
+    rig.builtin(plugin);
+    let row = |rig: &mut Rig, guild: &str| {
+        let data = json!({"navId":"guild-context","guildId":guild,"rows":[
+            {"owner":plugin,"target":"guild-context","id":id}
+        ],"answers":{}});
+        let Some(Verdict::Replace(out)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &data.to_string())
+        else {
+            panic!("missing menu answer")
+        };
+        serde_json::from_str::<Value>(&out).unwrap()["answers"][plugin][id].clone()
+    };
+    let click = |rig: &mut Rig| {
+        rig.click(
+            "context_menu",
+            plugin,
+            id,
+            json!({"target":"guild-context","guildId":"10"}),
+        );
+        rig.pump();
+    };
+    assert!(!row(&mut rig, "20").is_object());
+    assert_eq!(row(&mut rig, "10")["label"], "Pause Invites Forever");
+    click(&mut rig);
+    state::ingest(
+        "GUILD_UPDATE",
+        r#"{"id":"10","features":["COMMUNITY","INVITES_DISABLED"]}"#,
+    );
+    assert_eq!(row(&mut rig, "10")["label"], "Resume Invites");
+    click(&mut rig);
+    let features: Vec<_> = rest
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call["body"]["features"].clone())
+        .collect();
+    assert_eq!(
+        features,
+        [json!(["COMMUNITY", "INVITES_DISABLED"]), json!(["COMMUNITY"])]
+    );
+    rig.disable(plugin);
+    state::reset();
+}
+
+#[test]
 fn party_mode_exposes_the_three_native_intensities() {
     let mut rig = Rig::new();
     let (_, code) = BUILTIN

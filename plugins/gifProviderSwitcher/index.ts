@@ -10,7 +10,7 @@ import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
 import { log } from "@utils/Logger";
-import { showToast } from "@utils/native";
+import { replaceLastInDraft, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { readPublicKlipyGifs } from "./klipyWeb";
 
@@ -605,14 +605,16 @@ const settings = definePluginSettings({
     },
 });
 
-let removeResults: (() => void) | undefined;
+let commandTimer: ReturnType<typeof setTimeout>;
+let commandPanel: { channelId: string; draft?: string; remove: () => void; } | undefined;
 
 function closeResults() {
-    removeResults?.();
-    removeResults = undefined;
+    clearTimeout(commandTimer);
+    commandPanel?.remove();
+    commandPanel = undefined;
 }
 
-async function searchCommand(channelId: string, term: string) {
+async function searchCommand(channelId: string, term: string, draft?: string) {
     closeResults();
     let page = 0;
     let results: GifItem[] = [];
@@ -654,12 +656,13 @@ async function searchCommand(channelId: string, term: string) {
             const item = results.find(gif => gif.id === action);
             if (!item || SelectedChannelStore.getChannelId() !== channelId) return;
             closeResults();
-            insertTextIntoChatInputBox(item.url);
+            if (draft) replaceLastInDraft?.(item.url, channelId, draft, draft);
+            else insertTextIntoChatInputBox(item.url);
         },
     });
-    removeResults = remove;
+    commandPanel = { channelId, draft, remove };
     const pages = await Promise.allSettled(selectedProviders().map(provider => searchProvider(provider, term, 20)));
-    if (removeResults !== remove) return;
+    if (commandPanel?.remove !== remove) return;
     results = interleave(pages, 20);
     status = results.length ? "GIFs" : pages.every(page => page.status === "rejected") ? "GIF search failed." : "No GIFs found.";
     updateChatPanel("tenor", { node: render() });
@@ -674,6 +677,22 @@ definePlugin({
     authors: [Devs.Lunascape, Devs.Ven],
     isVencord: true,
     settings,
+
+    gateway: {
+        "equicord:draft-change"({ channelId, draft }: { channelId: string; draft: string; }) {
+            if (!replaceLastInDraft || SelectedChannelStore.getChannelId() !== channelId) return;
+            if (!draft && commandPanel && !commandPanel.draft) return;
+            closeResults();
+            const term = /^ ?\/tenor[ \t]+(.+)$/i.exec(draft)?.[1].replace(/^query:/i, "").trim();
+            if (!term) return;
+            commandTimer = setTimeout(() => {
+                if (active && SelectedChannelStore.getChannelId() === channelId) void searchCommand(channelId, term, draft);
+            }, 300);
+        },
+        "equicord:channel-select"({ channelId }: { channelId?: string; }) {
+            if (!commandPanel || commandPanel.channelId !== channelId) closeResults();
+        },
+    },
 
     commands: [{
         name: "tenor",

@@ -21510,6 +21510,113 @@ fn greet_sticker_picker_limits_selection_and_keeps_the_reply_target() {
 }
 
 #[test]
+fn tenor_draft_search_replaces_only_the_active_query() {
+    const NAME: &str = "GifProviderSwitcher";
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GifProviderSwitcher\n"))
+        .unwrap();
+    settings_model::put("plugins.GifProviderSwitcher.provider", json!(["tenor"]));
+    rig.load(NAME, &[
+        "let release; ((equicord,fetch) => {\n", code,
+        r#"
+        })({
+            ...equicord,
+            stores: {...equicord.stores, activeChannelId: () => "123"},
+            native: {...equicord.native, replaceLastInDraft(...args) { equicord.storage.set("replace", args); }},
+        }, async url => {
+            const q = new URL(url).searchParams.get("q");
+            equicord.storage.set("queries", [...(equicord.storage.get("queries") || []), q]);
+            if (q === "slow") await new Promise(resolve => release = resolve);
+            if (q === "cats") Promise.resolve().then(() => release());
+            if (q === "fail") throw Error("offline");
+            const results = Array.from({length:q === "none" ? 0 : 7}, (_, i) => ({id:q+i,itemurl:"https://example.invalid/"+q+i}));
+            return {ok:true, json:async () => ({results})};
+        });"#,
+    ].concat());
+    let panel = || {
+        crate::plugin_api::extensions::visible_for_slot("chat_panel")
+            .into_iter()
+            .find(|entry| entry.owner == NAME)
+            .map(|entry| entry.meta["node"].clone())
+    };
+    let edit = |rig: &mut Rig, channel, draft| {
+        rig.after(
+            "equicord:draft-change",
+            &json!({"channelId":channel,"draft":draft}).to_string(),
+        );
+        rig.pump();
+    };
+    let click = |rig: &mut Rig, action| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"chat_panel","owner":NAME,"id":"tenor","action":action}).to_string(),
+        );
+        rig.pump();
+    };
+    edit(&mut rig, "456", "/tenor ignored");
+    for text in [
+        "/tenor draft",
+        "chat /tenor skip",
+        "/tenor skip\nmore",
+        "/tenor ",
+        "/tenor query: ",
+        "/tenorx skip",
+    ] {
+        edit(&mut rig, "123", text);
+        rig.engine.fire_all_timers();
+        rig.pump();
+        if text == "/tenor draft" {
+            click(&mut rig, "dismiss");
+        }
+        assert!(panel().is_none());
+    }
+    edit(&mut rig, "123", "/tenor slow");
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(panel().unwrap()["children"][0]["children"][0]["text"], "Searching...");
+    edit(&mut rig, "123", "/tenor ca");
+    let draft = " /tenor query: cats ";
+    edit(&mut rig, "123", draft);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert_eq!(rig.storage(NAME)["queries"], json!(["draft", "slow", "cats"]));
+    assert_eq!(panel().unwrap()["children"][1]["children"][0]["action"], "tenor:cats0");
+    click(&mut rig, "next");
+    assert_eq!(panel().unwrap()["children"][1]["children"][0]["action"], "tenor:cats6");
+    click(&mut rig, "tenor:slow2");
+    assert!(rig.storage(NAME)["replace"].is_null());
+    click(&mut rig, "tenor:cats6");
+    assert!(panel().is_none());
+    assert_eq!(
+        rig.storage(NAME)["replace"],
+        json!(["https://example.invalid/cats6", "123", draft, draft])
+    );
+    for (text, status) in [("/tenor none", "No GIFs found."), ("/tenor fail", "GIF search failed.")] {
+        edit(&mut rig, "123", text);
+        rig.engine.fire_all_timers();
+        rig.pump();
+        assert_eq!(panel().unwrap()["children"][0]["children"][0]["text"], status);
+        edit(&mut rig, "123", "changed");
+        assert!(panel().is_none());
+    }
+    edit(&mut rig, "123", "/tenor cancel");
+    rig.after("equicord:channel-select", r#"{"channelId":"456"}"#);
+    rig.engine.fire_all_timers();
+    rig.pump();
+    assert!(panel().is_none());
+    assert_eq!(
+        rig.storage(NAME)["queries"],
+        json!(["draft", "slow", "cats", "none", "fail"])
+    );
+    assert!(rest.lock().unwrap().is_empty());
+    rig.disable(NAME);
+    settings_model::remove("plugins.GifProviderSwitcher.provider");
+}
+
+#[test]
 fn tenor_command_interleaves_providers_and_only_inserts_in_the_original_channel() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();

@@ -24901,6 +24901,63 @@ fn edit_users_passes_avatar_preferences_and_both_decoration_formats_to_member_ro
 }
 
 #[test]
+fn decor_refreshes_on_profile_open_and_keeps_the_newest_frame() {
+    let mut rig = Rig::new();
+    let plugin = "Decor";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name Decor\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+            let tick;
+            const pending = [];
+            equicord.gateway.on("test:tick", () => {
+                tick?.();
+                tick = undefined;
+                equicord.storage.set("requests", pending.length);
+            });
+            equicord.gateway.on("test:resolve", ({index, hash}) => pending[index]({"42":hash}));
+            ((equicord, fetch, setTimeout) => {
+            "#,
+            code,
+            r#"
+            })({...equicord,
+                native: {...equicord.native, setMemberDecorations: images => equicord.storage.set("frame", images?.["42"] ?? null)},
+                stores: {...equicord.stores, me: () => null},
+                dataStore: {...equicord.dataStore, get: async () => null}
+            }, async url => ({ok:true, json:async () => {
+                if (url.endsWith("/config")) return {CDN_URL:"https://example.org"};
+                if (decodeURIComponent(url).endsWith('ids=["42"]')) return new Promise(resolve => pending.push(resolve));
+                throw Error(url);
+            }}), callback => { tick = callback; return 1; });
+            "#,
+        ].concat(),
+    );
+    rig.pump();
+    rig.after("MESSAGE_CREATE", r#"{"author":{"id":"42"}}"#);
+    rig.after("test:tick", "{}");
+    rig.pump();
+    rig.after("MESSAGE_UPDATE", r#"{"author":{"id":"42"}}"#);
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["requests"], 1);
+    for _ in 0..2 {
+        rig.after("equicord:profile-modal-open", r#"{"userId":"42"}"#);
+    }
+    rig.after("test:tick", "{}");
+    rig.pump();
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["requests"], 2);
+    rig.after("test:resolve", r#"{"index":1,"hash":"new"}"#);
+    rig.pump();
+    rig.after("test:resolve", r#"{"index":0,"hash":"old"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["frame"], "https://example.org/new.png");
+}
+
+#[test]
 fn decor_previews_the_selected_frame_on_the_avatar_without_applying_it() {
     let mut rig = Rig::new();
     let plugin = "Decor";

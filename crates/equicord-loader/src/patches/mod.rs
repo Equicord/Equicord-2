@@ -110,7 +110,6 @@ pub mod no_system_badge;
 pub mod no_typing_animation;
 pub mod no_unblock_to_jump;
 pub mod normalize_message_links;
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub mod notification_title;
 pub mod one_ping_per_dm;
 pub mod open_channel;

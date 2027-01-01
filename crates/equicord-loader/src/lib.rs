@@ -353,7 +353,6 @@ fn on_attach() {
         status.push(patches::voice_messages_in_background::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whos_watching::install(host));
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         status.push(patches::notification_title::install(host));
         status.push(patches::one_ping_per_dm::install(host));
         status.push(patches::open_channel::install(host));

@@ -150,7 +150,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | noBlockedMessages | Checks overrides for both the author and the user behind a bot reply or interaction. Reads cached and gateway reply references and clears deleted authors. Thread regrouping, keyword unread behavior and deep history remain open. |
 | noMosaic | Uses the same width limits for single attachments and stacked rows. The inlineVideo option is unused. |
 | noSystemBadge | Suppresses the app and tray unread badge on Windows and Linux x64 and the macOS Dock badge. Windows arm64 and the macOS tray remain uncovered. |
-| notificationTitle | Changes the original message notification title on Windows and Linux x64. Reply text is English only. macOS and Windows arm64 still need the native formatter hook. |
+| notificationTitle | Changes the original message notification title on Windows and Linux x64 and macOS arm64. Reply text is English only. Windows arm64 is unverified. |
 | onePingPerDM | Windows and Linux x64 and macOS arm64 throttle only the native message sound. Desktop alerts and silent messages keep their original behavior. Windows arm64 is unverified. |
 | openInMpv | Uses Electron's mpv playback options and Discord media host checks. The attachment menu opens only the selected video. Still uses a message hover picker. Direct video clicks, the per-video toolbar and context menus for embedded videos are missing |
 | orbolayBridge | Disconnect and Stop Stream use Phoenix's voice client. Stop Stream checks the current user's active stream and skips the source picker. Notification titles, bodies and icons still come from cached messages and can differ from Discord's formatted notifications |

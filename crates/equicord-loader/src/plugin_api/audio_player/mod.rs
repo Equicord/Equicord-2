@@ -3,6 +3,7 @@
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod os;
 mod pcm;
+pub(crate) mod voice;
 
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::api::RequestScope;
 use crate::api::gateway::{self, Verdict};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 
@@ -47,17 +49,25 @@ pub struct Sound {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Load(Sound),
-    Preview(String),
     Analyze(Sound),
+    Waveform(Sound),
+    #[cfg(windows)]
+    Preview(voice::Preview),
     Set(Sound),
-    Play { looping: bool },
+    Play {
+        looping: bool,
+    },
     Pause,
     Restart,
     Seek(f64),
     Mute(bool),
     Stop,
-    State { request: u32 },
-    Samples { request: u32, count: usize },
+    State {
+        request: u32,
+    },
+    GetWaveform {
+        request: u32,
+    },
     Delete,
     Clear,
 }
@@ -97,10 +107,23 @@ impl Sound {
 }
 
 impl Op {
+    // Only loads and reads leave JS waiting for a response. State replies
+    // are keyed by request ID, which can coincide with another player ID.
+    pub(crate) fn cancelled(&self, id: u32) -> Option<(u32, &'static str)> {
+        match self {
+            Op::Load(_) | Op::Analyze(_) | Op::Waveform(_) => Some((id, "expired")),
+            #[cfg(windows)]
+            Op::Preview(_) => Some((id, "expired")),
+            Op::State { request } | Op::GetWaveform { request } => Some((*request, "expiredRequest")),
+            _ => None,
+        }
+    }
+
     pub fn read(name: &str, value: &Value) -> Option<Op> {
         Some(match name {
             "load" => Op::Load(Sound::read(value)),
             "analyze" => Op::Analyze(Sound::read(value)),
+            "waveform" => Op::Waveform(Sound::read(value)),
             "set" => Op::Set(Sound::read(value)),
             "play" => Op::Play { looping: false },
             "loop" => Op::Play { looping: true },
@@ -110,11 +133,10 @@ impl Op {
             "mute" => Op::Mute(value.as_bool()?),
             "stop" => Op::Stop,
             "state" => Op::State {
-                request: value.as_u64()? as u32,
+                request: value.as_u64()?.try_into().ok()?,
             },
-            "samples" => Op::Samples {
-                request: value["request"].as_u64()? as u32,
-                count: value["count"].as_u64().unwrap_or(128).clamp(128, 2048) as usize,
+            "getWaveform" => Op::GetWaveform {
+                request: value.as_u64()?.try_into().ok()?,
             },
             "delete" => Op::Delete,
             _ => return None,
@@ -203,7 +225,7 @@ fn process(sound: &mut Sound) {
 
 fn processed(owner: &str, mut op: Op) -> Op {
     // Phoenix's own sounds went through `process_bundled`.
-    if let Op::Load(sound) | Op::Analyze(sound) | Op::Set(sound) = &mut op
+    if let Op::Load(sound) | Op::Analyze(sound) | Op::Waveform(sound) | Op::Set(sound) = &mut op
         && owner != PHOENIX
     {
         process(sound);
@@ -275,7 +297,15 @@ fn fetch(audio: &str) -> Result<PathBuf, String> {
     if bytes.is_empty() {
         return Err("the audio is empty".to_owned());
     }
-    let path = file(audio_extension(&bytes));
+    let extension = match &bytes[..] {
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'R', b'I', b'F', b'F', ..] => "wav",
+        [b'f', b'L', b'a', b'C', ..] => "flac",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "webm",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
+        _ => "mp3",
+    };
+    let path = file(extension);
     let staged = file(&format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -295,28 +325,19 @@ fn fetch(audio: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn audio_extension(bytes: &[u8]) -> &'static str {
-    match bytes {
-        [b'O', b'g', b'g', b'S', ..] => "ogg",
-        [b'R', b'I', b'F', b'F', ..] => "wav",
-        [b'f', b'L', b'a', b'C', ..] => "flac",
-        [0x1a, 0x45, 0xdf, 0xa3, ..] => "webm",
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
-        _ => "mp3",
-    }
-}
-
 enum Command {
+    Retire,
     Op {
         owner: String,
         id: u32,
         op: Op,
+        scope: RequestScope,
     },
     Opened {
         owner: String,
         id: u32,
-        player: Result<(os::Player, Option<pcm::Mix>), String>,
-        samples: Option<pcm::Samples>,
+        load: u64,
+        player: Result<pcm::Opened, String>,
     },
 }
 
@@ -326,19 +347,22 @@ static WORKER: Mutex<Option<Sender<Command>>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_OPS: Mutex<Vec<(String, u32, Op)>> = Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "quickjs", windows)))]
 pub fn take_ops() -> Vec<(String, u32, Op)> {
     std::mem::take(&mut *TEST_OPS.lock().unwrap())
 }
 
 #[cfg(test)]
-pub fn run(owner: &str, id: u32, op: Op) {
+pub(crate) fn run(owner: &str, id: u32, op: Op, scope: RequestScope) {
+    if !scope.active() && owner != PHOENIX && op != Op::Clear {
+        return;
+    }
     let op = processed(owner, op);
     TEST_OPS.lock().unwrap().push((owner.to_owned(), id, op));
 }
 
 #[cfg(not(test))]
-pub fn run(owner: &str, id: u32, op: Op) {
+pub(crate) fn run(owner: &str, id: u32, op: Op, scope: RequestScope) {
     let op = processed(owner, op);
     let mut worker = WORKER.lock().unwrap_or_else(|err| err.into_inner());
     if worker.is_none() {
@@ -360,25 +384,36 @@ pub fn run(owner: &str, id: u32, op: Op) {
             owner: owner.to_owned(),
             id,
             op,
+            scope,
         });
     }
 }
 
 pub fn clear_owner(owner: &str) {
-    run(owner, 0, Op::Clear);
+    voice::clear_owner(owner);
+    run(owner, 0, Op::Clear, RequestScope::account());
+}
+
+pub(crate) fn clear_account() {
+    voice::clear_account();
+    // Wake a worker even if all old players are paused or still loading.
+    #[cfg(not(test))]
+    if let Some(commands) = &*WORKER.lock().unwrap_or_else(|err| err.into_inner()) {
+        let _ = commands.send(Command::Retire);
+    }
 }
 
 pub fn play_for_phoenix(sound: Sound) {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    run(PHOENIX, id, Op::Load(sound));
-    run(PHOENIX, id, Op::Play { looping: false });
+    run(PHOENIX, id, Op::Load(sound), RequestScope::account());
+    run(PHOENIX, id, Op::Play { looping: false }, RequestScope::account());
 }
 
 struct Player {
-    os: Option<os::Player>,
-    mix: Option<pcm::Mix>,
-    samples: Option<pcm::Samples>,
+    scope: RequestScope,
+    load: u64,
+    source: Option<pcm::Opened>,
     loaded: bool,
     playing: bool,
     looping: bool,
@@ -390,14 +425,16 @@ struct Player {
 struct Players<Emit> {
     commands: Sender<Command>,
     emit: Emit,
+    next_load: u64,
     players: HashMap<(String, u32), Player>,
 }
 
-impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
+impl<Emit: Fn(&str, u32, &'static str, Value, &RequestScope)> Players<Emit> {
     fn new(commands: Sender<Command>, emit: Emit) -> Self {
         Players {
             commands,
             emit,
+            next_load: 0,
             players: HashMap::new(),
         }
     }
@@ -407,20 +444,14 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
             let busy = self
                 .players
                 .values()
-                .any(|player| player.os.is_some() && (!player.loaded || player.playing));
+                .any(|player| player.source.is_some() && (!player.loaded || player.playing));
             let command = if busy {
                 commands.recv_timeout(POLL)
             } else {
                 commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             match command {
-                Ok(Command::Op { owner, id, op }) => self.apply(owner, id, op),
-                Ok(Command::Opened {
-                    owner,
-                    id,
-                    player,
-                    samples,
-                }) => self.opened(owner, id, player, samples),
+                Ok(command) => self.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -428,68 +459,119 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
         }
     }
 
-    fn apply(&mut self, owner: String, id: u32, op: Op) {
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Retire => self.players.retain(|(owner, id), player| {
+                if owner == PHOENIX || player.scope.active() {
+                    return true;
+                }
+                (self.emit)(owner, *id, "expired", Value::Null, &player.scope);
+                false
+            }),
+            Command::Op { owner, id, op, scope } => self.apply(owner, id, op, scope),
+            Command::Opened {
+                owner,
+                id,
+                load,
+                player,
+            } => self.opened(owner, id, load, player),
+        }
+    }
+
+    fn open(
+        &mut self,
+        owner: String,
+        id: u32,
+        scope: RequestScope,
+        sound: Sound,
+        prepare: impl FnOnce() -> Result<pcm::Opened, String> + Send + 'static,
+    ) {
+        let commands = self.commands.clone();
+        let key = (owner.clone(), id);
+        let load = self.next_load;
+        self.next_load = self.next_load.wrapping_add(1);
+        let opening = scope.clone();
+        let spawned = std::thread::Builder::new()
+            .name("equicord-audio-open".to_owned())
+            .spawn(move || {
+                if owner != PHOENIX && !opening.active() {
+                    return;
+                }
+                let player = prepare();
+                let _ = commands.send(Command::Opened {
+                    owner,
+                    id,
+                    load,
+                    player,
+                });
+            });
+        let player = Player {
+            scope,
+            load,
+            source: None,
+            loaded: false,
+            playing: false,
+            looping: false,
+            muted: false,
+            start: 0.0,
+            sound,
+        };
+        self.players.insert(key.clone(), player);
+        if let Err(err) = spawned {
+            self.fail(key, format!("the audio could not be loaded: {err}"));
+        }
+    }
+
+    fn apply(&mut self, owner: String, id: u32, op: Op, scope: RequestScope) {
         if op == Op::Clear {
             self.players.retain(|(other, _), _| *other != owner);
             return;
         }
-        let (op, preview) = match op {
-            Op::Preview(data) => (
-                Op::Load(Sound {
-                    audio: "blob:preview".into(),
-                    volume: 100.0,
-                    speed: 1.0,
-                }),
-                Some(data),
-            ),
-            other => (other, None),
-        };
-        let analyze = matches!(op, Op::Analyze(_));
-        if let Op::Load(sound) | Op::Analyze(sound) = op {
-            let (commands, audio) = (self.commands.clone(), sound.audio.clone());
-            let key = (owner.clone(), id);
-            let spawned = std::thread::Builder::new()
-                .name("equicord-audio-open".to_owned())
-                .spawn(move || {
-                    let player = pcm::Mix::open(&audio, preview);
-                    let samples = if analyze && player.is_ok() {
-                        pcm::Samples::open(&audio)
-                    } else {
-                        None
-                    };
-                    let _ = commands.send(Command::Opened {
-                        owner,
-                        id,
-                        player,
-                        samples,
-                    });
-                });
-            let player = Player {
-                os: None,
-                mix: None,
-                samples: None,
-                loaded: false,
-                playing: false,
-                looping: false,
-                muted: false,
-                start: 0.0,
-                sound,
-            };
-            self.players.insert(key.clone(), player);
-            if let Err(err) = spawned {
-                self.fail(key, format!("the audio could not be loaded: {err}"));
+        if owner != PHOENIX && !scope.active() {
+            if let Some((target, kind)) = op.cancelled(id) {
+                (self.emit)(&owner, target, kind, Value::Null, &scope);
             }
+            return;
+        }
+        let analyze = matches!(op, Op::Analyze(_));
+        let waveform = matches!(op, Op::Waveform(_));
+        if let Op::Load(sound) | Op::Analyze(sound) | Op::Waveform(sound) = op {
+            let audio = sound.audio.clone();
+            self.open(owner, id, scope, sound, move || {
+                pcm::Opened::open(&audio, analyze, waveform)
+            });
+            return;
+        }
+        #[cfg(windows)]
+        if let Op::Preview(clip) = op {
+            let sound = Sound {
+                audio: String::new(),
+                volume: 100.0,
+                speed: 1.0,
+            };
+            self.open(owner, id, scope, sound, move || pcm::Opened::preview(clip));
             return;
         }
         let key = (owner, id);
         if op == Op::Delete {
+            #[cfg(windows)]
+            if self.players.get(&key).is_some_and(|player| player.source.is_none()) {
+                voice::Preview::cancel(&key.0, key.1);
+            }
             self.players.remove(&key);
             return;
         }
         let Some(player) = self.players.get_mut(&key) else {
             return;
         };
-        let os = player.os.as_mut().filter(|_| player.loaded);
+        if key.0 != PHOENIX && !player.scope.active() {
+            return;
+        }
+        let os = player
+            .source
+            .as_mut()
+            .filter(|_| player.loaded)
+            .map(|source| &mut source.os);
         match op {
             Op::Set(sound) => {
                 if let Some(os) = os {
@@ -540,53 +622,52 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
                     os.seek(0.0);
                 }
             }
-            Op::Samples { request, count } => {
-                let time = os.as_ref().map_or(player.start, |os| os.time());
-                let samples = player.samples.as_ref().and_then(|samples| samples.at(time, count));
-                (self.emit)(&key.0, request, "state", json!({ "samples": samples }));
-            }
             Op::State { request } => {
                 let time = os.as_ref().map_or(player.start, |os| os.time());
+                let duration = os.as_ref().map(|os| os.duration());
+                let samples = player.source.as_ref().and_then(|source| source.samples.as_ref());
                 let state = json!({
                     "time": time,
-                    "duration": os.as_ref().map(|os| os.duration()),
+                    "samples": samples.and_then(|samples| samples.at(time)),
+                    "duration": duration,
                     "paused": !player.playing,
                     "muted": player.muted,
                 });
-                (self.emit)(&key.0, request, "state", state);
+                (self.emit)(&key.0, request, "state", state, &player.scope);
             }
-            Op::Load(_) | Op::Analyze(_) | Op::Preview(_) | Op::Delete | Op::Clear => {}
+            Op::GetWaveform { request } => {
+                let waveform = player.source.as_ref().and_then(|source| source.waveform.as_deref());
+                (self.emit)(&key.0, request, "state", json!({ "waveform": waveform }), &player.scope);
+            }
+            Op::Load(_) | Op::Analyze(_) | Op::Waveform(_) | Op::Delete | Op::Clear => {}
+            #[cfg(windows)]
+            Op::Preview(_) => {}
         }
     }
 
-    fn opened(
-        &mut self,
-        owner: String,
-        id: u32,
-        opened: Result<(os::Player, Option<pcm::Mix>), String>,
-        samples: Option<pcm::Samples>,
-    ) {
+    fn opened(&mut self, owner: String, id: u32, load: u64, opened: Result<pcm::Opened, String>) {
         let key = (owner, id);
+        // A reloaded plugin starts numbering its players from one again.
+        let Some(player) = self.players.get_mut(&key).filter(|player| player.load == load) else {
+            return;
+        };
+        if key.0 != PHOENIX && !player.scope.active() {
+            return;
+        }
         match opened {
-            Ok((os, mix)) => {
-                if let Some(player) = self.players.get_mut(&key) {
-                    player.os = Some(os);
-                    player.mix = mix;
-                    player.samples = samples;
-                }
-            }
+            Ok(source) => player.source = Some(source),
             Err(error) => self.fail(key, error),
         }
     }
 
     fn fail(&mut self, key: (String, u32), error: String) {
-        if self.players.remove(&key).is_none() {
+        let Some(player) = self.players.remove(&key) else {
             return;
-        }
+        };
         if key.0 == PHOENIX {
             crate::log(&format!("audio: a replaced sound could not play: {error}"));
         } else {
-            (self.emit)(&key.0, key.1, "error", Value::from(error));
+            (self.emit)(&key.0, key.1, "error", Value::from(error), &player.scope);
         }
     }
 
@@ -594,9 +675,13 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
         let mut failed = Vec::new();
         let mut finished = Vec::new();
         for (key, player) in &mut self.players {
-            let Some(os) = player.os.as_mut().filter(|_| !player.loaded || player.playing) else {
+            if key.0 != PHOENIX && !player.scope.active() {
+                continue;
+            }
+            let Some(source) = player.source.as_mut().filter(|_| !player.loaded || player.playing) else {
                 continue;
             };
+            let os = &mut source.os;
             match os.status() {
                 Status::Failed(error) => failed.push((key.clone(), error)),
                 Status::Ready if !player.loaded => {
@@ -611,7 +696,7 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
                     if player.playing {
                         os.play();
                     }
-                    (self.emit)(&key.0, key.1, "loaded", Value::Null);
+                    (self.emit)(&key.0, key.1, "loaded", Value::Null, &player.scope);
                 }
                 Status::Ready if os.ended() => {
                     player.playing = false;
@@ -626,8 +711,8 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
         for key in finished {
             if key.0 == PHOENIX {
                 self.players.remove(&key);
-            } else {
-                (self.emit)(&key.0, key.1, "ended", Value::Null);
+            } else if let Some(player) = self.players.get(&key) {
+                (self.emit)(&key.0, key.1, "ended", Value::Null, &player.scope);
             }
         }
     }
@@ -636,19 +721,6 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sample_requests_keep_the_default_and_bound_larger_frames() {
-        for (count, expected) in [(None, 128), (Some(1), 128), (Some(512), 512), (Some(4096), 2048)] {
-            assert_eq!(
-                Op::read("samples", &json!({"request": 7, "count": count})),
-                Some(Op::Samples {
-                    request: 7,
-                    count: expected
-                })
-            );
-        }
-    }
 
     fn silence() -> Sound {
         Sound {
@@ -705,6 +777,67 @@ mod tests {
     }
 
     #[test]
+    fn a_late_load_error_cannot_remove_a_reloaded_plugins_player() {
+        let (commands, received) = channel();
+        let (events, heard) = channel();
+        let mut players = Players::new(commands, |_, id, kind, _, _| events.send((id, kind)).unwrap());
+        let sound = Sound {
+            audio: "nothing".to_owned(),
+            ..silence()
+        };
+        let completion = || received.recv_timeout(Duration::from_secs(5)).unwrap();
+        players.apply("Test".into(), 1, Op::Load(sound.clone()), RequestScope::account());
+        let late = completion();
+        players.apply("Test".into(), 0, Op::Clear, RequestScope::account());
+        players.apply("Test".into(), 1, Op::Analyze(sound), RequestScope::account());
+        players.handle(late);
+        assert!(heard.try_recv().is_err());
+        players.handle(completion());
+        assert_eq!(heard.try_recv().unwrap(), (1, "error"));
+    }
+
+    #[test]
+    fn audio_account_change_retires_loading_and_paused_players_but_preserves_fresh_and_client_sounds() {
+        use crate::api::{settings_model::tests::LOCK, state};
+
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (commands, _) = channel();
+        let (events, heard) = channel();
+        let mut players = Players::new(commands, |_, id, kind, _, _| events.send((id, kind)).unwrap());
+        let player = |loaded| Player {
+            scope: RequestScope::account(),
+            load: 7,
+            source: None,
+            loaded,
+            playing: false,
+            looping: false,
+            muted: false,
+            start: 0.0,
+            sound: silence(),
+        };
+        let key = |id| ("Preview".to_owned(), id);
+        players.players.insert(key(1), player(false));
+        players.players.insert(key(2), player(true));
+        players.players.insert((PHOENIX.into(), 1), player(true));
+        let stale = RequestScope::account();
+        state::reset();
+        players.players.insert(key(3), player(true));
+        players.opened("Preview".into(), 1, 7, Err("old load failed".into()));
+        assert!(heard.try_recv().is_err());
+        players.handle(Command::Retire);
+        let mut events = heard.try_iter().collect::<Vec<_>>();
+        events.sort_unstable();
+        assert_eq!(events, [(1, "expired"), (2, "expired")]);
+        assert_eq!(players.players.len(), 2);
+        assert!(players.players.contains_key(&(PHOENIX.into(), 1)));
+        players.apply("Preview".into(), 3, Op::Delete, stale.clone());
+        assert!(players.players.contains_key(&key(3)));
+        assert!(heard.try_recv().is_err());
+        players.apply("Preview".into(), 1, Op::State { request: 3 }, stale);
+        assert_eq!(heard.try_recv().unwrap(), (3, "expiredRequest"));
+    }
+
+    #[test]
     fn audio_that_reads_files_is_refused() {
         for audio in [
             "file:///C:/Windows/Media/tada.wav",
@@ -722,7 +855,6 @@ mod tests {
 
     #[test]
     fn a_data_uri_without_base64_is_percent_decoded() {
-        let _home = crate::api::settings_model::tests::Home::new("audio-data");
         let path = fetch("data:audio/wav,RIFF%00%2fx%zz%4").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"RIFF\x00/x%zz%4");
         assert_eq!(path.extension().unwrap(), "wav");
@@ -760,7 +892,7 @@ mod tests {
         let (events, heard) = channel();
         let opened = commands.clone();
         std::thread::spawn(move || {
-            Players::new(opened, move |owner: &str, id, kind, data| {
+            Players::new(opened, move |owner: &str, id, kind, data, _| {
                 let _ = events.send((owner.to_owned(), id, kind, data));
             })
             .run(&received);
@@ -771,6 +903,7 @@ mod tests {
                     owner: "Tone".to_owned(),
                     id,
                     op,
+                    scope: RequestScope::account(),
                 })
                 .unwrap();
         };

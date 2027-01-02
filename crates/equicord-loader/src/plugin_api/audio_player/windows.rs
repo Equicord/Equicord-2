@@ -384,15 +384,30 @@ pub struct Player {
 unsafe impl Send for Player {}
 
 impl Player {
-    pub fn open(path: &Path) -> Result<Player, String> {
-        // SAFETY: plain COM setup for a thread of ours.
-        unsafe { CoInitializeEx(std::ptr::null_mut(), 0) };
-        let mf = media_foundation()?;
+    pub fn open(path: &Path, analyze: bool) -> Result<(Player, Option<Vec<u8>>), String> {
         let url: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut magic = [0; 4];
         std::fs::File::open(path)
             .and_then(|mut file| file.read_exact(&mut magic))
             .map_err(|err| err.to_string())?;
+        Self::source(&url, &magic == b"OggS", analyze, None)
+    }
+
+    pub(super) fn from_wave(bytes: &[u8]) -> Result<Player, String> {
+        // This name is only a format hint for SetSourceFromByteStream.
+        let name: Vec<u16> = "preview.wav\0".encode_utf16().collect();
+        Self::source(&name, false, false, Some(bytes)).map(|(player, _)| player)
+    }
+
+    fn source(
+        name: &[u16],
+        ogg: bool,
+        analyze: bool,
+        preview: Option<&[u8]>,
+    ) -> Result<(Player, Option<Vec<u8>>), String> {
+        // SAFETY: plain COM setup for a thread of ours.
+        unsafe { CoInitializeEx(std::ptr::null_mut(), 0) };
+        let mf = media_foundation()?;
         // SAFETY: the slots and types match mfmediaengine.h, and the callback is static.
         unsafe {
             let what = "creating the media engine";
@@ -412,27 +427,39 @@ impl Player {
                 |out| call!(factory.0, FACTORY_CREATE_INSTANCE, i32, AUDIO_ONLY => u32, attributes.0 => *mut c_void, out => *mut *mut c_void),
             )?;
             let player = Player { engine };
-            let url = SysAllocString(url.as_ptr());
-            let code = if &magic == b"OggS" {
-                let wav = decode(
-                    &mf,
-                    std::slice::from_raw_parts(url, path.as_os_str().encode_wide().count() + 1),
-                );
-                wav.and_then(|wav| {
-                    let memory = Com(SHCreateMemStream(wav.as_ptr(), wav.len() as u32));
-                    let stream = create(what, |out| (mf.create_byte_stream)(memory.0, out))?;
-                    let engine = create(
-                        what,
-                        |out| call!(player.engine.0, QUERY_INTERFACE, i32, &IID_ENGINE_EX => *const Guid, out => *mut *mut c_void),
-                    )?;
-                    Ok(call!(engine.0, SET_SOURCE_FROM_BYTE_STREAM, i32, stream.0 => *mut c_void, url => *mut u16))
+            let url = SysAllocString(name.as_ptr());
+            if url.is_null() {
+                return Err("could not allocate the audio source name".into());
+            }
+            let mut decoded = None;
+            let from_bytes = |wav: &[u8]| -> Result<i32, String> {
+                let memory = Com(SHCreateMemStream(wav.as_ptr(), wav.len() as u32));
+                if memory.0.is_null() {
+                    return Err("could not create the audio stream".into());
+                }
+                let stream = create(what, |out| (mf.create_byte_stream)(memory.0, out))?;
+                let engine = create(
+                    what,
+                    |out| call!(player.engine.0, QUERY_INTERFACE, i32, &IID_ENGINE_EX => *const Guid, out => *mut *mut c_void),
+                )?;
+                Ok(call!(engine.0, SET_SOURCE_FROM_BYTE_STREAM, i32, stream.0 => *mut c_void, url => *mut u16))
+            };
+            let code = if let Some(wav) = preview {
+                from_bytes(wav)
+            } else if ogg {
+                decode(&mf, name).and_then(|wav| {
+                    let code = from_bytes(&wav);
+                    if analyze {
+                        decoded = Some(wav);
+                    }
+                    code
                 })
             } else {
                 Ok(call!(player.engine.0, SET_SOURCE, i32, url => *mut u16))
             };
             SysFreeString(url);
             match code? {
-                0.. => Ok(player),
+                0.. => Ok((player, decoded)),
                 code => Err(failed("opening the audio", code)),
             }
         }

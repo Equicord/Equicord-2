@@ -1,4 +1,11 @@
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod cancel;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod lifecycle;
+pub(crate) mod paste;
+
 use core::ffi::c_void;
+use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -9,7 +16,7 @@ use serde_json::{Value as Json, json};
 use super::locate::x86_entry;
 use crate::api::local_net::base64_encode;
 use crate::api::settings_model;
-use crate::bridge::dispatch_event;
+use crate::bridge::dispatch_account_event;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::plugin_api::extensions;
 use crate::utils::flow::{self, Holder, Root, Value};
@@ -18,7 +25,7 @@ use crate::utils::image::{Image, Slots, Survivors};
 use crate::utils::ops::{self, Addressing, Op, Target};
 
 const MOST_EDITS: usize = 8;
-const MOST_BYTES: u64 = 32 << 20;
+const MOST_BYTES: usize = crate::plugin_api::audio_player::voice::FILE_LIMIT;
 
 static BEGIN: AtomicUsize = AtomicUsize::new(0);
 static RENDER: AtomicUsize = AtomicUsize::new(0);
@@ -28,6 +35,7 @@ static STATE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static MESSAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static EDITOR_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static DRAWN_EDITOR: AtomicU64 = AtomicU64::new(0);
+static NEXT_EDIT: AtomicU64 = AtomicU64::new(1);
 static EDITS: Mutex<Edits> = Mutex::new(Edits {
     places: [None; MOST_EDITS],
     next: 0,
@@ -35,6 +43,10 @@ static EDITS: Mutex<Edits> = Mutex::new(Edits {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Edit {
+    ticket: u64,
+    account: u64,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pane: u64,
     channel: u64,
     message: u64,
     editor: u64,
@@ -65,41 +77,144 @@ impl Edits {
             .enumerate()
             .find_map(|(place, edit)| edit.filter(|edit| edit.editor == editor).map(|edit| (place, edit)))
     }
+
+    fn find(&self, ticket: u64, account: u64) -> Option<Edit> {
+        self.places
+            .iter()
+            .flatten()
+            .find(|edit| edit.ticket == ticket && edit.account == account)
+            .copied()
+    }
+
+    fn forget(&mut self, channel: u64) {
+        for place in &mut self.places {
+            if place.is_some_and(|edit| edit.channel == channel) {
+                *place = None;
+            }
+        }
+    }
 }
 
 type Begin = extern "C-unwind" fn(*const u8, u64, *mut c_void, *mut c_void);
 type Child = unsafe extern "C-unwind" fn(*mut Div, *const [u64; 4]) -> Div;
 type Paste = extern "C-unwind" fn(*mut c_void, *const [usize; 3], *const [u64; 5]);
 
-extern "C-unwind" fn begin_detour(pane: *const u8, message: u64, window: *mut c_void, cx: *mut c_void) {
-    // SAFETY: set before the entry is patched.
-    let original: Begin = unsafe { std::mem::transmute(BEGIN.load(Ordering::Acquire)) };
-    original(pane, message, window, cx);
-    // SAFETY: the locator reads these fields out of the pane's own save, and the pane outlives the call.
-    let (channel, [message, editor]) = unsafe {
+pub(crate) fn clear_account() {
+    let mut edits = EDITS.lock().unwrap_or_else(|err| err.into_inner());
+    edits.places.fill(None);
+    edits.next = 0;
+    DRAWN_EDITOR.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn forget_channel(channel: u64) {
+    EDITS.lock().unwrap_or_else(|err| err.into_inner()).forget(channel);
+}
+
+/// # Safety
+/// The hook is installed and the caller borrows the live ChatPaneView.
+unsafe fn active_editor(pane: *const u8, message: u64) -> Option<(u64, u64)> {
+    // SAFETY: the locator reads these fields out of the pane's own save.
+    unsafe {
         let state = pane
             .add(STATE_OFFSET.load(Ordering::Relaxed))
             .cast::<*const u8>()
             .read();
-        (
-            pane.add(8).cast::<u64>().read(),
-            state
-                .add(MESSAGE_OFFSET.load(Ordering::Relaxed))
-                .cast::<[u64; 2]>()
-                .read(),
-        )
+        if state.is_null() {
+            return None;
+        }
+        let active = state.add(MESSAGE_OFFSET.load(Ordering::Relaxed)).cast::<u64>();
+        let editor = active.add(1);
+        if editor.cast::<u32>().read() == 0 || active.read() != message {
+            return None;
+        }
+        Some((pane.add(8).cast::<u64>().read(), editor.read()))
+    }
+}
+
+// The bounded slot can be reused by another message before the old control
+// is dropped or a background file read completes. Its ticket never follows it.
+fn current(ticket: u64) -> Option<Edit> {
+    EDITS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .find(ticket, crate::api::state::account_generation())
+}
+
+fn can_check_edit() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::plugin_api::composer::entity_lookup_ready() && crate::plugin_api::notifications::app_tasks_available()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        true
+    }
+}
+
+fn while_editing(edit: Edit, run: impl FnOnce() + Send + 'static) {
+    let checked = move || {
+        if current(edit.ticket) == Some(edit) {
+            run();
+        }
     };
-    if editor as u32 == 0 {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use crate::plugin_api::{composer, notifications};
+        if notifications::run_on_app(move |app| {
+            if current(edit.ticket) != Some(edit) {
+                return;
+            }
+            // SAFETY: the view id was captured from the ChatPaneView Context.
+            // The app thread borrows it only while comparing the native edit.
+            let active = unsafe {
+                composer::inspect_entity(app, edit.pane, |pane| {
+                    active_editor(pane, edit.message) == Some((edit.channel, edit.editor))
+                })
+            };
+            if active {
+                checked();
+            }
+        }) {
+            notifications::wake();
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    checked();
+}
+
+/// # Safety
+/// The hook must be installed and the live pane, window and pane Context leased on the app thread.
+pub(crate) unsafe extern "C-unwind" fn begin_edit(pane: *const u8, message: u64, window: *mut c_void, cx: *mut c_void) {
+    let account = crate::api::state::account_generation();
+    // SAFETY: set before the entry is patched.
+    let original: Begin = unsafe { std::mem::transmute(BEGIN.load(Ordering::Acquire)) };
+    original(pane, message, window, cx);
+    // SAFETY: the pane outlives the call.
+    let Some((channel, editor)) = (unsafe { active_editor(pane, message) }) else {
+        return;
+    };
+    let mut edits = EDITS.lock().unwrap_or_else(|err| err.into_inner());
+    if crate::api::state::account_generation() != account {
         return;
     }
-    EDITS.lock().unwrap_or_else(|err| err.into_inner()).remember(Edit {
+    let edit = Edit {
+        ticket: NEXT_EDIT.fetch_add(1, Ordering::Relaxed),
+        account,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        // SAFETY: the edit action's Context begins with App followed by the pane's entity id.
+        pane: unsafe { cx.cast::<u64>().add(1).read_unaligned() },
         channel,
         message,
         editor,
-    });
-    dispatch_event(
+    };
+    edits.remember(edit);
+    drop(edits);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::plugin_api::composer::entered_edit(channel, edit.pane);
+    dispatch_account_event(
         "equicord:message-edit",
         json!({ "channelId": channel.to_string(), "messageId": message.to_string() }),
+        edit.account,
     );
 }
 
@@ -156,16 +271,14 @@ core::arch::global_asm!(
     tramp = sym RENDER,
 );
 
-fn clicked(arg: &'static str) {
+fn clicked(arg: &str) {
     let mut parts = arg.splitn(3, '\x1f');
-    let (Some(place), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(ticket), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return;
     };
-    let edits = EDITS.lock().unwrap_or_else(|err| err.into_inner());
-    let Some(edit) = place.parse::<usize>().ok().and_then(|place| *edits.places.get(place)?) else {
+    let Some(edit) = ticket.parse().ok().and_then(current) else {
         return;
     };
-    drop(edits);
     let mut payload = json!({
         "slot": "chat_button",
         "owner": owner,
@@ -174,7 +287,13 @@ fn clicked(arg: &'static str) {
         "messageId": edit.message.to_string(),
     });
     extensions::add_click_modifiers(&mut payload);
-    dispatch_event("equicord:extension-click", payload);
+    while_editing(edit, move || {
+        if extensions::visible_for_slot("chat_button").iter().any(|entry| {
+            payload["owner"] == entry.owner && payload["id"] == entry.id && shown_for(&entry.meta, edit.message)
+        }) {
+            dispatch_account_event("equicord:extension-click", payload, edit.account);
+        }
+    });
 }
 
 fn shown_for(meta: &Json, message: u64) -> bool {
@@ -194,6 +313,7 @@ unsafe extern "C-unwind" fn child_detour(parent: *mut Div, emoji: *const [u64; 4
         .of_editor(DRAWN_EDITOR.load(Ordering::Relaxed));
     if let Some((place, edit)) = edit
         && gpui::is_ready()
+        && can_check_edit()
     {
         let g = Gpui;
         for entry in extensions::visible_for_slot("chat_button") {
@@ -203,12 +323,14 @@ unsafe extern "C-unwind" fn child_detour(parent: *mut Div, emoji: *const [u64; 4
             let Some(icon) = g.valid_icon(&entry.meta) else {
                 continue;
             };
-            let Ok(arg) = gpui::interned(&format!("{place}\x1f{}\x1f{}", entry.owner, entry.id)) else {
+            let Ok(id) = gpui::interned(&format!("{place}\x1f{}\x1f{}", entry.owner, entry.id)) else {
                 continue;
             };
+            let arg = format!("{}\x1f{}\x1f{}", edit.ticket, entry.owner, entry.id);
             let tooltip = entry.meta["tooltip"].as_str().unwrap_or(&entry.id);
             let (color, hover, bg) = Gpui::bar_icon_colors(&entry.meta, false);
-            let button = g.slot_icon_button(arg, tooltip, icon, 32.0, 18.0, 4.0, color, hover, bg, clicked);
+            let glyph = g.hover_icon(icon, 18.0, color, hover);
+            let button = g.slot_glyph_button_owned(id, &arg, tooltip, glyph, 32.0, 4.0, bg, clicked);
             // SAFETY: the call still owns its initialized parent.
             unsafe { parent.write(g.child(parent.read(), button)) };
         }
@@ -228,7 +350,7 @@ const PATH_WORDS: usize = if cfg!(windows) { 4 } else { 3 };
 
 /// # Safety
 /// `item` is a live GPUI `ClipboardItem` with the entry layout `locate` checks.
-unsafe fn pasted(item: *const [usize; 3]) -> Vec<Pasted> {
+unsafe fn pasted(item: *const [usize; 3], mut remaining: usize) -> std::io::Result<Vec<Pasted>> {
     let mut files = Vec::new();
     // SAFETY: see above.
     let [_, entries, count] = unsafe { *item };
@@ -241,6 +363,7 @@ unsafe fn pasted(item: *const [usize; 3]) -> Vec<Pasted> {
             (entry[0] == 1 << 63, entry[0] == 1 << 63 | 1)
         };
         if image {
+            remaining = remaining.checked_sub(entry[3]).ok_or_else(too_large)?;
             // SAFETY: an image entry starts with its bytes as a Vec<u8>.
             files.push(Pasted::Image(
                 unsafe { std::slice::from_raw_parts(entry[2] as *const u8, entry[3]) }.to_vec(),
@@ -264,7 +387,11 @@ unsafe fn pasted(item: *const [usize; 3]) -> Vec<Pasted> {
             }
         }
     }
-    files
+    Ok(files)
+}
+
+fn too_large() -> std::io::Error {
+    std::io::Error::other("The files are too large to add.")
 }
 
 fn image_name(bytes: &[u8]) -> &'static str {
@@ -277,43 +404,67 @@ fn image_name(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn read(files: Vec<Pasted>) -> std::io::Result<Vec<Json>> {
-    let mut total = 0;
-    for file in &files {
-        total += match file {
-            Pasted::Image(bytes) => bytes.len() as u64,
-            Pasted::File(path) => std::fs::metadata(path)?.len(),
-        };
+// Recheck consent while reading an individual file. A filesystem read
+// already in progress may complete, but no next chunk is read after expiry.
+fn read_file(mut file: impl Read, limit: usize, active: impl Fn() -> bool) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while active() {
+        let next = (limit + 1 - bytes.len()).min(256 << 10);
+        let read = file.by_ref().take(next as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(too_large());
+        }
+        if read < next {
+            return Ok(bytes);
+        }
     }
-    if total > MOST_BYTES {
-        return Err(std::io::Error::other("The files are too large to add."));
-    }
-    files
-        .into_iter()
-        .map(|file| {
-            let (name, bytes) = match file {
-                Pasted::Image(bytes) if bytes.starts_with(b"BM") => {
-                    let mut png = Vec::new();
-                    image::load_from_memory(&bytes)
-                        .and_then(|image| image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png))
-                        .map_err(std::io::Error::other)?;
-                    ("image.png".to_owned(), png)
+    Err(std::io::Error::other("Edit expired."))
+}
+
+fn read(files: Vec<Pasted>, active: impl Fn() -> bool) -> std::io::Result<Vec<Json>> {
+    use std::io::{Cursor, Error};
+
+    let mut remaining = MOST_BYTES;
+    let mut result = Vec::new();
+    for file in files {
+        if !active() {
+            return Err(Error::other("Edit expired."));
+        }
+        let (name, bytes) = match file {
+            Pasted::Image(bytes) if bytes.starts_with(b"BM") => {
+                let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp);
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(8192);
+                limits.max_image_height = Some(8192);
+                limits.max_alloc = Some(MOST_BYTES as u64);
+                reader.limits(limits);
+                let mut png = Vec::new();
+                reader
+                    .decode()
+                    .and_then(|image| image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png))
+                    .map_err(|_| Error::other("The image could not be read."))?;
+                ("image.png".to_owned(), png)
+            }
+            Pasted::Image(bytes) => (image_name(&bytes).to_owned(), bytes),
+            Pasted::File(path) => {
+                let file = std::fs::File::open(&path)?;
+                if file.metadata()?.len() > remaining as u64 {
+                    return Err(too_large());
                 }
-                Pasted::Image(bytes) => (image_name(&bytes).to_owned(), bytes),
-                Pasted::File(path) => (
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    std::fs::read(path)?,
-                ),
-            };
-            Ok(json!({ "name": name, "bytesBase64": base64_encode(&bytes) }))
-        })
-        .collect()
+                // The selected file can grow between metadata and read.
+                let bytes = read_file(file, remaining, &active)?;
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                (name.unwrap_or_default(), bytes)
+            }
+        };
+        remaining = remaining.checked_sub(bytes.len()).ok_or_else(too_large)?;
+        result.push(json!({ "name": name, "bytesBase64": base64_encode(&bytes) }));
+    }
+    Ok(result)
 }
 
 extern "C-unwind" fn paste_detour(state: *mut c_void, item: *const [usize; 3], cx: *const [u64; 5]) {
-    if super::middle_click_tweaks::should_block_paste(false) {
+    if super::middle_click_tweaks::should_block_paste() {
         return;
     }
     let edit = EDITS
@@ -328,24 +479,12 @@ extern "C-unwind" fn paste_detour(state: *mut c_void, item: *const [usize; 3], c
         return;
     }
     if let Some((_, edit)) = edit
-        && settings_model::get_or("plugins.AddAttachments.enabled", false)
-    {
+        && can_check_edit()
+        && let Some(request) = paste::Request::capture(edit)
         // SAFETY: Phoenix lends the clipboard item for the call.
-        let files = unsafe { pasted(item) };
-        if !files.is_empty() {
-            std::thread::spawn(move || {
-                let mut payload = json!({
-                    "channelId": edit.channel.to_string(),
-                    "messageId": edit.message.to_string(),
-                });
-                match read(files) {
-                    Ok(files) => payload["files"] = json!(files),
-                    Err(err) => payload["error"] = json!(err.to_string()),
-                }
-                dispatch_event("equicord:edit-paste", payload);
-            });
-            return;
-        }
+        && request.queue(unsafe { pasted(item, MOST_BYTES) })
+    {
+        return;
     }
     // SAFETY: set before the entry is patched.
     let original: Paste = unsafe { std::mem::transmute(PASTE.load(Ordering::Acquire)) };
@@ -596,13 +735,17 @@ pub fn install(image: &Image) -> String {
     // `eq_edit_field_entry` keeps every argument register.
     let hooked = unsafe {
         Hook::install_all(&[
-            (found.begin, begin_detour as *const () as usize, &BEGIN),
+            (found.begin, begin_edit as *const () as usize, &BEGIN),
             (found.field.render, render_entry as *const () as usize, &RENDER),
             (found.paste, paste_detour as *const () as usize, &PASTE),
         ])
     };
     if let Err((_, err)) = hooked {
         return format!("edit_attachments: {err}");
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if lifecycle::install(image, &found) {
+        crate::plugin_api::composer::register_message_edit();
     }
     let detour = child_detour as *const () as usize;
     match replace_direct_call(image, found.field.site, found.field.child, detour, || {
@@ -652,6 +795,10 @@ mod tests {
             next: 0,
         };
         let edit = |channel, editor| Edit {
+            ticket: editor,
+            account: 1,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            pane: channel,
             channel,
             message: 1,
             editor,
@@ -661,10 +808,41 @@ mod tests {
         }
         edits.remember(edit(3, 200));
         assert_eq!(edits.of_editor(103), None);
+        assert_eq!(edits.find(103, 1), None);
         assert_eq!(edits.of_editor(200), Some((3, edit(3, 200))));
         edits.remember(edit(50, 300));
         assert_eq!(edits.of_editor(100), None);
+        assert_eq!(edits.find(100, 1), None);
         assert_eq!(edits.of_editor(300), Some((0, edit(50, 300))));
+        edits.forget(3);
+        assert_eq!(edits.find(200, 1), None);
+        assert_eq!(edits.find(300, 1), Some(edit(50, 300)));
+        assert_eq!(edits.find(300, 2), None);
+    }
+
+    #[test]
+    fn reopening_the_same_editor_cannot_revive_an_old_click_or_paste() {
+        let mut edits = Edits {
+            places: [None; MOST_EDITS],
+            next: 0,
+        };
+        let first = Edit {
+            ticket: 1,
+            account: 7,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            pane: 31,
+            channel: 10,
+            message: 20,
+            editor: 30,
+        };
+        let reopened = Edit { ticket: 2, ..first };
+        edits.remember(first);
+        edits.remember(reopened);
+        assert_eq!(edits.find(first.ticket, first.account), None);
+        assert_eq!(edits.find(reopened.ticket, first.account), Some(reopened));
+        assert_eq!(edits.find(reopened.ticket, 8), None);
+        edits.forget(reopened.channel);
+        assert_eq!(edits.find(reopened.ticket, first.account), None);
     }
 
     #[test]
@@ -674,6 +852,19 @@ mod tests {
         assert!(!shown_for(&json!({ "chat": "edit", "messageIds": [] }), 1));
         assert!(!shown_for(&json!({ "chat": "main" }), 1));
         assert!(!shown_for(&json!({}), 1));
+    }
+
+    #[test]
+    fn edit_paste_stops_a_delayed_read_on_revocation_and_rejects_growing_files() {
+        let mut input = std::io::Cursor::new(vec![1; 1 << 20]);
+        let valid = std::cell::Cell::new(true);
+        assert!(read_file(&mut input, MOST_BYTES, || valid.replace(false)).is_err());
+        assert_eq!(input.position(), 256 << 10);
+        assert!(read_file(&mut input, 10, || true).is_err());
+        assert_eq!(input.position(), (256 << 10) + 11);
+        assert_eq!(read_file(b"abc".as_slice(), 3, || true).unwrap(), b"abc");
+        let closed = read(vec![Pasted::File("not-opened".into())], || false).unwrap_err();
+        assert_eq!(closed.to_string(), "Edit expired.");
     }
 
     #[test]
@@ -703,7 +894,9 @@ mod tests {
         entries[3][1 + 2 * PATH_WORDS] = 3;
         let item = [entries.len(), entries.as_ptr() as usize, entries.len()];
         // SAFETY: the item is laid out as GPUI's.
-        let files = unsafe { pasted(&item) };
+        let files = unsafe { pasted(&item, bytes.len()) }.unwrap();
+        // SAFETY: the same live entry, with a budget smaller than its image.
+        assert!(unsafe { pasted(&item, bytes.len() - 1) }.is_err());
         let mut expected = vec![Pasted::Image(bytes.to_vec()), Pasted::File("one.txt".into())];
         expected.extend(names.map(|name| Pasted::File(name.into())));
         assert_eq!(files, expected);
@@ -712,10 +905,14 @@ mod tests {
         image::RgbaImage::new(2, 2)
             .write_to(&mut std::io::Cursor::new(&mut bitmap), image::ImageFormat::Bmp)
             .unwrap();
-        let sent = read(vec![Pasted::Image(bitmap)]).unwrap();
+        let sent = read(vec![Pasted::Image(bitmap)], || true).unwrap();
         assert_eq!(sent[0]["name"], "image.png");
         assert!(sent[0]["bytesBase64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
         // SAFETY: as above, the first entry alone is text.
-        assert!(unsafe { pasted(&[1, entries.as_ptr() as usize, 1]) }.is_empty());
+        assert!(
+            unsafe { pasted(&[1, entries.as_ptr() as usize, 1], 0) }
+                .unwrap()
+                .is_empty()
+        );
     }
 }

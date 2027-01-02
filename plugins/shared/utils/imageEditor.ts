@@ -192,7 +192,7 @@ export function imageEditor() {
 }
 
 export function grayscale(image: Equicord.ImageFrame) {
-    const data = image.data.slice();
+    const data = new Uint8Array(image.data);
     for (let i = 0; i < data.length; i += 4) {
         const luma = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
         data[i] = data[i + 1] = data[i + 2] = luma;

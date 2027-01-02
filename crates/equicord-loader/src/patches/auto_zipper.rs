@@ -4,17 +4,15 @@ use std::ffi::c_void;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry, x86_has_immediate};
 use crate::api::settings_model;
-use crate::components::plugin_modal;
 use crate::log;
 use crate::utils::arm64::{self, Ins};
-use crate::utils::flow::{self, Holder, Value};
+use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Survivors, choose};
-use crate::utils::ops::Op;
 
 const EXTENSIONS: &str = ".psd,.blend,.exe,.dmg,.app,.apk,.iso";
 const MOST_BYTES: usize = 512 << 20;
@@ -24,11 +22,9 @@ static STAGE: AtomicUsize = AtomicUsize::new(0);
 static ADD: AtomicUsize = AtomicUsize::new(0);
 static DROP: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static VOICE_DROPS: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ZIPPING: Cell<bool> = const { Cell::new(false) };
-    static VOICE_MODAL: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 #[repr(C)]
@@ -191,17 +187,6 @@ fn zipped(path: &Path, extensions: &str, into: &Path) -> io::Result<Option<PathB
 extern "C-unwind" fn stage_detour(paths: *const RawPath, count: usize) -> Staged {
     // SAFETY: set before the entry is patched.
     let original: Stage = unsafe { std::mem::transmute(STAGE.load(Ordering::Acquire)) };
-    if count != 0
-        && let Some(id) = VOICE_MODAL.take()
-    {
-        // SAFETY: the drop handler stages its borrowed path slice and still owns the original vector.
-        let path = unsafe { &*paths };
-        // SAFETY: the path bytes stay live until the drop handler returns.
-        if let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path.bytes, path.len) }) {
-            plugin_modal::drop_voice_file(id, path);
-        }
-        return original(paths, 0);
-    }
     if count == 0 || !ZIPPING.get() || !settings_model::get_or("plugins.AutoZipper.enabled", false) {
         return original(paths, count);
     }
@@ -238,22 +223,38 @@ extern "C-unwind" fn stage_detour(paths: *const RawPath, count: usize) -> Staged
     original(paths.as_ptr(), paths.len())
 }
 
+fn path_buffers(
+    len: usize,
+    mut allocate: impl FnMut(usize, usize) -> *mut u8,
+    free: impl FnOnce(usize, usize),
+) -> Option<(*mut RawPath, *mut u8)> {
+    let item = allocate(align_of::<RawPath>(), size_of::<RawPath>()).cast::<RawPath>();
+    if item.is_null() {
+        return None;
+    }
+    let bytes = allocate(1, len);
+    if bytes.is_null() {
+        free(item as usize, size_of::<RawPath>());
+        return None;
+    }
+    Some((item, bytes))
+}
+
 /// Stage an editor export through the same path as a file picker selection.
 /// The caller holds the live ChatPaneView and its Context for this update.
 pub(crate) unsafe fn add_generated(pane: *mut c_void, cx: *mut c_void, path: &str) -> bool {
     use crate::components::gpui::allocate;
     let target = ADD.load(Ordering::Acquire);
-    if target == 0 || path.is_empty() {
+    if target == 0 || path.is_empty() || !cfg!(all(windows, target_arch = "x86_64")) {
         return false;
     }
-    let item = allocate(align_of::<RawPath>(), size_of::<RawPath>()).cast::<RawPath>();
-    if item.is_null() {
+    let Some((item, bytes)) = path_buffers(path.len(), allocate, |at, size| {
+        // SAFETY: this is our uninitialized RawPath allocation. Phoenix
+        // has not taken ownership and its alignment is one machine word.
+        unsafe { super::gateway::free(at, size) };
+    }) else {
         return false;
-    }
-    let bytes = allocate(1, path.len());
-    if bytes.is_null() {
-        return false;
-    }
+    };
     // SAFETY: the located add-files routine consumes a Vec<PathBuf>. The
     // staging hook reads its slice and the host drops both allocations.
     unsafe {
@@ -267,13 +268,16 @@ pub(crate) unsafe fn add_generated(pane: *mut c_void, cx: *mut c_void, path: &st
         });
         let mut paths = [1, item as usize, 1];
         let add: Add = std::mem::transmute(target);
+        // The picker stores only the low byte. The successful staging path
+        // sets AL and leaves the rest of the return register unspecified.
         add(
             pane,
             paths.as_mut_ptr().cast(),
             b"file_picker".as_ptr(),
             b"file_picker".len(),
             cx,
-        ) != 0
+        ) as u8
+            == 1
     }
 }
 
@@ -301,18 +305,11 @@ extern "C-unwind" fn drop_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) -> usize {
-    let modal = VOICE_DROPS
-        .load(Ordering::Acquire)
-        .then(plugin_modal::voice_modal)
-        .flatten();
-    let previous = VOICE_MODAL.replace(modal);
-    let shift = if modal.is_some() { 0 } else { shift };
     let before = ZIPPING.replace(true);
     // SAFETY: set before the entry is patched.
     let original: Dropped = unsafe { std::mem::transmute(DROP.load(Ordering::Acquire)) };
     let dropped = original(pane, paths, shift, window, cx);
     ZIPPING.set(before);
-    VOICE_MODAL.set(previous);
     dropped
 }
 
@@ -325,67 +322,6 @@ struct Found {
     stage: usize,
     add: usize,
     dropped: usize,
-}
-
-fn empty_drop(image: &Image, dropped: usize, stage: usize) -> Option<usize> {
-    let (_, end) = image.function_bounds(dropped)?;
-    let calls = image.branches_of(dropped, Callees::CALLS);
-    let first = usize::from(!image.arm64);
-    let mut staged = false;
-    let mut targets = BTreeSet::new();
-    flow::walk::<()>(image, dropped, end, |ins, state| {
-        if !matches!(ins.op, Op::Call(_)) {
-            return ControlFlow::Continue(());
-        }
-        let Some(&(_, target)) = calls.iter().find(|(at, _)| *at == ins.at) else {
-            return ControlFlow::Continue(());
-        };
-        if target == stage {
-            let path = |offset| Value::Loaded {
-                from: Holder::Argument(1),
-                offset,
-                size: 8,
-            };
-            staged = state.argument(first) == path(8) && state.argument(first + 1) == path(16);
-        } else if staged
-            && state.argument(0) == Value::Argument(0)
-            && state.argument(1)
-                == (Value::Loaded {
-                    from: Holder::Argument(0),
-                    offset: 8,
-                    size: 8,
-                })
-            && matches!(state.argument(2), Value::Stack(_))
-            && state.argument(4) == Value::Argument(4)
-        {
-            targets.insert(target);
-        }
-        ControlFlow::Continue(())
-    });
-    let submit = targets.pop_first()?;
-    if !targets.is_empty() {
-        return None;
-    }
-    let (_, end) = image.function_bounds(submit)?;
-    flow::walk(image, submit, end, |ins, state| {
-        if let Some(test) = state.test(ins) {
-            return ControlFlow::Break(
-                (test.lhs
-                    == Value::Loaded {
-                        from: Holder::Argument(2),
-                        offset: 16,
-                        size: 8,
-                    }
-                    && test.rhs == Value::Constant(0)
-                    && test.cond == crate::utils::ops::Cond::Equal)
-                    .then_some(submit),
-            );
-        }
-        if matches!(ins.op, Op::Call(_)) {
-            return ControlFlow::Break(None);
-        }
-        ControlFlow::Continue(())
-    })?
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
@@ -457,30 +393,6 @@ fn locate(image: &Image) -> Result<Found, String> {
             .ok_or_else(|| format!("{add:#x} is not given the file_picker source"))
     })
     .named("add files")?;
-    let (start, end) = image.function_bounds(add).ok_or("missing add files bounds")?;
-    let stages = image.callers(stage);
-    let mut staged = false;
-    let mut submitted = false;
-    flow::walk(image, start, end, |insn, state| {
-        if !matches!(insn.op, Op::Call(_)) {
-            return ControlFlow::Continue(());
-        }
-        if stages.contains(&insn.at) {
-            let first = usize::from(!image.arm64);
-            let field = |offset| Value::Loaded {
-                from: Holder::Argument(1),
-                offset,
-                size: 8,
-            };
-            staged = state.argument(first) == field(8) && state.argument(first + 1) == field(16);
-        } else if staged && state.argument(0) == Value::Argument(0) && state.argument(3) == Value::Argument(4) {
-            submitted = true;
-        } else if submitted && state.argument(0) == Value::Argument(1) {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .ok_or("add files does not stage the path vector and submit through the pane context")?;
     Ok(Found {
         stage: x86_entry(image, stage, 3)?,
         add: x86_entry(image, add, 5)?,
@@ -493,10 +405,6 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return format!("AutoZipper: {err}"),
     };
-    VOICE_DROPS.store(
-        empty_drop(image, found.dropped, found.stage).is_some(),
-        Ordering::Release,
-    );
     let _ = std::fs::remove_dir_all(folder());
     // SAFETY: each target starts its located function and each detour forwards every argument it takes.
     match unsafe {
@@ -516,6 +424,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_attachment_releases_only_a_partially_allocated_path() {
+        let mut item = std::mem::MaybeUninit::<RawPath>::uninit();
+        let mut data = [0u8; 6];
+        let at = item.as_mut_ptr();
+        let bytes = data.as_mut_ptr();
+        for limit in 0..=2 {
+            let mut count = 0;
+            let mut released = None;
+            let buffers = path_buffers(
+                data.len(),
+                |align, size| {
+                    count += 1;
+                    if count > limit {
+                        return std::ptr::null_mut();
+                    }
+                    if count == 1 {
+                        assert_eq!((align, size), (align_of::<RawPath>(), size_of::<RawPath>()));
+                        at.cast()
+                    } else {
+                        assert_eq!((align, size), (1, data.len()));
+                        bytes
+                    }
+                },
+                |ptr, size| released = Some((ptr, size)),
+            );
+            assert_eq!(buffers, (limit == 2).then_some((at, bytes)));
+            assert_eq!(released, (limit == 1).then_some((at as usize, size_of::<RawPath>())));
+        }
+    }
+
+    #[test]
+    fn generated_attachments_use_the_native_picker_permission_check() {
+        use crate::patches::locate::x86_body;
+        use iced_x86::{Mnemonic, OpKind, Register};
+
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let found = locate(&image).unwrap();
+        let composer = image.functions_in_file(b"ops/composer.rs");
+        // The same picker route that consumes the generated path asks
+        // Phoenix for the channel's composer capabilities. Its attachment
+        // flag must be set before the files can be handed off.
+        let guard = image
+            .callees(found.add, Callees::CALLS)
+            .into_iter()
+            .find_map(|route| {
+                let (_, code) = x86_body(&image, route)?;
+                let index = code.iter().position(|i| {
+                    i.is_call_near()
+                        && composer
+                            .iter()
+                            .any(|&(start, _)| start == i.near_branch_target() as usize)
+                })?;
+                let out = code[..index].iter().rev().find(|i| i.op0_register() == Register::RCX)?;
+                if out.mnemonic() != Mnemonic::Lea {
+                    return None;
+                }
+                let mut remaining = code[index + 1..].iter();
+                let check = remaining.find(|i| i.mnemonic() == Mnemonic::Cmp)?;
+                // Stable restores an argument between the test and jump.
+                // Only skip instructions that preserve these flags.
+                let branch = remaining.find(|i| !matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Nop))?;
+                let forward = remaining.find(|i| i.is_call_near())?;
+                (check.op0_kind() == OpKind::Memory
+                    && check.memory_base() == out.memory_base()
+                    && check.memory_displacement64() == out.memory_displacement64().wrapping_add(16)
+                    && check.memory_size().size() == 1
+                    && x86_has_immediate(check, 1)
+                    && branch.mnemonic() == Mnemonic::Jne
+                    && branch.ip() < forward.ip()
+                    && forward.ip() < branch.near_branch_target())
+                .then_some(code[index].near_branch_target() as usize)
+            })
+            .expect("picker must check the native composer before staging");
+        // ATTACH_FILES is bit 15 of the effective channel permissions.
+        assert!(image.callees(guard, Callees::CALLS).into_iter().any(|query| {
+            x86_body(&image, query).is_some_and(|(_, code)| {
+                code.windows(2).any(|w| {
+                    w[0].mnemonic() == Mnemonic::Shr
+                        && x86_has_immediate(&w[0], 15)
+                        && w[1].mnemonic() == Mnemonic::And
+                        && x86_has_immediate(&w[1], 1)
+                        && w[0].op0_register().full_register() == w[1].op0_register().full_register()
+                })
+            })
+        }));
+    }
+
+    #[test]
     fn locates_the_file_staging() {
         use crate::utils::pins::Pins;
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
@@ -527,31 +525,7 @@ mod tests {
             pins.address("stage", found.stage);
             pins.address("add", found.add);
             pins.address("drop", found.dropped);
-            let submit =
-                empty_drop(&image, found.dropped, found.stage).unwrap_or_else(|| panic!("{variable}: empty drop"));
-            assert!(empty_drop(&image, found.dropped, found.add).is_none());
-            pins.address("empty_drop", submit);
         }
-    }
-
-    #[test]
-    fn voice_drops_leave_no_files_in_the_composer() {
-        extern "C-unwind" fn stage(_: *const RawPath, count: usize) -> Staged {
-            Staged([0, 0, 0, count])
-        }
-        let file = "sample.ogg";
-        let paths = [RawPath {
-            capacity: file.len(),
-            bytes: file.as_ptr(),
-            len: file.len(),
-            #[cfg(windows)]
-            known_utf8: 1,
-        }; 2];
-        let saved = STAGE.swap(stage as *const () as usize, Ordering::AcqRel);
-        VOICE_MODAL.set(Some(u64::MAX));
-        assert_eq!(stage_detour(paths.as_ptr(), 2).0[3], 0);
-        assert_eq!(stage_detour(paths.as_ptr(), 2).0[3], 2);
-        STAGE.store(saved, Ordering::Release);
     }
 
     #[test]

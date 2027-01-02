@@ -1,6 +1,5 @@
-use super::{FRAMES, Frame, Job, Layer, Output, PIXELS, RgbaImage, Slot, size};
+use super::{FRAMES, Frame, Job, Layer, Output, PIXELS, RgbaImage, Slot, font, gif_delay, size};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::Delay;
 use serde_json::{Value, json};
 
 pub(super) const BYTES: usize = 5 << 20;
@@ -38,12 +37,17 @@ fn rgba(source: &Value) -> Result<RgbaImage, &'static str> {
 pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Result<(Slot, Job), String> {
     let slot = Slot::acquire()?;
     let job = match (op, items) {
-        ("decode", [data]) => Job::Decode(bytes(data)?),
         ("icon", [Value::String(path), color, Value::String(format)]) => {
             Job::Icon(path.clone(), number(color)?, format.clone())
         }
         ("video", [data]) => Job::Video(bytes(data)?, width, height),
         ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
+        ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("toGif", [data]) => {
+            size(width, height)?;
+            Job::ToGif(bytes(data)?, width, height)
+        }
+        ("paint", strokes) => Job::Paint(super::paint::Drawing::read(strokes, width, height)?),
         ("text", [options]) => {
             size(width, 1)?;
             let text = options["text"].as_str().ok_or("Missing text.")?;
@@ -73,11 +77,22 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
                 font_data,
                 italic: options["italic"] == true,
                 width,
-                font: match options["font"].as_str() {
-                    Some("sans-serif") => 0,
-                    Some("serif") => 1,
-                    Some("monospace") => 2,
-                    _ => return Err("Unknown font family.".into()),
+                font: match &options["font"] {
+                    Value::String(name) => font::Source::system(name)?,
+                    Value::Array(files) if (1..=font::COUNT).contains(&files.len()) => {
+                        let mut remaining = font::BYTES;
+                        let mut faces = Vec::with_capacity(files.len());
+                        for file in files {
+                            if file.as_str().is_none_or(|s| s.len() > remaining.div_ceil(3) * 4) {
+                                return Err("Invalid font data or size.".into());
+                            }
+                            let data = bytes(file)?;
+                            remaining = remaining.checked_sub(data.len()).ok_or("Font data exceeds 4 MiB.")?;
+                            faces.push(data);
+                        }
+                        font::Source::Supplied(faces)
+                    }
+                    _ => return Err("Expected a font name or one or two fonts.".into()),
                 },
                 px,
                 padding,
@@ -93,16 +108,11 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
             let mut frames = Vec::new();
             for item in items {
                 let image = rgba(item)?;
-                let delay = number(&item["delay"])?;
-                if delay > 655350 || image.dimensions() != (width, height) {
-                    return Err("Invalid frame delay or dimensions.".into());
+                let delay = gif_delay(number(&item["delay"])?)?;
+                if image.dimensions() != (width, height) {
+                    return Err("GIF frame sizes must match.".into());
                 }
-                frames.push(Frame::from_parts(
-                    image,
-                    0,
-                    0,
-                    Delay::from_numer_denom_ms((delay + 5) / 10 * 10, 1),
-                ));
+                frames.push(Frame::from_parts(image, 0, 0, delay));
             }
             Job::Gif(frames)
         }
@@ -125,10 +135,10 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
                 if drawn > PIXELS {
                     return Err("Too many canvas pixels.".into());
                 }
-                let rotate = number(&item["rotate"])?;
-                if !matches!(rotate, 0 | 90 | 180 | 270) {
-                    return Err("Invalid rotation.".into());
-                }
+                let rotate = match &item["rotate"] {
+                    Value::Null => 0.,
+                    value => value.as_f64().ok_or("Expected a rotation in degrees.")?,
+                };
                 let coord = |key: &str| {
                     item[key]
                         .as_i64()
@@ -178,18 +188,12 @@ pub(crate) fn run(args: &[Value]) -> Result<Value, String> {
 }
 
 #[test]
-fn image_worker_slants_text_without_changing_the_frame() {
-    let render = |italic| {
-        let request = json!(["text", [{
-            "text":"hello", "font":"sans-serif", "italic":italic, "size":20,
-            "padding":0, "color":255, "background":0
-        }], 100, 0]);
-        run(request.as_array().unwrap()).unwrap()
-    };
-    let plain = render(false);
-    let italic = render(true);
-    assert_eq!(plain[0]["height"], italic[0]["height"]);
-    assert_ne!(plain[0]["data"], italic[0]["data"]);
+fn a_canvas_layer_without_rotation_keeps_its_pixels() {
+    let image = json!({"width":1,"height":1,"data":"/wAA/w==","delay":0});
+    let request = json!(["canvas", [{"image":image,"width":1,"height":1,"x":0,"y":0}],1,1]);
+    assert_eq!(run(request.as_array().unwrap()).unwrap(), json!([image]));
+    let request = json!(["canvas", [{"image":image,"width":1,"height":1,"x":0,"y":0,"rotate":-22.5}],1,1]);
+    assert_eq!(run(request.as_array().unwrap()).unwrap(), json!([image]));
 }
 
 #[test]
@@ -197,11 +201,13 @@ fn image_worker_rejects_malformed_inputs() {
     let pixel = json!({"width":1,"height":1,"data":"AAAAAA==","delay":0});
     for request in [
         json!(["png", [{"width":1,"height":1,"data":"AA=="}],0,0]),
+        json!(["toGif", ["AA=="], 0, 1]),
+        json!(["toGif", ["AA=="], 1, 4097]),
         json!(["canvas", [], 4096, 4096]),
         json!(["icon", ["not-an-icon", 0xff003380_u32, "svg"], 0, 0]),
         json!(["gif", [pixel], 2, 1]),
         json!(["gif", vec![&pixel; FRAMES + 1], 1, 1]),
-        json!(["canvas", [{"image":pixel,"width":1,"height":1,"x":0,"y":0,"rotate":45}],1,1]),
+        json!(["canvas", [{"image":pixel,"width":1,"height":1,"x":0,"y":0,"rotate":"45"}],1,1]),
     ] {
         assert!(run(request.as_array().unwrap()).is_err());
     }

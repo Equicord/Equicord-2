@@ -486,7 +486,7 @@ definePlugin({
                     id: action,
                     action,
                     icon: "icons/Star.svg",
-                    label: items.length === 1 ? "" : item.filename.slice(0, 30),
+                    label: "",
                     tooltip: `${selected ? "Unfavorite" : "Favorite"} ${item.filename}`,
                     variant: selected ? "primary" : "secondary",
                     size: "small",
@@ -494,8 +494,8 @@ definePlugin({
             });
             embedButtons.set(messageId, buttons);
             if (embedButtons.size > 1000) embedButtons.delete(embedButtons.keys().next().value!);
-            return { type: "row", gap: 4, wrap: true, children };
-        }, undefined, event => {
+            return { type: "row", gap: 4, children };
+        }, "header", event => {
             const item = embedButtons.get(event.messageId ?? "")?.get(event.action ?? "");
             if (item) toggleFavorites([item], event.messageId);
         });

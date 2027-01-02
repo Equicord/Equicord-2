@@ -1,4 +1,5 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
+import { createStagedOutput } from "@api/Composer";
 import { attachImage, pickFiles, saveBytes } from "@api/Files";
 import { canvas, decode, encodeGif } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
@@ -104,7 +105,7 @@ async function animate(source: Equicord.ImageFrame, size: number, delay: number,
     if (generation !== token || !active()) return;
     if (channelId && attachImage) {
         try {
-            if (await attachImage(channelId, gif)) return;
+            if (await staged.stage(channelId, gif)) return;
         } catch (error) {
             if (generation !== token) return;
             showToast?.(String(error), "critical");
@@ -112,6 +113,9 @@ async function animate(source: Equicord.ImageFrame, size: number, delay: number,
     }
     if (generation === token && active()) await saveBytes("petpet.gif", gif);
 }
+
+// A regenerated GIF replaces the one this plugin staged earlier instead of adding a second copy.
+const staged = createStagedOutput(attachImage ?? (async () => false));
 
 const commandPattern = /^ ?\/petpet(?:\s|$)/i;
 let removeOptions: (() => void) | undefined;

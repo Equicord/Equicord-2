@@ -15,6 +15,7 @@ use crate::api::styles::resolve_css_vars;
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static STYLESHEET: RwLock<Stylesheet> = RwLock::new(Stylesheet {
     rules: Vec::new(),
+    candidates: [const { RuleIndex::new() }; 2],
     variables: Vec::new(),
     root: BTreeMap::new(),
     styles_ids: false,
@@ -862,8 +863,46 @@ fn apply_theme_attributes(identity: usize, _id: &str, attributes: &mut Variables
 }
 
 #[derive(Default)]
+struct RuleIndex {
+    exact: BTreeMap<String, Vec<usize>>,
+    other: Vec<usize>,
+}
+
+impl RuleIndex {
+    const fn new() -> Self {
+        Self {
+            exact: BTreeMap::new(),
+            other: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, index: usize, target: &Compound) {
+        if let Some(id) = &target.id
+            && !id.contains('*')
+            && target.component.is_none()
+        {
+            self.exact.entry(id.clone()).or_default().push(index);
+        } else {
+            self.other.push(index);
+        }
+    }
+
+    // Both lists follow cascade order. Merge them without allocating on each draw.
+    fn candidates(&self, id: &str) -> impl Iterator<Item = usize> + '_ {
+        let mut exact = self.exact.get(id).into_iter().flatten().copied().peekable();
+        let mut other = self.other.iter().copied().peekable();
+        std::iter::from_fn(move || match (exact.peek(), other.peek()) {
+            (Some(a), Some(b)) if a < b => exact.next(),
+            (_, Some(_)) => other.next(),
+            _ => exact.next(),
+        })
+    }
+}
+
+#[derive(Default)]
 struct Stylesheet {
     rules: Vec<Rule>,
+    candidates: [RuleIndex; 2],
     variables: Vec<Rule>,
     root: Variables,
     styles_ids: bool,
@@ -1421,6 +1460,13 @@ fn compile_mode(css: &str, light: bool) -> Stylesheet {
     let root = std::mem::take(&mut sheet.root);
     inherit_variables(&mut sheet.root, root);
     sheet.rules.sort_by_key(|rule| rule.selector.specificity);
+    for (index, rule) in sheet.rules.iter().enumerate() {
+        for (bucket, used) in sheet.candidates.iter_mut().zip(rule.importance) {
+            if used {
+                bucket.insert(index, &rule.selector.target);
+            }
+        }
+    }
     sheet.variables.sort_by_key(|rule| rule.selector.specificity);
     sheet.styles_ids = sheet.rules.iter().any(|rule| !rule.selector.has_data);
     sheet
@@ -1533,11 +1579,11 @@ impl Stylesheet {
         {
             return;
         }
-        for rule in &self.rules {
-            if rule.importance[usize::from(important)]
-                && rule
-                    .selector
-                    .matches(target.id, target.attributes, target.state, target.ancestors)
+        for index in self.candidates[usize::from(important)].candidates(target.id) {
+            let rule = &self.rules[index];
+            if rule
+                .selector
+                .matches(target.id, target.attributes, target.state, target.ancestors)
             {
                 for declaration in rule.at_importance(important) {
                     if let DeclarationValue::Property(value) = &declaration.value {
@@ -2559,6 +2605,19 @@ fn theme_attributes_follow_the_message_author_for_one_frame() {
     refresh(styles::theme_revision());
     settings_model::write_quiet(key, previous);
     state::reset();
+}
+
+#[test]
+fn exact_ids_share_cascade_order_with_wildcards_and_important_rules() {
+    let sheet = compile(
+        "#row-a { display:none; } #row-b { display:none; } #row-* { display:flex; } #row-a { display:none !important; }",
+    );
+    let indices = |id: &str, priority: usize| sheet.candidates[priority].candidates(id).collect::<Vec<_>>();
+    assert_eq!(indices("row-a", 0), [0, 2]);
+    assert_eq!(indices("row-b", 0), [1, 2]);
+    assert_eq!(indices("row-c", 0), [2]);
+    assert_eq!(indices("row-a", 1), [3]);
+    assert!(indices("row-b", 1).is_empty());
 }
 
 #[test]

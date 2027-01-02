@@ -30,9 +30,6 @@ interface CachedEmojiInfo {
     guildId: string;
 }
 
-let realPremiumType = 0;
-let originalPremiumType: number | null = null;
-let capturedRealPremium = false;
 const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
 const emojiById = new Map<string, CachedEmojiInfo>();
 const channelToGuild = new Map<string, string>();
@@ -41,7 +38,7 @@ const transformed = new Map<string, Set<string>>();
 
 const settings = definePluginSettings({
     keepOwnNitro: {
-        description: "Leave alone emojis your own Nitro already covers",
+        description: "Send emojis normally when your Nitro covers them.",
         type: OptionType.BOOLEAN,
         default: true,
     },
@@ -128,20 +125,6 @@ const settings = definePluginSettings({
     },
 });
 
-// Used for emojis only until Phoenix says what the account in use has. Several accounts
-// can be signed in, so take the lowest tier: a needless link beats a broken emoji.
-const premiumById = new Map<string, number>();
-
-function canUseEmotes(): boolean {
-    if (!settings.store.keepOwnNitro) return false;
-    const lowest = premiumById.size ? Math.min(...premiumById.values()) : realPremiumType;
-    return NitroStore.getPerks()?.emojis ?? lowest > 0;
-}
-
-function canUseStickers(): boolean {
-    return realPremiumType > 1;
-}
-
 function getWordBoundary(str: string, offset: number): string {
     return !str[offset] || /\s/.test(str[offset]) ? "" : " ";
 }
@@ -156,6 +139,7 @@ function rewriteEmojis(channelId: string, content: string): string {
     if (!settings.store.enableEmojiBypass) return content;
     const guildId = channelToGuild.get(channelId) ?? ChannelStore.getChannel(channelId)?.guild_id;
     const localEmojis = guildId ? guildEmojis.get(guildId) : undefined;
+    const hasNitro = settings.store.keepOwnNitro && (NitroStore.getPremiumType() ?? 0) > 0;
     const size = Number(settings.store.emojiSize) || DEFAULT_EMOJI_SIZE;
     const channel = ChannelStore.getChannel(channelId);
     const hasExternalEmojiPerms = !channel || channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.USE_EXTERNAL_EMOJIS, channel);
@@ -165,7 +149,7 @@ function rewriteEmojis(channelId: string, content: string): string {
         const cached = emojiById.get(id);
         const available = cached?.available !== false;
 
-        if (available && (canUseEmotes() ? Boolean(localEmojis?.has(id)) || hasExternalEmojiPerms : !isAnimated && Boolean(localEmojis?.has(id)))) {
+        if (available && (hasNitro ? Boolean(localEmojis?.has(id)) || hasExternalEmojiPerms : !isAnimated && Boolean(localEmojis?.has(id)))) {
             return full;
         }
 
@@ -408,17 +392,6 @@ definePlugin({
     },
 
     start() {
-        if (originalPremiumType !== null) {
-            realPremiumType = originalPremiumType;
-            capturedRealPremium = true;
-        } else if (!capturedRealPremium) {
-            const me = UserStore.getCurrentUser();
-            if (me && typeof me.premium_type === "number") {
-                originalPremiumType = me.premium_type;
-                realPremiumType = me.premium_type;
-                capturedRealPremium = true;
-            }
-        }
         for (const g of GuildStore.getGuilds()) recordGuild(g);
         for (const ch of ChannelStore.getChannels()) {
             if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
@@ -428,8 +401,6 @@ definePlugin({
     },
 
     stop() {
-        realPremiumType = originalPremiumType ?? 0;
-        capturedRealPremium = originalPremiumType !== null;
         guildEmojis.clear();
         emojiById.clear();
         channelToGuild.clear();
@@ -483,22 +454,18 @@ definePlugin({
 
     gatewayBefore: {
         READY(data: Record<string, any>) {
-            // Capture real Nitro tier BEFORE spoofing premium_type for stream quality bypass.
-            const incoming = Number(data?.user?.premium_type ?? 0);
-            originalPremiumType = incoming;
-            realPremiumType = incoming;
-            capturedRealPremium = true;
-            if (typeof data?.user?.id === "string") premiumById.set(data.user.id, incoming);
+            if (settings.store.enableStreamQualityBypass && data?.user && !data.user.premium_type) {
+                data.user.premium_type = 2;
+                return data;
+            }
         },
         USER_UPDATE(data: Record<string, any>) {
             if (!data || typeof data !== "object") return;
             const me = UserStore.getCurrentUser();
             if (me?.id && data.id && data.id !== me.id) return;
-            if (typeof data.premium_type === "number") {
-                if (data.id) premiumById.set(data.id, data.premium_type);
-                originalPremiumType = data.premium_type;
-                realPremiumType = data.premium_type;
-                capturedRealPremium = true;
+            if (settings.store.enableStreamQualityBypass && data.premium_type === 0) {
+                data.premium_type = 2;
+                return data;
             }
         },
         MESSAGE_CREATE(data: Record<string, any>) {
@@ -552,6 +519,7 @@ definePlugin({
         const size = Number(settings.store.stickerSize) || DEFAULT_STICKER_SIZE;
         const channel = ChannelStore.getChannel(channelId);
         const hasExternalStickerPerms = !channel || channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.USE_EXTERNAL_STICKERS, channel);
+        const canUseExternalStickers = hasExternalStickerPerms && (NitroStore.getPremiumType() ?? 0) > 1;
 
         const keptIds: string[] = [];
         const links: string[] = [];
@@ -564,7 +532,7 @@ definePlugin({
                 keptIds.push(id);
                 continue;
             }
-            if (info.available !== false && ((canUseStickers() && hasExternalStickerPerms) || (currentGuildId && info.guild_id === currentGuildId))) {
+            if (info.available !== false && (canUseExternalStickers || (currentGuildId && info.guild_id === currentGuildId))) {
                 keptIds.push(id);
                 continue;
             }

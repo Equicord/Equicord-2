@@ -1,11 +1,9 @@
-// FakeNitro: Phoenix's emoji availability check answers 0xff usable, 2 needs Nitro, else another block.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::api::settings_model;
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
 
-// The check has no strings of its own, so it is named by who calls it and what it asks.
 const SHORTCODES: &[u8] = b"expressions/src/composer_shortcodes.rs";
 const AUTOCOMPLETE: &[u8] = b"expressions/src/autocomplete.rs";
 const GATE: &[u8] = b"ROLE_SUBSCRIPTIONS_ENABLED";
@@ -14,24 +12,26 @@ const NEEDS_NITRO: u8 = 2;
 const USABLE: usize = 0xff;
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
-static REPORTED: AtomicBool = AtomicBool::new(false);
 
-type Check = unsafe extern "C-unwind" fn(usize, usize, usize, usize, usize, usize) -> usize;
+type Check = unsafe extern "C-unwind" fn(usize, usize, usize, usize, usize) -> usize;
 
-unsafe extern "C-unwind" fn check(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize {
+unsafe extern "C-unwind" fn check(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
     // SAFETY: the trampoline is published before the detour runs, arguments pass through unchanged.
-    let original: Check = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
-    let result = unsafe { original(a0, a1, a2, a3, a4, a5) };
-    if result as u8 == NEEDS_NITRO
-        && settings_model::get_or("plugins.FakeNitro.enabled", false)
-        && settings_model::get_or("plugins.FakeNitro.enableEmojiBypass", true)
+    let result = unsafe {
+        let original: Check = std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire));
+        original(a0, a1, a2, a3, a4)
+    };
+    std::panic::catch_unwind(|| availability(result)).unwrap_or(result)
+}
+
+fn availability(result: usize) -> usize {
+    if result as u8 != NEEDS_NITRO
+        || !settings_model::get_or("plugins.FakeNitro.enabled", false)
+        || !settings_model::get_or("plugins.FakeNitro.enableEmojiBypass", true)
     {
-        if !REPORTED.swap(true, Ordering::Relaxed) {
-            crate::log("FakeNitroEmoji: treating a Nitro-locked emoji as usable");
-        }
-        return (result & !0xff) | USABLE;
+        return result;
     }
-    result
+    (result & !0xff) | USABLE
 }
 
 fn called_from(image: &Image, file: &[u8]) -> Vec<usize> {
@@ -63,10 +63,11 @@ pub fn locate(image: &Image) -> Result<usize, String> {
                 .any(|callee| gates.contains(callee))
         })
         .collect();
-    match found[..] {
-        [check] => Ok(check),
-        _ => Err(format!("emoji availability check: {} candidates", found.len())),
-    }
+    let [check] = found[..] else {
+        return Err(format!("emoji availability check: {} candidates", found.len()));
+    };
+    crate::utils::arguments::forwards(image, check, 5).map_err(|e| e.describe("emoji availability check"))?;
+    Ok(check)
 }
 
 pub fn install(image: &Image) -> String {
@@ -74,7 +75,7 @@ pub fn install(image: &Image) -> String {
         Ok(target) => target,
         Err(error) => return format!("FakeNitroEmoji: {error}"),
     };
-    // SAFETY: `target` is the availability check and the detour forwards all six arguments.
+    // SAFETY: locate checked the five arguments forwarded by the detour.
     match unsafe { Hook::install(target, check as *const () as usize, &TRAMPOLINE) } {
         Ok(hook) => {
             std::mem::forget(hook);
@@ -92,14 +93,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_nitro_requirement_changes_while_emoji_links_are_enabled() {
+        use crate::api::settings_model::tests::{LOCK, swap_store};
+        use serde_json::Value;
+
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut previous = Default::default();
+        swap_store(&mut previous);
+        assert_eq!(availability(2), 2);
+        let enabled = ("plugins.FakeNitro.enabled".to_owned(), Value::Bool(true));
+        swap_store(&mut [enabled.clone()].into());
+        assert_eq!(availability(0x102), 0x1ff);
+        for status in [0, 1, 3, 4, 5, 0xff] {
+            assert_eq!(availability(status), status);
+        }
+        let disabled = ("plugins.FakeNitro.enableEmojiBypass".to_owned(), Value::Bool(false));
+        swap_store(&mut [enabled, disabled].into());
+        assert_eq!(availability(2), 2);
+        swap_store(&mut previous);
+    }
+
+    #[test]
     fn locates_the_check() {
         use crate::utils::pins::{Address, Pins};
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let found = locate(&image);
-        println!("{:x?}", found.as_ref().map(|at| at - image.base));
+        let found = locate(&image).unwrap();
         let mut pins = Pins::open(&image, "fake_nitro_emoji");
-        pins.pin("check", found.ok().map(|at| Address(at - image.base)));
+        pins.pin("check", Address(found - image.base));
     }
 }

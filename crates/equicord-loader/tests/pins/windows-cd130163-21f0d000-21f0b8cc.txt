@@ -383,7 +383,6 @@ expression_picker_mana.mana_tab_interaction_id = 0xe8b82e5
 expression_picker_mana.mana_tab_label = 0xe8b80ae
 expression_picker_mana.mana_tab_message = 0xe8b8448
 expression_picker_mana.mana_tabs_child = 0xe957289
-fake_nitro_account.perks = 0xccaf210
 fake_nitro_emoji.check = 0xe89b36d
 font_loader.add_fonts = 0xcf7d0e0
 font_loader.alloc = 0x69901c0

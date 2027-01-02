@@ -1792,8 +1792,7 @@ declare const equicord: {
         activeChannelId(): string | null;
         /** Whether a Phoenix window is in the foreground. Always true off Windows for now. */
         windowFocused(): boolean;
-        /** What the account in use may really send. Undefined until known, and always off Windows x86_64. */
-        nitroPerks(): { emojis: boolean; } | undefined;
+        premiumType(): number | undefined;
         relationship(userId: string): Record<string, any> | undefined;
         friends(): Record<string, any>[];
         blocked(): Record<string, any>[];

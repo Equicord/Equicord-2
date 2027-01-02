@@ -666,7 +666,7 @@
 
     const stores = Object.freeze({
         me: () => queryStore("me"),
-        nitroPerks: () => queryStore("nitroPerks"),
+        premiumType: () => queryStore("premiumType"),
         sessionPlatforms: () => queryStore("sessionPlatforms"),
         status: () => queryStore("status") ?? { status: "online", activities: [] },
         user: id => queryStore("user", String(id)),

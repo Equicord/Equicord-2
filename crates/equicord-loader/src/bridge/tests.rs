@@ -12868,6 +12868,45 @@ fn fake_nitro_marks_local_media_and_preserves_unrelated_images() {
 }
 
 #[test]
+fn fake_nitro_uses_the_account_tier_before_gateway_rewrites() {
+    use crate::api::{gateway, state};
+
+    let mut rig = Rig::new();
+    state::reset();
+    let owner = gateway::Owner::new();
+    let rewrite = gateway::before(owner, "READY", |_, data| {
+        gateway::Verdict::Replace(data.replace(r#""premium_type":0"#, r#""premium_type":2"#))
+    });
+    let ready = br#"{"op":0,"t":"READY","d":{"user":{"id":"848339671629299742","premium_type":0}}}"#;
+    gateway::inbound(ready).unwrap().finish();
+    gateway::remove(rewrite);
+    assert_eq!(state::query("me", "", "")["premium_type"], 2);
+    rig.builtin("FakeNitro");
+    let emoji = "<a:spin:123>";
+    assert!(rig.send(emoji).contains("/emojis/123.gif"));
+    state::ingest("USER_UPDATE", r#"{"id":"848339671629299742","premium_type":1}"#);
+    assert_eq!(rig.send(emoji), emoji);
+    state::ingest("USER_UPDATE", r#"{"id":"848339671629299742","username":"thororen"}"#);
+    assert_eq!(rig.send(emoji), emoji);
+    let rewrite = gateway::before(owner, "USER_UPDATE", |_, _| {
+        gateway::Verdict::Replace(r#"{"id":"848339671629299742","premium_type":2}"#.to_owned())
+    });
+    let update = br#"{"op":0,"t":"USER_UPDATE","d":{"id":"848339671629299742","premium_type":0}}"#;
+    gateway::inbound(update).unwrap().finish();
+    gateway::remove(rewrite);
+    assert!(rig.send(emoji).contains("/emojis/123.gif"));
+    state::ingest("READY", r#"{"user":{"id":"848339671629299742","premium_type":2}}"#);
+    assert_eq!(rig.send(emoji), emoji);
+    let key = "plugins.FakeNitro.keepOwnNitro";
+    settings_model::set(key, false);
+    assert!(rig.send(emoji).contains("/emojis/123.gif"));
+    settings_model::remove(key);
+    state::ingest("READY", r#"{"user":{"id":"1","username":"nobody"}}"#);
+    assert!(rig.send(emoji).contains("/emojis/123.gif"));
+    state::reset();
+}
+
+#[test]
 fn fake_nitro_uses_link_animation_and_only_converts_known_gif_attachments() {
     let mut rig = Rig::new();
     rig.builtin("FakeNitro");

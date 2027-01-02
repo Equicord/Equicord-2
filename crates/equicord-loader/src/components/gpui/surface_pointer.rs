@@ -209,6 +209,10 @@ pub(super) unsafe fn mouse_exit(
     if phase != 1 || capture.is_null() || event.is_null() {
         return;
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if unsafe { *capture } == DETACHED {
+        return;
+    }
     // SAFETY: the native mouse-exit listener owns this payload and Window.
     let input = unsafe { layout.read(event, MouseInput::Exit) };
     if unsafe { route_capture(layout, std::iter::empty(), input, MouseInput::Exit, window, app) }
@@ -256,6 +260,10 @@ pub(super) unsafe fn dispatch(
     kind: MouseInput,
 ) {
     if phase != 1 || capture.is_null() || event.is_null() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if unsafe { *capture } == DETACHED {
         return;
     }
     // SAFETY: the callback owns its capture and the dispatcher supplies a live
@@ -374,14 +382,22 @@ pub(super) struct Listeners {
     pub(super) length: usize,
 }
 
-pub(super) unsafe fn append(
+// A zero-filled capture is a valid listener for suppressed ancestors.
+// Retired callbacks must also skip that routing until the host drops them.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) const DETACHED: [usize; 3] = [0, 0, usize::MAX];
+
+pub(super) unsafe fn append<const N: usize>(
     grow: usize,
     interactivity: *mut u8,
     field: usize,
-    capture: [usize; 3],
+    capture: impl Into<Option<[usize; N]>>,
     vtable: &'static super::CallbackVtable,
     allocate: usize,
 ) {
+    if N < 3 || vtable.size != size_of::<[usize; N]>() {
+        return;
+    }
     // SAFETY: the native Div drain verified the vector layout and its
     // callbacks' host allocation rules. The caller owns this live Div.
     let list = unsafe { &mut *interactivity.add(field).cast::<Listeners>() };
@@ -389,10 +405,28 @@ pub(super) unsafe fn append(
     if list.length > list.capacity || (list.length != 0 && list.pointer.is_null()) {
         return;
     }
-    // SAFETY: length and pointer describe entries owned by this vector.
-    if (0..list.length).any(|index| unsafe { (*list.pointer.add(index))[1] == vtable }) {
+    let capture = capture.into();
+    for index in 0..list.length {
+        // SAFETY: length and pointer describe entries owned by this vector.
+        let listener = unsafe { list.pointer.add(index).read() };
+        if listener[1] != vtable {
+            continue;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // Only this loader's static vtable identifies the unique Box
+            // allocated below. Repeated layout can rebind a live Div before
+            // GPUI drains its listeners. Leave order and ownership untouched.
+            let state = listener[0] as *mut [usize; N];
+            if !state.is_null() && state.is_aligned() {
+                let mut detached = [0; N];
+                detached[..3].copy_from_slice(&DETACHED);
+                unsafe { state.write(capture.unwrap_or(detached)) };
+            }
+        }
         return;
     }
+    let Some(capture) = capture else { return };
     if list.length == list.capacity {
         // SAFETY: native growth uses the same two-word elements and takes
         // a pointer to the RawVec at the beginning of this Vec.
@@ -403,9 +437,9 @@ pub(super) unsafe fn append(
         return;
     }
     // SAFETY: use Phoenix's allocator for the capture the native Box owns.
-    let allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut [usize; 3] =
+    let allocate: unsafe extern "C-unwind" fn(usize, usize) -> *mut [usize; N] =
         unsafe { std::mem::transmute(allocate) };
-    let state = unsafe { allocate(size_of::<[usize; 3]>(), align_of::<[usize; 3]>()) };
+    let state = unsafe { allocate(size_of::<[usize; N]>(), align_of::<[usize; N]>()) };
     if !state.is_null() {
         // SAFETY: the host allocated the capture and reserved this slot.
         unsafe {

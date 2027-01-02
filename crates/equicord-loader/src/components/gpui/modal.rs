@@ -1,6 +1,3 @@
-#[path = "status_editor.rs"]
-mod status;
-
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::borrow::Cow;
@@ -20,7 +17,7 @@ use crate::utils::arm64;
 use crate::utils::arm64::{Addressing, Ins};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
-use crate::utils::image::{Callees, Image, Slots, Survivors, choose};
+use crate::utils::image::{Image, Slots, Survivors, choose};
 use crate::utils::ops::{self, Op, Operand};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,7 +110,7 @@ static MODALS: OnceLock<Modals> = OnceLock::new();
 static CONFIRM: OnceLock<Confirm> = OnceLock::new();
 static VIEWS: OnceLock<Views> = OnceLock::new();
 // Mana Button tooltip text (Option<SharedString>) and position (Option<u8>) offsets.
-pub(super) static TOOLTIP: OnceLock<(usize, usize)> = OnceLock::new();
+pub(crate) static TOOLTIP: OnceLock<(usize, usize)> = OnceLock::new();
 // Phoenix's account window scope key fn: {app, entity id} -> (u64, u64) in rax:rdx.
 static SCOPE: OnceLock<usize> = OnceLock::new();
 // The profile card's View Full Profile: the app API slot that opens a user's full
@@ -173,6 +170,8 @@ static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 // built from it on every render. See docs/re/text-input.md.
 struct Inputs {
     lookup: EntityLookup,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    state_new: usize,
     field_new: usize,
     field_value: usize,
     value_at: usize,
@@ -180,9 +179,8 @@ struct Inputs {
     input_new: usize,
     input_child: usize,
 }
-static INPUTS: OnceLock<Inputs> = OnceLock::new();
 static FIELD_FOCUS: OnceLock<usize> = OnceLock::new();
-static INPUT_LABEL: OnceLock<usize> = OnceLock::new();
+static INPUTS: OnceLock<Inputs> = OnceLock::new();
 struct PasswordInput {
     editor_at: usize,
     set_masked: usize,
@@ -190,7 +188,7 @@ struct PasswordInput {
 static PASSWORD_INPUT: OnceLock<PasswordInput> = OnceLock::new();
 
 enum InputKind {
-    Text { label: &'static str },
+    Text,
     Area,
     Password { masked: bool },
 }
@@ -202,8 +200,40 @@ struct Field {
     handle: [u8; 0x20],
     text: String,
     value: Option<String>,
+    reset: bool,
     oversize_reported: bool,
     placeholder: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FieldUpdate {
+    Keep,
+    Edited,
+    Recreate,
+}
+
+impl Field {
+    fn synchronize(&mut self, native: &str, value: &str) -> FieldUpdate {
+        // A newly mounted owner must never receive a pending edit from
+        // the previous one, even if their initial values are identical.
+        if std::mem::take(&mut self.reset) {
+            if native != value {
+                return FieldUpdate::Recreate;
+            }
+            native.clone_into(&mut self.text);
+            self.value = Some(value.to_owned());
+            return FieldUpdate::Keep;
+        }
+        if native != self.text {
+            native.clone_into(&mut self.text);
+            self.value = None;
+            return FieldUpdate::Edited;
+        }
+        if self.value.get_or_insert_with(|| value.to_owned()).as_str() != value {
+            return FieldUpdate::Recreate;
+        }
+        FieldUpdate::Keep
+    }
 }
 static FIELDS: Mutex<BTreeMap<&'static str, Field>> = Mutex::new(BTreeMap::new());
 
@@ -223,6 +253,7 @@ pub fn remember_text_input(id: &'static str) {
             handle: [0; 0x20],
             text: String::new(),
             value: None,
+            reset: false,
             oversize_reported: false,
             placeholder: "",
         },
@@ -2038,7 +2069,7 @@ fn prepare_tooltip(image: &Image) -> Result<(usize, usize), String> {
     }
 }
 
-fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
+pub(crate) fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
     if let Ok(picker) = anchor(image, b"8080") {
         // The platform picker creates a FieldState, sets its value and drops its weak handle.
         let start = image.function_start(picker).ok_or("platform picker missing")?;
@@ -2096,6 +2127,72 @@ fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
             fields.len()
         )),
     }
+}
+
+fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
+    let release = image
+        .function_start(anchor(image, b"focus handle missing")?)
+        .ok_or("focus handle release missing")?;
+    let entities = Value::Offset {
+        from: Holder::Loaded {
+            from: flow::Root::Argument(2),
+            offset: 0,
+        },
+        offset: lookup.entities as i64,
+    };
+    let key = |offset| Value::Loaded {
+        from: Holder::Argument(0),
+        offset: offset as i64,
+        size: 4,
+    };
+    let app = Value::Loaded {
+        from: Holder::Argument(2),
+        offset: 0,
+        size: 8,
+    };
+    let mut matches =
+        crate::patches::locate::functions_referencing(image, b"mana_gpui::components::rich_text::state::RichTextState")
+            .into_iter()
+            .filter(|&start| {
+                let Some((_, end)) = image.function_bounds(start) else {
+                    return false;
+                };
+                if end - start > 0x400 {
+                    return false;
+                }
+                let mut read = false;
+                let mut handle = None;
+                flow::walk(image, start, end, |ins, state| {
+                    let target = match ins.op {
+                        Op::Call(ops::Target::Direct(at)) => Some(at),
+                        Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+                        _ => None,
+                    };
+                    let Some(target) = target else {
+                        return ControlFlow::Continue(());
+                    };
+                    if target == lookup.function {
+                        read = state.argument(0) == entities
+                            && state.argument(1) == key(editor)
+                            && state.argument(2) == key(editor + 4);
+                    } else if read
+                        && state.argument(0) == Value::Argument(1)
+                        && matches!(state.argument(1), Value::Stack(_))
+                        && state.argument(2) == app
+                    {
+                        handle = Some(state.argument(1));
+                    } else if target == release && handle == Some(state.argument(0)) {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_some()
+            });
+    let (Some(focus), None) = (matches.next(), matches.next()) else {
+        return Err("field focus is not unique".into());
+    };
+    arguments::forwards(image, focus, 3).map_err(|err| err.describe("field focus"))?;
+    Ok(focus)
 }
 
 fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String> {
@@ -2237,6 +2334,8 @@ fn prepare_inputs(image: &Image, lookup: EntityLookup) -> Result<Inputs, String>
         return Err("text input layout changed".to_owned());
     }
     Ok(Inputs {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        state_new,
         lookup,
         field_new,
         field_value,
@@ -2304,117 +2403,6 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
         true => Ok(setter),
         false => Err("FieldState placeholder setter not found".to_owned()),
     }
-}
-
-fn text_input_label(image: &Image, new: usize, child: usize) -> Result<usize, String> {
-    let site = anchor(image, b"ti-helper")?;
-    let (start, end) = image.function_bounds(site).ok_or("text input story missing")?;
-    let first = usize::from(!image.arm64);
-    let mut previous = None;
-    let mut labels = Vec::new();
-    flow::walk::<()>(image, start, end, |ins, state| {
-        let target = match ins.op {
-            Op::Call(ops::Target::Direct(at)) => Some(at),
-            Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
-            Op::Call(_) => None,
-            _ => return ControlFlow::Continue(()),
-        };
-        if ins.at > site
-            && previous == Some(new)
-            && let Some(setter) = target
-            && matches!(state.argument(first), Value::Stack(_))
-            && let Value::Address(text) = state.argument(first + 1)
-            && let Value::Constant(len) = state.argument(first + 2)
-            && let Some(label @ (b"Example Label" | b"Read Only" | b"Character count")) = image.read(text, len as usize)
-        {
-            labels.push((label, setter));
-        }
-        previous = target;
-        ControlFlow::Continue(())
-    });
-    let [
-        (b"Example Label", setter),
-        (b"Read Only", second),
-        (b"Character count", third),
-    ] = labels[..]
-    else {
-        return Err("text input labels missing".into());
-    };
-    if setter != second || setter != third {
-        return Err("text input label setters disagree".into());
-    }
-    let (_, end) = image.function_bounds(setter).ok_or("text input label setter missing")?;
-    if output_size(image, setter, end - setter) != Some(text_input_size(image, child)?) {
-        return Err("text input label size differs".into());
-    }
-    arguments::forwards(image, setter, first + 3).map_err(|err| err.describe("text input label"))?;
-    Ok(setter)
-}
-
-fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
-    let release = image
-        .function_start(anchor(image, b"focus handle missing")?)
-        .ok_or("focus handle release missing")?;
-    let entities = Value::Offset {
-        from: Holder::Loaded {
-            from: flow::Root::Argument(2),
-            offset: 0,
-        },
-        offset: lookup.entities as i64,
-    };
-    let key = |offset| Value::Loaded {
-        from: Holder::Argument(0),
-        offset: offset as i64,
-        size: 4,
-    };
-    let app = Value::Loaded {
-        from: Holder::Argument(2),
-        offset: 0,
-        size: 8,
-    };
-    let mut matches =
-        crate::patches::locate::functions_referencing(image, b"mana_gpui::components::rich_text::state::RichTextState")
-            .into_iter()
-            .filter(|&start| {
-                let Some((_, end)) = image.function_bounds(start) else {
-                    return false;
-                };
-                if end - start > 0x400 {
-                    return false;
-                }
-                let mut read = false;
-                let mut handle = None;
-                flow::walk(image, start, end, |ins, state| {
-                    let target = match ins.op {
-                        Op::Call(ops::Target::Direct(at)) => Some(at),
-                        Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
-                        _ => None,
-                    };
-                    let Some(target) = target else {
-                        return ControlFlow::Continue(());
-                    };
-                    if target == lookup.function {
-                        read = state.argument(0) == entities
-                            && state.argument(1) == key(editor)
-                            && state.argument(2) == key(editor + 4);
-                    } else if read
-                        && state.argument(0) == Value::Argument(1)
-                        && matches!(state.argument(1), Value::Stack(_))
-                        && state.argument(2) == app
-                    {
-                        handle = Some(state.argument(1));
-                    } else if target == release && handle == Some(state.argument(0)) {
-                        return ControlFlow::Break(());
-                    }
-                    ControlFlow::Continue(())
-                })
-                .is_some()
-            });
-    let (Some(focus), None) = (matches.next(), matches.next()) else {
-        return Err("field focus is not unique".into());
-    };
-    arguments::forwards(image, focus, 3).map_err(|err| err.describe("field focus"))?;
-    Ok(focus)
 }
 
 fn prepare_password_input(image: &Image, inputs: &Inputs) -> Result<PasswordInput, String> {
@@ -2590,55 +2578,13 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
         found.extend(pending);
         found
     };
-    // Fast early-breaking version of `calls().find_map(passed[2] as copy size)` with no callee lookup or Vec alloc.
     let copy_size = |function: usize| {
-        let (mut pending, mut next) = (None, function);
-        let found = flow::walk_outlined(
-            image,
-            flow::Returns::InRegister,
-            function,
-            function + 0x200,
-            |insn, state| {
-                let outer = insn.at == next;
-                if let Some(size) = pending.take()
-                    && outer
-                {
-                    return ControlFlow::Break(size);
-                }
-                if outer {
-                    next = insn.next();
-                }
-                match insn.op {
-                    Op::Call(_) if outer => {
-                        if let Value::Constant(size) = state.argument(2)
-                            && size > 0
-                            && size < 0x10000
-                        {
-                            pending = Some(size as usize);
-                        }
-                    }
-                    Op::Call(ops::Target::Direct(_)) => {
-                        if let Value::Constant(size) = state.argument(2)
-                            && size > 0
-                            && size < 0x10000
-                        {
-                            return ControlFlow::Break(size as usize);
-                        }
-                    }
-                    Op::Copy { count, size, .. } => {
-                        if let Value::Constant(count) = state.value(count) {
-                            let bytes = count.saturating_mul(u64::from(size));
-                            if bytes > 0 && bytes < 0x10000 {
-                                return ControlFlow::Break(bytes as usize);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                ControlFlow::Continue(())
-            },
-        );
-        found.or(pending)
+        calls(function, function + 0x200)
+            .into_iter()
+            .find_map(|(_, _, passed)| match passed[2] {
+                Value::Constant(size) if size > 0 && size < 0x10000 => Some(size as usize),
+                _ => None,
+            })
     };
 
     // Modal into AnyElement first copies the Modal into the element, then names its type.
@@ -2685,30 +2631,20 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
         .into_iter()
         .filter(|&at| image.read(at + b"mana-modal".len(), 1) != Some(b"-"))
         .collect();
-    let is_modal_new = |callee: usize| {
-        let body = ops::code(image, callee, callee + 0x300);
-        let Some(ret) = body.iter().position(|insn| matches!(insn.op, Op::Return)) else {
-            return false;
-        };
-        !body[..ret].iter().any(|insn| matches!(insn.op, Op::Call(_)))
-            && flow::references(image, callee, body[ret].at)
-                .iter()
-                .any(|(_, to)| ids.contains(to))
-    };
-    // Narrow to callees that directly reference `"mana-modal"` first; fall back to scanning all callees if none match.
-    let mut news: Vec<usize> = ids
+    let mut news: Vec<usize> = any_callees
         .iter()
-        .flat_map(|&id| image.lea_refs(id))
-        .filter_map(|site| image.function_start(site))
-        .filter(|func| any_callees.binary_search(func).is_ok() && is_modal_new(*func))
+        .copied()
+        .filter(|&callee| {
+            let body = ops::code(image, callee, callee + 0x300);
+            let Some(ret) = body.iter().position(|insn| matches!(insn.op, Op::Return)) else {
+                return false;
+            };
+            !body[..ret].iter().any(|insn| matches!(insn.op, Op::Call(_)))
+                && flow::references(image, callee, body[ret].at)
+                    .iter()
+                    .any(|(_, to)| ids.contains(to))
+        })
         .collect();
-    if news.is_empty() {
-        news = any_callees
-            .iter()
-            .copied()
-            .filter(|&callee| is_modal_new(callee))
-            .collect();
-    }
     news.sort_unstable();
     news.dedup();
     let [modal_new] = news[..] else {
@@ -2802,126 +2738,16 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
             ControlFlow::Continue(())
         })
     };
-    // Fast zero-alloc check for an arm64 outlined run ending in a direct tail jump.
-    let outlined_tail = |mut at: usize| -> Option<usize> {
-        let mut followed = false;
-        for _ in 0..2 {
-            let bytes = image.read(at, 4 * 16)?;
-            let mut next = None;
-            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                let w = u32::from_le_bytes(*chunk);
-                let pc = at + i * 4;
-                if w & 0xFC00_0000 == 0x1400_0000 {
-                    let imm = (((w as i32) << 6) >> 6) as isize * 4;
-                    next = Some(pc.wrapping_add(imm as usize));
-                    break;
-                }
-                if w & 0xFC00_0000 == 0x9400_0000
-                    || w & 0xFF00_0010 == 0x5400_0000
-                    || w & 0x7E00_0000 == 0x3400_0000
-                    || w & 0x7E00_0000 == 0x3600_0000
-                    || w & 0xFE00_0000 == 0xD600_0000
-                    || w & 0xFFE0_001F == 0xD420_0000
-                    || w & 0xFFFF_0000 == 0x0000_0000
-                {
-                    return followed.then_some(at);
-                }
-            }
-            if let Some(dest) = next {
-                at = dest;
-                followed = true;
-            } else {
-                break;
-            }
-        }
-        followed.then_some(at)
-    };
     let mut fields = Vec::new();
     let mut closes = Vec::new();
-    let check_setter = |setter: usize| -> Option<(usize, Option<usize>)> {
-        if copy_size(setter) != Some(modal_size) {
-            return None;
-        }
-        let (field, vtable) = on_close_pair(setter)?;
-        let slot = close_fn(vtable)
-            .and_then(|close| returned_slot(close, close + 0x200, 1))
-            .map(|(_, slot)| slot);
-        Some((field, slot))
-    };
-    // Pre-filter setters by the close vtable address (directly or inside a short outlined helper)
-    // before running full `copy_size` / `on_close_pair`.
-    let arm64_direct_calls = Callees {
-        arm64: crate::utils::image::Arm64Rule {
-            jumps: crate::utils::image::Arm64Jumps::Skipped,
-            ..Callees::DIRECT.arm64
-        },
-        ..Callees::DIRECT
-    };
-    let outlined_has_adrp = |at: usize| -> bool {
-        let len = (at.saturating_add(4 * 16))
-            .min(image.base.saturating_add(image.size))
-            .saturating_sub(at);
-        let Some(bytes) = image.read(at, len) else {
-            return false;
-        };
-        let mut saw_adr = false;
-        for chunk in bytes.as_chunks::<4>().0 {
-            let w = u32::from_le_bytes(*chunk);
-            if w & 0x1F00_0000 == 0x1000_0000 {
-                saw_adr = true;
-            } else if w & 0xFC00_0000 == 0x1400_0000
-                || w & 0xFFFF_FC1F == 0xD65F_0000
-                || w == 0xD65F_0BFF
-                || w == 0xD65F_0FFF
-            {
-                return saw_adr;
-            } else if w & 0xFC00_0000 == 0x9400_0000
-                || w & 0xFF00_0010 == 0x5400_0000
-                || w & 0x7E00_0000 == 0x3400_0000
-                || w & 0x7E00_0000 == 0x3600_0000
-                || w & 0xFE00_0000 == 0xD600_0000
-                || w & 0xFFE0_001F == 0xD420_0000
-                || w & 0xFFFF_0000 == 0x0000_0000
-            {
-                return false;
-            }
-        }
-        false
-    };
-    let has_close_vtable = |setter: usize| -> bool {
-        if flow::addresses(image, setter, setter + 0x200)
-            .into_iter()
-            .any(|(_, vt)| close_fn(vt).is_some())
-        {
-            return true;
-        }
-        if !image.arm64 {
-            return false;
-        }
-        // Only inspect short outlined BL targets that actually contain an adr/adrp instruction.
-        image
-            .branches(setter, setter + 0x200, arm64_direct_calls)
-            .into_iter()
-            .any(|(_, target)| {
-                outlined_has_adrp(target)
-                    && flow::addresses(image, target, (target + 4 * 16).min(image.base + image.size))
-                        .into_iter()
-                        .any(|(_, vt)| close_fn(vt).is_some())
-            })
-    };
     for &setter in &callees {
-        if has_close_vtable(setter)
-            && let Some((field, slot)) = check_setter(setter)
-        {
-            fields.push(field);
-            closes.extend(slot);
+        if copy_size(setter) != Some(modal_size) {
+            continue;
         }
-    }
-    if fields.is_empty() {
-        for &setter in &callees {
-            if let Some((field, slot)) = check_setter(setter) {
-                fields.push(field);
-                closes.extend(slot);
+        if let Some((field, vtable)) = on_close_pair(setter) {
+            fields.push(field);
+            if let Some((_, slot)) = close_fn(vtable).and_then(|close| returned_slot(close, close + 0x200, 1)) {
+                closes.push(slot);
             }
         }
     }
@@ -2934,39 +2760,22 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
         api_callers.dedup();
         // The close helper upgrades the Workspace lease, checks it and the app API table, then calls the slot with
         // only the lease and cx.
-        let check_helper = |helper: usize, prefilter: bool| -> Option<usize> {
+        for &helper in &api_callers {
             let end = helper + 0x140;
-            if prefilter {
-                // Pre-filter before full flow::walk_outlined: helper must call another api_caller before calling api.
-                let mut saw_caller = false;
-                let mut candidate = false;
-                for (_, target) in image.branches(helper, end, Callees::DIRECT_AND_SLOT_CALLS) {
-                    let tail = if image.arm64 { outlined_tail(target) } else { None };
-                    let is_api = target == api || tail == Some(api);
-                    if is_api && saw_caller {
-                        candidate = true;
-                        break;
-                    }
-                    if api_callers.binary_search(&target).is_ok()
-                        || tail.is_some_and(|t| api_callers.binary_search(&t).is_ok())
-                    {
-                        saw_caller = true;
-                    }
-                }
-                if !candidate {
-                    return None;
-                }
-            }
             let made = calls(helper, end);
-            let getter = made.iter().position(|&(_, callee, _)| callee == Some(api))?;
+            let Some(getter) = made.iter().position(|&(_, callee, _)| callee == Some(api)) else {
+                continue;
+            };
             if !made[..getter]
                 .iter()
-                .any(|&(_, callee, _)| callee.is_some_and(|inner| api_callers.binary_search(&inner).is_ok()))
+                .any(|&(_, callee, _)| callee.is_some_and(|inner| api_callers.contains(&inner)))
             {
-                return None;
+                continue;
             }
             let after = made[getter].0;
-            let (load, slot) = returned_slot(after, end, 0x100)?;
+            let Some((load, slot)) = returned_slot(after, end, 0x100) else {
+                continue;
+            };
             let (mut tests, mut checked, mut found) = (0, after, None);
             flow::walk(image, helper, end, |insn, state| {
                 if insn.at <= after {
@@ -2991,7 +2800,9 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
                 }
                 ControlFlow::Continue(())
             });
-            let (call, through, cx) = found?;
+            let Some((call, through, cx)) = found else {
+                continue;
+            };
             let writes = ops::code(image, checked, call)
                 .iter()
                 .skip(1)
@@ -3002,19 +2813,8 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
                 offset: slot as i64,
                 size: 8,
             });
-            (tests == 3 && slot_called && cx == Value::Argument(1) && writes & (args[2].bit() | args[3].bit()) == 0)
-                .then_some(slot)
-        };
-        for &helper in &api_callers {
-            if let Some(slot) = check_helper(helper, true) {
+            if tests == 3 && slot_called && cx == Value::Argument(1) && writes & (args[2].bit() | args[3].bit()) == 0 {
                 closes.push(slot);
-            }
-        }
-        if closes.is_empty() {
-            for &helper in &api_callers {
-                if let Some(slot) = check_helper(helper, false) {
-                    closes.push(slot);
-                }
             }
         }
     }
@@ -3027,50 +2827,6 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
     closes.dedup();
     let [close] = closes[..] else {
         return Err(format!("close slot not unique ({} matches)", closes.len()));
-    };
-
-    let targets_into_any = |target: usize| -> bool {
-        target == into_any
-            || ops::code(image, target, target + 0x10)
-                .first()
-                .is_some_and(|insn| match insn.op {
-                    Op::Jump(ops::Target::Direct(to)) => to == into_any,
-                    Op::Jump(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode) == Some(into_any),
-                    _ => false,
-                })
-    };
-    let may_call_into_any_first = |callee: usize| -> bool {
-        let calls_in_window = image.branches(
-            callee,
-            callee + 0x140,
-            Callees {
-                reach: crate::utils::image::Reach::FirstReturn,
-                arm64: crate::utils::image::Arm64Rule {
-                    jumps: crate::utils::image::Arm64Jumps::Skipped,
-                    ..Callees::CALLS.arm64
-                },
-                ..Callees::CALLS
-            },
-        );
-        // Check each call before return (on arm64 an earlier BL may be an outlined prologue snippet).
-        calls_in_window.into_iter().any(|(site, target)| {
-            if targets_into_any(target) {
-                return true;
-            }
-            if image.arm64 {
-                if let Some(real) = unwrap_arm64_call(image, site, target)
-                    && targets_into_any(real)
-                {
-                    return true;
-                }
-                if let Some(tail) = outlined_tail(target)
-                    && targets_into_any(tail)
-                {
-                    return true;
-                }
-            }
-            false
-        })
     };
 
     // Modal::child converts the child into an AnyElement and pushes it onto the children: through a call that
@@ -3128,16 +2884,8 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
     let mut children: Vec<(usize, usize)> = callees
         .iter()
         .copied()
-        .filter(|&callee| may_call_into_any_first(callee))
         .filter_map(|callee| is_modal_child(callee).map(|off| (callee, off)))
         .collect();
-    if children.is_empty() {
-        children = callees
-            .iter()
-            .copied()
-            .filter_map(|callee| is_modal_child(callee).map(|off| (callee, off)))
-            .collect();
-    }
     children.sort_unstable();
     children.dedup();
     let min_off = children
@@ -3349,61 +3097,6 @@ fn code(image: &Image, start: usize, len: usize) -> Result<Vec<Instruction>, Str
 }
 
 fn modals(image: &Image, settings_section: usize) -> Result<Modals, String> {
-    image.cached_locate(
-        "gpui::modals",
-        |m: &Modals, w| {
-            w.proof_code(settings_section);
-            w.code(m.settings);
-            match &m.entity {
-                Ok(e) => {
-                    w.usize(1);
-                    w.code(e.read);
-                    w.usize(e.workspace);
-                    w.code(e.lookup.function);
-                    w.usize(e.lookup.entities);
-                }
-                Err(err) => {
-                    w.usize(0);
-                    w.str(err);
-                }
-            }
-            w.code(m.update);
-            w.code(m.api);
-            w.code(m.confirm);
-            w.code(m.builder);
-            w.code(m.wrapper);
-            w.code(m.body);
-        },
-        |r| {
-            let settings = r.code()?;
-            let entity = match r.usize()? {
-                1 => Ok(EntityRead {
-                    read: r.code()?,
-                    workspace: r.usize()?,
-                    lookup: EntityLookup {
-                        function: r.code()?,
-                        entities: r.usize()?,
-                    },
-                }),
-                0 => Err(r.str()?),
-                _ => return None,
-            };
-            Some(Modals {
-                settings,
-                entity,
-                update: r.code()?,
-                api: r.code()?,
-                confirm: r.code()?,
-                builder: r.code()?,
-                wrapper: r.code()?,
-                body: r.code()?,
-            })
-        },
-        || modals_uncached(image, settings_section),
-    )
-}
-
-fn modals_uncached(image: &Image, settings_section: usize) -> Result<Modals, String> {
     let abi = arguments::abi(image).map_err(|refusal| refusal.describe("settings section"))?;
     let output = flow::output_register(abi);
     let resolved = |insn: &ops::Insn| {
@@ -4061,12 +3754,6 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         return Ok(());
     }
     let inputs = prepare_inputs(image, lookup)?;
-    match text_input_label(image, inputs.input_new, inputs.input_child) {
-        Ok(label) => {
-            let _ = INPUT_LABEL.set(label);
-        }
-        Err(err) => crate::log(&format!("settings: input labels unavailable: {err}")),
-    }
     match prepare_placeholder(image, &inputs) {
         Ok(placeholder) => {
             let _ = PLACEHOLDER.set(placeholder);
@@ -4108,14 +3795,10 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
     }
     INPUTS
         .set(inputs)
-        .map_err(|_| "text inputs already prepared".to_owned())?;
-    if let Err(error) = status::install(image, lookup) {
-        crate::log(&format!("StatusPresets: {error}"));
-    }
-    Ok(())
+        .map_err(|_| "text inputs already prepared".to_owned())
 }
 
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn prepare_picker_inputs(image: &Image) -> Result<(), String> {
     if INPUTS.get().is_some() {
         return Ok(());
@@ -4173,6 +3856,10 @@ pub fn prepare_modals(image: &Image, settings_section: usize) -> Result<(), Stri
     {
         Ok(views) => {
             let _ = VIEWS.set(views);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(basics) = BASICS.get() {
+                super::selectable::prepare(image, basics.into_any);
+            }
         }
         Err(err) => crate::log(&format!("settings: view modals unavailable: {err}")),
     }
@@ -4261,6 +3948,40 @@ unsafe fn set_field_placeholder(inputs: &Inputs, state: *mut u8, placeholder: &'
     }
 }
 
+// SAFETY: state must be a newly constructed FieldState, before the
+// deferred editor initialization consumes its initial value.
+unsafe fn set_initial_value(inputs: &Inputs, state: *mut u8, value: &str) {
+    // SAFETY: the setter copies value and moves the field into the checked buffer.
+    unsafe {
+        let mut moved = InputBuffer([0; 0x400]);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(inputs.field_value);
+            set(moved.0.as_mut_ptr(), state, value.as_ptr(), value.len());
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            inputs.field_value,
+            moved.0.as_mut_ptr(),
+            [state as usize, value.as_ptr() as usize, value.len(), 0, 0, 0, 0, 0],
+        );
+        std::ptr::copy_nonoverlapping(moved.0.as_ptr(), state, inputs.field_size);
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn field_constructor() -> Option<usize> {
+    Some(INPUTS.get()?.state_new)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn seed_new_field(state: *mut u8, value: &str) {
+    if let Some(inputs) = INPUTS.get() {
+        // SAFETY: the caller intercepted this constructor before insertion.
+        unsafe { set_initial_value(inputs, state, value) };
+    }
+}
+
 fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeholder: &'static str) -> Option<Field> {
     // SAFETY: the native FieldState is created with the current App and Window and the located setters consume its
     // verified buffer. The value setter copies the value, the placeholder setter keeps a pointer, so it is 'static.
@@ -4279,19 +4000,7 @@ fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeho
         if state.is_null() {
             return None;
         }
-        let mut moved = InputBuffer([0; 0x400]);
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let set: extern "C" fn(*mut u8, *mut u8, *const u8, usize) = transmute(inputs.field_value);
-            set(moved.0.as_mut_ptr(), state, value.as_ptr(), value.len());
-        }
-        #[cfg(target_arch = "aarch64")]
-        arm64::call_sret(
-            inputs.field_value,
-            moved.0.as_mut_ptr(),
-            [state as usize, value.as_ptr() as usize, value.len(), 0, 0, 0, 0, 0],
-        );
-        std::ptr::copy_nonoverlapping(moved.0.as_ptr(), state, inputs.field_size);
+        set_initial_value(inputs, state, value);
         if !placeholder.is_empty() {
             set_field_placeholder(inputs, state, placeholder);
         }
@@ -4299,6 +4008,7 @@ fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeho
             handle,
             text: value.to_owned(),
             value: Some(value.to_owned()),
+            reset: false,
             oversize_reported: false,
             placeholder,
         })
@@ -4306,6 +4016,16 @@ fn create_field(inputs: &Inputs, app: usize, window: usize, value: &str, placeho
 }
 
 impl Gpui {
+    /// # Safety
+    /// The target must borrow this single argument and return a pair in RAX and RDX.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) unsafe fn call_pair(target: usize, arg: *const c_void) -> [u64; 2] {
+        let mut pair = [0; 2];
+        // SAFETY: the thunk forwards the pointer unchanged and saves both return registers.
+        unsafe { eq_call_pair(arg.cast(), target, &mut pair) };
+        pair
+    }
+
     // Phoenix's own avatar for a user it has cached, at a Mana size index (1 = 20px).
     // Only inside our modal's render, which provides the app.
     pub fn native_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
@@ -4477,6 +4197,13 @@ impl Gpui {
             .map(|input| (input, false))
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn reset_text_input(&self, id: &'static str) {
+        if let Some(field) = FIELDS.lock().unwrap_or_else(|err| err.into_inner()).get_mut(id) {
+            field.reset = true;
+        }
+    }
+
     pub(crate) fn focus_text_input(&self, id: &str) {
         let (Some(inputs), Some(&focus)) = (INPUTS.get(), FIELD_FOCUS.get()) else {
             return;
@@ -4518,19 +4245,7 @@ impl Gpui {
         placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
-        self.labeled_text_input(parent, id, value, placeholder, "", edited)
-    }
-
-    pub(crate) fn labeled_text_input(
-        &self,
-        parent: impl FnOnce() -> Div,
-        id: &'static str,
-        value: &str,
-        placeholder: &'static str,
-        label: &'static str,
-        edited: fn(&'static str, &str),
-    ) -> Option<Div> {
-        self.field_input(parent, id, value, placeholder, edited, InputKind::Text { label })
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Text)
     }
 
     pub fn password_input(
@@ -4568,11 +4283,11 @@ impl Gpui {
         let inputs = INPUTS.get()?;
         let password = match kind {
             InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
-            InputKind::Text { .. } | InputKind::Area => None,
+            InputKind::Text | InputKind::Area => None,
         };
         let [element_new, element_add] = match kind {
             InputKind::Area => *AREAS.get()?,
-            InputKind::Text { .. } | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
+            InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
@@ -4618,13 +4333,13 @@ impl Gpui {
                     field.placeholder = placeholder;
                     set_field_placeholder(inputs, state, placeholder);
                 }
-                if text != field.text {
-                    field.text = text.clone();
-                    field.value = None;
-                    changed = Some(text);
-                } else if field.value.get_or_insert_with(|| value.to_owned()).as_str() != value {
-                    // Changed elsewhere, like Reset. The editor only takes a value when created.
-                    fields.remove(id);
+                match field.synchronize(&text, value) {
+                    FieldUpdate::Keep => {}
+                    FieldUpdate::Edited => changed = Some(text),
+                    FieldUpdate::Recreate => {
+                        // The editor only takes a value when created.
+                        fields.remove(id);
+                    }
                 }
             }
             if !fields.contains_key(id) {
@@ -4657,47 +4372,6 @@ impl Gpui {
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
-            }
-            #[cfg(target_arch = "aarch64")]
-            arm64::call_sret(
-                element_new,
-                input.0.as_mut_ptr(),
-                [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
-            );
-            if let InputKind::Text { label } = kind
-                && !label.is_empty()
-                && let Some(&setter) = INPUT_LABEL.get()
-            {
-                let mut labeled = InputBuffer([0; 0x400]);
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    let set: extern "C-unwind" fn(*mut u8, *mut u8, *const u8, usize) = transmute(setter);
-                    set(
-                        labeled.0.as_mut_ptr(),
-                        input.0.as_mut_ptr(),
-                        label.as_ptr(),
-                        label.len(),
-                    );
-                }
-                #[cfg(target_arch = "aarch64")]
-                arm64::call_sret(
-                    setter,
-                    labeled.0.as_mut_ptr(),
-                    [
-                        input.0.as_mut_ptr() as usize,
-                        label.as_ptr() as usize,
-                        label.len(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                );
-                input = labeled;
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(element_add);
@@ -4710,6 +4384,11 @@ impl Gpui {
             }
             #[cfg(target_arch = "aarch64")]
             {
+                arm64::call_sret(
+                    element_new,
+                    input.0.as_mut_ptr(),
+                    [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
+                );
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     arm64::call_sret(
@@ -4765,20 +4444,73 @@ impl Gpui {
 
     // Shows the user's name as a tooltip and opens their profile on click.
     pub fn profile_button(&self, parent: impl FnOnce() -> Div, id: &'static str, text: &str, user: u64) -> Option<Div> {
-        Self::tooltip_fields()?;
-        let (action, callback) = profile_action(user);
-        Some(self.any_button_with(
-            parent(),
-            id,
-            "\u{2003}",
-            3,
-            1,
-            false,
-            None,
-            false,
-            Some(text),
-            Some((action, callback)),
-        ))
+        let &(tooltip, position) = TOOLTIP.get()?;
+        let controls = CONTROLS.get().unwrap();
+        let builders = &controls.builders;
+        if tooltip + size_of::<SharedString>() > builders.button_size || position >= builders.button_size {
+            return None;
+        }
+        let mut button = Button([0; 0x400]);
+        let mut out = Div([0; 0x88]);
+        let label = SharedString::new("\u{2003}");
+        // SAFETY: prepared builders consume native button and div buffers. On a fresh
+        // button both tooltip fields are None, so writing them drops nothing. The tooltip
+        // text field is an owned Option<SharedString> the button drops, so it takes ours.
+        unsafe {
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
+                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &label);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                builders.button_new,
+                button.0.as_mut_ptr(),
+                [
+                    id.as_ptr() as usize,
+                    id.len(),
+                    &label as *const SharedString as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            button
+                .0
+                .as_mut_ptr()
+                .add(tooltip)
+                .cast::<SharedString>()
+                .write_unaligned(SharedString::owned(text));
+            button.0[position] = 0;
+            button.0[builders.button_variant] = 3;
+            button.0[controls.button_scale] = 1;
+            let (action, callback) = profile_action(user);
+            self.callback(button.0.as_mut_ptr().add(builders.button_click), action, callback);
+            let mut parent = parent();
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
+                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                BASICS.get().unwrap().div_child_button,
+                out.0.as_mut_ptr(),
+                [
+                    parent.0.as_mut_ptr() as usize,
+                    button.0.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+        }
+        Some(out)
     }
 
     // Opens Phoenix's modal with content(name) as its body.
@@ -4875,8 +4607,9 @@ impl Gpui {
             false,
             icon,
             disabled,
-            None,
-            Some((action, &ASK_CALLBACK)),
+            false,
+            action,
+            &ASK_CALLBACK,
         ))
     }
 
@@ -4955,11 +4688,34 @@ mod tests {
     use crate::utils::pins::{Offset, Pins, Size};
 
     #[test]
+    fn picker_input_reset_discards_pending_edits_and_preserves_live_typing() {
+        let mut field = Field {
+            handle: [0; 0x20],
+            text: String::new(),
+            value: Some(String::new()),
+            reset: true,
+            oversize_reported: false,
+            placeholder: "",
+        };
+        assert_eq!(field.synchronize("old", ""), FieldUpdate::Recreate);
+        field.reset = true;
+        assert_eq!(field.synchronize("", ""), FieldUpdate::Keep);
+        assert_eq!(field.synchronize("c", ""), FieldUpdate::Edited);
+        assert_eq!(field.synchronize("ca", "c"), FieldUpdate::Edited);
+        assert_eq!(field.synchronize("ca", "ca"), FieldUpdate::Keep);
+        assert_eq!(field.synchronize("ca", ""), FieldUpdate::Recreate);
+        field.reset = true;
+        assert_eq!(field.synchronize("", ""), FieldUpdate::Keep);
+        assert_eq!(field.synchronize("d", ""), FieldUpdate::Edited);
+    }
+
+    #[test]
     fn forgetting_modal_inputs_keeps_the_others() {
         let field = || Field {
             handle: [0; 0x20],
             text: String::new(),
             value: None,
+            reset: false,
             oversize_reported: false,
             placeholder: "",
         };
@@ -5042,35 +4798,6 @@ mod tests {
         pins.address("profile.drop", profile_drop(&p).unwrap());
 
         let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
-        let basics = super::super::locate::basics(&image).unwrap();
-        let editor = status::locate(&image, entity.lookup, basics.div_child)
-            .unwrap_or_else(|refusal| refused("status editor", refusal));
-        assert!(
-            status::locate(
-                &image,
-                EntityLookup {
-                    entities: entity.lookup.entities + 8,
-                    ..entity.lookup
-                },
-                basics.div_child
-            )
-            .is_err()
-        );
-        assert!(status::locate(&image, entity.lookup, basics.div_child_text).is_err());
-        pins.address("status.render", editor.render);
-        pins.address("status.caller", editor.caller);
-        pins.address("status.body", editor.body);
-        pins.address("status.save", editor.save);
-        pins.pin("status.field_offset", Offset(editor.field));
-        pins.pin("status.timer_offset", Offset(editor.timer));
-        let editor_at = i.value_at + size_of::<SharedString>();
-        pins.address(
-            "inputs.label",
-            text_input_label(&image, i.input_new, i.input_child).unwrap(),
-        );
-        assert!(text_input_label(&image, i.field_new, i.input_child).is_err());
-        pins.address("inputs.focus", field_focus(&image, i.lookup, editor_at).unwrap());
-        assert!(field_focus(&image, i.lookup, editor_at + 8).is_err());
         pins.address("inputs.lookup", i.lookup.function);
         pins.address("inputs.field_new", i.field_new);
         pins.address("inputs.field_value", i.field_value);

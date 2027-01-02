@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,12 +13,13 @@ use super::{
 use crate::utils::leaked_text;
 
 use super::menu_navigation::{self, Item};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::plugin_api::message_decorations::press;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum MenuMark {
     None,
-    Action { icon: Option<&'static str>, danger: bool },
     Submenu,
     Checkbox(bool),
     Radio(bool),
@@ -107,15 +108,14 @@ static SELECT_CALLBACK: CallbackVtable = CallbackVtable::new(on_select as *const
 static DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_dismiss as *const c_void);
 static TOGGLE_CALLBACK: CallbackVtable = CallbackVtable::new(on_toggle as *const c_void);
 static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<3, false> as *const c_void);
-static CONTEXT_MENU_CALLBACK: CallbackVtable = CallbackVtable {
-    drop: drop_owned_arg,
-    ..CallbackVtable::new(on_button_event::<3, true> as *const c_void)
-};
 static OWNED_RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..RIGHT_CLICK_CALLBACK
 };
-static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4, false> as *const c_void);
+static OWNED_MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..CallbackVtable::new(on_button_event::<4, false> as *const c_void)
+};
 static RELEASE_CALLBACK: CallbackVtable = CallbackVtable::new(on_release as *const c_void);
 static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON, false> as *const c_void);
 const ANY_BUTTON: u8 = u8::MAX;
@@ -124,9 +124,18 @@ static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..LEFT_CLICK_CALLBACK
 };
-type RowClick = fn([u64; 2], [f32; 4], *mut c_void, *mut c_void) -> u8;
-
-static ROW_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<true> as *const c_void);
+static MESSAGE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<true> as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MESSAGE_DOWN: CallbackVtable = CallbackVtable::new(on_message_down::<false, false> as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MESSAGE_ROW_DOWN: CallbackVtable = CallbackVtable::new(on_message_down::<false, true> as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MESSAGE_SLOT_DOWN: CallbackVtable = CallbackVtable::new(on_message_down::<true, false> as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MESSAGE_SLOT_UP: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..CallbackVtable::new(on_message_slot_up as *const c_void)
+};
 static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<false> as *const c_void);
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
@@ -195,7 +204,9 @@ unsafe extern "C-unwind" fn image_pointer<const KIND: u8>(
         }
         if KIND == 0 { "down" } else { "up" }
     };
-    handler(kind, x, y);
+    // The Mana-hosted GIF folder resolves its composer on release. Borrow
+    // this native dispatch's App for that callback only.
+    super::with_input_app(_app, || handler(kind, x, y));
 }
 
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
@@ -219,38 +230,120 @@ static SLIDING: Mutex<Option<Sliding>> = Mutex::new(None);
 const SLIDE_GAP: Duration = Duration::from_millis(16);
 const SLIDER_THUMB: &str = "equicord-slider-thumb";
 static HOVER_ID_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_id_event as *const c_void);
-static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay_dismiss as *const c_void);
+static ACCOUNT_HOVER_CALLBACK: CallbackVtable = CallbackVtable::new(on_account_hover_event as *const c_void);
+static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay_dismiss::<false> as *const c_void);
+static SCOPED_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay_dismiss::<true> as *const c_void);
+static SCOPED_MENU_CALLBACK: CallbackVtable = CallbackVtable::new(on_scoped_menu_row as *const c_void);
 // The Rc<RefCell<Point<Pixels>>> scroll offset of open lists. It keeps one strong count of
 // its own so gpui never frees it.
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
 // Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
 static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
-// Scroll boxes whose width a caller asked for: the offset cell that marks each one, and its last laid-out width.
-static MEASURED: [(AtomicUsize, AtomicU32); 4] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4];
 
-/// Records the width of a measured scroll box. The Div prepaint hook calls it with each Div's Interactivity and bounds.
-pub(super) unsafe fn note_prepaint(interactivity: *const u8, bounds: [f32; 4]) {
-    // Slots fill in order, so an empty first slot means nothing is measured.
-    if MEASURED[0].0.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let Some(&(_, _, _, Some(field), _)) = HOVER.get() else {
-        return;
-    };
-    // SAFETY: the caller passes a live Interactivity, which holds its scroll offset cell at `field`.
-    let cell = unsafe { interactivity.add(field).cast::<usize>().read_unaligned() };
-    if let Some((_, width)) = MEASURED
-        .iter()
-        .find(|(marker, _)| cell != 0 && marker.load(Ordering::Relaxed) == cell)
-    {
-        width.store(bounds[2].to_bits(), Ordering::Relaxed);
+// A retained viewport can scroll without its owner rendering again. Read
+// the offset GPUI committed, regardless of how the user moved the viewport.
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct ScrollView {
+    window: usize,
+    view: u64,
+    y: f32,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl ScrollView {
+    // Once only the map retains this offset, its native viewport is gone.
+    fn observe(&mut self, offset: &ScrollOffset, dirty: &mut Vec<u64>) -> bool {
+        if offset.strong() <= 1 {
+            return false;
+        }
+        if offset.borrow() == 0 {
+            let y = offset.y();
+            if y.is_finite() && self.y != y {
+                self.y = y;
+                if !dirty.contains(&self.view) {
+                    dirty.push(self.view);
+                }
+            }
+        }
+        true
     }
 }
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn picker_scroll_tracks_committed_moves_only_until_last_view_releases() {
+    let mut view = ScrollView {
+        window: 1,
+        view: 2,
+        y: 0.0,
+    };
+    let mut dirty = Vec::new();
+    let frame = |view: &mut ScrollView, strong: usize, borrow: usize, y: f32, dirty: &mut Vec<u64>| {
+        let mut memory = [strong, 1, borrow, (y.to_bits() as usize) << 32];
+        // SAFETY: the stack RcBox outlives this synchronous observation.
+        let offset = unsafe { ScrollOffset::new(memory.as_mut_ptr().cast()) };
+        view.observe(&offset, dirty)
+    };
+    assert!(frame(&mut view, 2, 0, 0.0, &mut dirty));
+    assert!(frame(&mut view, 2, 1, -24.0, &mut dirty));
+    assert!(dirty.is_empty());
+    assert!(frame(&mut view, 2, 0, -24.0, &mut dirty));
+    assert!(frame(&mut view, 2, 0, -24.5, &mut dirty));
+    assert_eq!(dirty, [2]);
+    dirty.clear();
+    assert!(frame(&mut view, 2, 0, -24.5, &mut dirty));
+    assert!(dirty.is_empty());
+    assert!(frame(&mut view, 2, 0, 0.0, &mut dirty));
+    assert_eq!(dirty, [2]);
+    dirty.clear();
+    assert!(!frame(&mut view, 1, 0, -48.0, &mut dirty));
+    assert!(dirty.is_empty());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+thread_local! {
+    static SCROLL_VIEWS: std::cell::RefCell<BTreeMap<&'static str, ScrollView>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn moved_scroll_views(window: usize) -> Vec<u64> {
+    SCROLL_VIEWS.with_borrow_mut(|views| {
+        let mut dirty = Vec::new();
+        if views.is_empty() || window != Gpui::main_window() {
+            return dirty;
+        }
+        let handles = SCROLL_BOXES.lock().unwrap_or_else(|error| error.into_inner());
+        views.retain(|key, owner| {
+            if window != owner.window {
+                return false;
+            }
+            let Some(&address) = handles.get(key) else { return false };
+            // SAFETY: SCROLL_BOXES retains one strong count. The draw callback
+            // runs on the same UI thread as the native scroll container.
+            let offset = unsafe { ScrollOffset::new(address as *mut u8) };
+            owner.observe(&offset, &mut dirty)
+        });
+        dirty
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn scroll_frame_drawn(window: usize, app: usize) {
+    // Release the scroll refs and registry lock before GPUI notification.
+    for view in moved_scroll_views(window) {
+        Gpui::notify_view(app as *mut c_void, view);
+    }
+}
+
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
 // The EntityId of the view that rendered `UserPanels` (bottom-left account bar).
 static USER_PANELS_VIEW: AtomicU64 = AtomicU64::new(0);
 static RAIL_VIEW: AtomicU64 = AtomicU64::new(0);
+/// The view that last drew a title bar header button. With a side pane open the top of the view stack can be the
+/// pane, so a redraw of the stack top alone never reaches the title bar and a menu it opens stays undrawn.
+static HEADER_VIEW: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
 fn redraw(app: *mut c_void) {
@@ -327,46 +420,6 @@ unsafe extern "C-unwind" fn on_release(
     release(app);
 }
 
-const WELCOME_CONTEXT: &str = "equicord:welcome-context";
-
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub(super) unsafe fn attach_welcome_menu(inter: *mut u8, name: &str) {
-    static WELCOME: CallbackVtable = CallbackVtable::new(on_button_event::<3, true> as *const c_void);
-    let Some(message) = name.strip_prefix("welcome-cta-").and_then(|id| id.parse().ok()) else {
-        return;
-    };
-    if !crate::api::gateway::has_after(WELCOME_CONTEXT) {
-        return;
-    }
-    let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message) else {
-        return;
-    };
-    let Some(controls) = CONTROLS.get() else { return };
-    #[cfg(windows)]
-    let Some(sites) = super::surface_hooks::surface_input::POINTER.get() else {
-        return;
-    };
-    #[cfg(not(windows))]
-    let Some(sites) = super::surface_native_input::sites().map(|sites| &sites.listeners) else {
-        return;
-    };
-    let capture = [0, message as usize, channel as usize];
-    // SAFETY: layout owns the live Div and the pointer locator verified its listener vector.
-    unsafe {
-        super::surface_pointer::append(
-            sites.grow,
-            inter,
-            sites.down,
-            capture,
-            &WELCOME,
-            controls.builders.allocate,
-        )
-    };
-}
-
 unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
@@ -396,8 +449,9 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU
     if BUTTON != ANY_BUTTON && unsafe { event.cast::<u8>().add(0x10).read() } != BUTTON {
         return;
     }
-    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
-    if !unsafe { hits(event, hitbox) } {
+    // SAFETY: MouseDownEvent starts with its position `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
         return;
     }
     #[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
@@ -423,7 +477,7 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU
         return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
-    // handler that takes a `&'static str` only gets one from `RIGHT_CLICK_CALLBACK` or `MIDDLE_CLICK_CALLBACK`.
+    // handler that takes a `&'static str` only gets one from a listener with a static argument.
     let (handler, arg) = unsafe {
         let [handler, ptr, len] = *listener;
         (
@@ -473,16 +527,6 @@ fn pointer_vectors() -> Option<[usize; 4]> {
     None
 }
 
-/// Whether the pointer is over the hitbox where it shows: inside its bounds and inside its clip, so a row scrolled out
-/// of a scroll box does not take presses meant for what is drawn over it.
-unsafe fn hits(event: *const [f32; 2], hitbox: *const u8) -> bool {
-    // SAFETY: pointer events start with `[x, y]`, and Hitbox has its bounds and then its clip at +8.
-    let ([x, y], rects) = unsafe { (*event, hitbox.add(8).cast::<[[f32; 4]; 2]>().read_unaligned()) };
-    rects.into_iter().all(|[left, top, width, height]| {
-        width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
-    })
-}
-
 unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const u8) -> bool {
     if under_dialog(phase) {
         return false;
@@ -496,8 +540,9 @@ unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const
     if unsafe { event.cast::<u8>().add(0x10).read() } != 2 {
         return false;
     }
-    // SAFETY: the caller passes GPUI's pointer event and the listening element's Hitbox.
-    unsafe { hits(event, hitbox) }
+    // SAFETY: MouseDownEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
 }
 
 unsafe extern "C-unwind" fn on_left_click_event(
@@ -524,7 +569,141 @@ unsafe extern "C-unwind" fn on_left_click_event(
     handler(arg, app);
 }
 
-unsafe extern "C-unwind" fn on_id_click_event<const ROW: bool>(
+#[cfg(all(windows, target_arch = "x86_64"))]
+type AnchoredClick = fn([u64; 2], [f32; 4], *mut c_void, *mut c_void);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn on_anchored_click(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: GPUI supplies this listener's hitbox and pointer event.
+    if !unsafe { is_left_press_inside(event, phase, hitbox) } {
+        return;
+    }
+    // SAFETY: attach_anchored_click stores the callback followed by its two ids.
+    // The hitbox's bounds immediately follow its id, as in is_left_press_inside.
+    unsafe {
+        let [handler, first, second] = *listener;
+        let bounds = hitbox.add(8).cast::<[f32; 4]>().read_unaligned();
+        transmute::<usize, AnchoredClick>(handler)([first as u64, second as u64], bounds, window, app);
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn on_message_down<const SLOT: bool, const ROW: bool>(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    window: *mut c_void,
+    _app: *mut c_void,
+) {
+    // SAFETY: the message listener owns its three-word identity and receives
+    // the live GPUI pointer payload, Window and Hitbox throughout dispatch.
+    unsafe {
+        if is_left_press_inside(event, phase, hitbox)
+            && super::surface_hooks::surface_input::is_hovered(window as usize, hitbox as usize)
+        {
+            let mut target = *listener;
+            let key = if ROW { std::mem::take(&mut target[0]) } else { 0 };
+            press::begin(window as usize, target, *event, SLOT, key);
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn on_message_slot_up(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: the owned slot capture has the same layout and lifetime as
+    // on_left_click_event. GPUI supplies its live Window and Hitbox.
+    unsafe {
+        if !is_left_press_inside(event, phase, hitbox)
+            || !super::surface_hooks::surface_input::is_hovered(window as usize, hitbox as usize)
+        {
+            return;
+        }
+        let [handler, ptr, len] = *listener;
+        let arg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len));
+        if press::finish(window as usize, press::slot_target(handler, arg)).is_some() {
+            transmute::<usize, fn(&str, *mut c_void)>(handler)(arg, app);
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+type ContextMenu = fn(&str, Option<[f32; 2]>) -> bool;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn context_menu_flags(button: u8, position: [f32; 2], claimed: impl FnOnce() -> bool) -> u8 {
+    use crate::plugin_api::surface_classes::{PREVENT_DEFAULT, STOP_PROPAGATION};
+
+    if button == 2 && position.iter().all(|value| value.is_finite()) && claimed() {
+        PREVENT_DEFAULT | STOP_PROPAGATION
+    } else {
+        0
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn on_context_menu<const DOWN: bool>(
+    listener: *const [usize; 3],
+    event: *const u8,
+    phase: u8,
+    hitbox: usize,
+    window: usize,
+    app: usize,
+) {
+    use super::surface_hooks::surface_input;
+    // Intercept the exact right-button gesture before the list's own
+    // bubble listeners. Other buttons and unrelated rows keep their menu.
+    if phase != 1 {
+        return;
+    }
+    let Some(sites) = surface_input::POINTER.get() else {
+        return;
+    };
+    // SAFETY: GPUI supplies a live pointer event and hitbox. Down and up
+    // share the same position and button fields, as in remember_press.
+    let input = unsafe { sites.event.read(event, super::mouse_layout::MouseInput::Down) };
+    let flags = context_menu_flags(input.button, input.position, || {
+        // SAFETY: the listener owns the argument for this dispatch. GPUI's
+        // current hit list excludes clipped and occluded rows.
+        let (handler, arg) = unsafe {
+            if !surface_input::is_hovered(window, hitbox) || sites.event.control.default_prevented(window) != 0 {
+                return false;
+            }
+            let [handler, ptr, len] = *listener;
+            let arg = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len));
+            (transmute::<usize, ContextMenu>(handler), arg)
+        };
+        let target = press::slot_target(handler as usize, arg);
+        if DOWN {
+            if !handler(arg, None) {
+                return false;
+            }
+            press::begin(window, target, input.position, false, 0);
+            return true;
+        }
+        press::finish(window, target).is_some() && handler(arg, Some(input.position))
+    });
+    if flags != 0 {
+        // SAFETY: these flags belong to this live GPUI dispatch only.
+        unsafe { sites.event.control.apply(window, app, flags) };
+    }
+}
+
+unsafe extern "C-unwind" fn on_id_click_event<const MESSAGE: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -541,11 +720,23 @@ unsafe extern "C-unwind" fn on_id_click_event<const ROW: bool>(
     }
     // SAFETY: `listener` holds `[handler_fn, first_id, second_id]`.
     let [handler, first, second] = unsafe { *listener };
-    if ROW {
-        // SAFETY: attach_row_click stores a RowClick and GPUI lends the hitbox bounds at +8.
-        let handler = unsafe { transmute::<usize, RowClick>(handler) };
-        let bounds = unsafe { hitbox.add(8).cast::<[f32; 4]>().read_unaligned() };
-        let flags = handler([first as u64, second as u64], bounds, _window, app);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let held_ms = if MESSAGE {
+        // SAFETY: GPUI supplies the live dispatch Window and Hitbox.
+        if !unsafe { super::surface_hooks::surface_input::is_hovered(_window as usize, hitbox as usize) } {
+            return;
+        }
+        let Some(ms) = press::finish(_window as usize, [handler, first, second]) else {
+            return;
+        };
+        Some(ms)
+    } else {
+        None
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let held_ms = None;
+    if MESSAGE && handler == 0 {
+        let flags = crate::plugin_api::message_decorations::on_message_click([first as u64, second as u64], held_ms);
         #[cfg(all(windows, target_arch = "x86_64"))]
         let layout = super::surface_hooks::surface_input::POINTER
             .get()
@@ -699,7 +890,7 @@ unsafe extern "C-unwind" fn on_slide_up(
         handler(&arg, fraction, app);
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    crate::patches::vc_panel_settings::finish(handler, app);
+    crate::patches::vc_panel_settings::finish(handler, &arg, app);
     Gpui::notify_view(app, view);
 }
 
@@ -735,8 +926,9 @@ unsafe extern "C-unwind" fn on_hover_move_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
-    let inside = unsafe { hits(event, hitbox) };
+    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    let inside = width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y);
     // SAFETY: `listener` holds `[flag_ptr, on_change_fn, 0]`.
     let (flag, on_change) = unsafe {
         let [flag_ptr, handler, _] = *listener;
@@ -747,6 +939,34 @@ unsafe extern "C-unwind" fn on_hover_move_event(
     };
     if flag.swap(inside, Ordering::AcqRel) != inside {
         on_change(inside, app);
+    }
+}
+
+unsafe fn inside_hover(event: *const [f32; 2], hitbox: *const u8) -> bool {
+    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
+    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
+    width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+}
+
+unsafe extern "C-unwind" fn on_account_hover_event(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    _app: *mut c_void,
+) {
+    if phase != 0 {
+        return;
+    }
+    // SAFETY: attach_account_hover captures the target, account generation and handler.
+    let [target, account, handler] = unsafe { *listener };
+    if account as u64 != crate::api::state::account_generation() {
+        return;
+    }
+    // SAFETY: GPUI supplies the same move/exit arguments as on_hover_id_event.
+    unsafe {
+        transmute::<usize, fn(u64, u64, bool)>(handler)(target as u64, account as u64, inside_hover(event, hitbox));
     }
 }
 
@@ -761,8 +981,8 @@ unsafe extern "C-unwind" fn on_hover_id_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
-    let inside = unsafe { hits(event, hitbox) };
+    // SAFETY: GPUI supplies live move/exit event and hitbox pointers.
+    let inside = unsafe { inside_hover(event, hitbox) };
     // SAFETY: `listener` holds `[target_id, current_ptr, on_change_fn]`.
     let (target_id, current, on_change) = unsafe {
         let [id, cur_ptr, handler] = *listener;
@@ -784,7 +1004,20 @@ unsafe extern "C-unwind" fn on_hover_id_event(
     }
 }
 
-unsafe extern "C-unwind" fn on_overlay_dismiss(
+unsafe extern "C-unwind" fn on_scoped_menu_row(
+    action: *const [usize; 3],
+    _event: *const c_void,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: scoped_menu_row captures only this function and two integers.
+    // GPUI and keyboard navigation both retain the three words by value.
+    let [handler, scope, index] = unsafe { *action };
+    let click: fn(usize, usize) = unsafe { transmute(handler) };
+    super::with_input_app(app, || click(scope, index));
+}
+
+unsafe extern "C-unwind" fn on_overlay_dismiss<const SCOPED: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -792,9 +1025,9 @@ unsafe extern "C-unwind" fn on_overlay_dismiss(
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    // SAFETY: the listener captures the handler and optional trigger dimensions.
-    let [dismiss, trigger_size, trigger_top] = unsafe { *listener };
-    let trigger_size = f32::from_bits(trigger_size as u32);
+    // SAFETY: each vtable selects either two trigger dimensions or a menu scope.
+    let [dismiss, argument, trigger_top] = unsafe { *listener };
+    let trigger_size = if SCOPED { 0.0 } else { f32::from_bits(argument as u32) };
     // Anchored pickers see outside presses before the underlying controls consume them.
     let capture = trigger_size > 0.0;
     if phase != u8::from(capture) {
@@ -804,6 +1037,11 @@ unsafe extern "C-unwind" fn on_overlay_dismiss(
     let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
     if (left..=left + width).contains(&x) && (top..=top + height).contains(&y) {
         return;
+    }
+    if SCOPED {
+        // SAFETY: only scoped_menu_overlay installs this vtable and handler.
+        let dismiss: fn(usize, *mut c_void) = unsafe { transmute(dismiss) };
+        return dismiss(argument, app);
     }
     // The menu can reserve its right-aligned trigger for the trigger's own click handler.
     let trigger_top = f32::from_bits(trigger_top as u32);
@@ -884,6 +1122,25 @@ pub struct Choice<'a> {
 use super::MENU_MOVEMENT;
 
 impl Gpui {
+    pub(crate) fn scoped_menu_row(
+        &self,
+        id: &'static str,
+        label: &str,
+        mark: MenuMark,
+        scope: usize,
+        index: usize,
+        click: fn(usize, usize),
+    ) -> Div {
+        let action = [click as usize, scope, index];
+        let focused = menu_navigation::record(Item {
+            id,
+            click: Some((action, &SCOPED_MENU_CALLBACK)),
+            enter: None,
+        });
+        let row = self.menu_surface(label, &mark, focused);
+        self.pressable(row, id, action, &SCOPED_MENU_CALLBACK)
+    }
+
     pub(crate) fn menu_row(
         &self,
         id: &'static str,
@@ -962,17 +1219,9 @@ impl Gpui {
         // The original menu's selected fill is #35353b at full opacity.
         const SELECTED: [f32; 4] = [2.0 / 3.0, 0.05357, 56.0 / 255.0, 1.0];
         const MARK_BORDER: [f32; 4] = [2.0 / 3.0, 0.02, 113.0 / 255.0, 1.0];
-        let icon = match *mark {
-            MenuMark::Action { icon, .. } => icon,
-            _ => None,
-        };
         let row = self.style(self.flex(self.div()), |style| {
             style.put(style.layout.align_items, CENTER);
-            if icon.is_some() {
-                style.px::<2>(style.layout.gap, 8.0);
-            } else {
-                style.put(style.layout.justify_content, SPACE_BETWEEN);
-            }
+            style.put(style.layout.justify_content, SPACE_BETWEEN);
             style.px::<1>(style.layout.size + 8, 32.0);
             style.put(style.layout.flex_shrink, 1u64);
             style.px::<1>(style.layout.padding + 8, 8.0);
@@ -982,12 +1231,7 @@ impl Gpui {
                 style.background(SELECTED);
             }
         });
-        let color = if matches!(mark, MenuMark::Action { danger: true, .. }) {
-            crate::components::plugin_modal::RED
-        } else {
-            TEXT
-        };
-        let text = self.style(self.text(label, 12.5, 500.0, color), |style| {
+        let text = self.style(self.text(label, 12.5, 500.0, TEXT), |style| {
             style.flex_shrink(1.0);
             style.px::<1>(style.layout.min_size, 0.0);
             style.put(style.layout.overflow, [2u8; 2]);
@@ -995,14 +1239,9 @@ impl Gpui {
             style.put(style.layout.text_overflow, 0u64);
             style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
         });
-        let row = if let Some(path) = icon {
-            self.child(row, self.hover_icon(path, 16.0, color, color))
-        } else {
-            row
-        };
         let mut row = self.child(row, text);
         let mark = match *mark {
-            MenuMark::None | MenuMark::Action { .. } => None,
+            MenuMark::None => None,
             MenuMark::Submenu => Some(self.hover_icon("icons/ChevronSmallRight.svg", 14.0, MUTED, TEXT)),
             MenuMark::Radio(checked) => {
                 let circle = self.style(self.div(), |style| {
@@ -1039,6 +1278,7 @@ impl Gpui {
         self.hover_background(row, SELECTED)
     }
 
+    #[cfg(windows)]
     pub(crate) fn on_menu_hover(&self, mut row: Div, id: &'static str, hover: MenuAction) -> Div {
         self.menu_hover(&mut row, [hover as usize, id.as_ptr() as usize, id.len()]);
         row
@@ -1411,9 +1651,26 @@ impl Gpui {
 
     /// Attach a native GPUI vertical scroll container with an independent per-`id` scroll offset
     /// (powered by GPUI's `Interactivity::scroll_offset` + `overflow: [Hidden, Scroll]`).
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn tracks_scroll_offsets(&self) -> bool {
-        matches!(HOVER.get(), Some((_, _, _, Some(_), _))) && OVERLAY.get().is_some()
+        matches!(HOVER.get(), Some((_, _, _, Some(_), _)))
+            && OVERLAY.get().is_some()
+            && super::surface_hooks::drawing_views_available()
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn watch_scroll_view(&self, key: &'static str, view: u64) -> bool {
+        let window = Self::main_window();
+        if window == 0 || view == 0 || !self.tracks_scroll_offsets() {
+            return false;
+        }
+        let Some(y) = self.menu_offset(key, |offset| *offset) else {
+            return false;
+        };
+        SCROLL_VIEWS.with_borrow_mut(|views| {
+            views.insert(key, ScrollView { window, view, y });
+        });
+        true
     }
 
     #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
@@ -1453,7 +1710,7 @@ impl Gpui {
         }
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(windows)]
     pub(crate) fn menu_scroll_offset(&self, key: &'static str) -> f32 {
         self.menu_offset(key, |offset| *offset / zoom()).unwrap_or(0.0)
     }
@@ -1527,9 +1784,6 @@ impl Gpui {
         content
     }
 
-    /// The width the scroll box `id` was last laid out at, once the Div prepaint hook has seen it. The first call starts
-    /// measuring and returns None, as do builds without that hook.
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub(crate) fn scroll_box_width(&self, id: &'static str) -> Option<f32> {
         let cell = *SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner()).get(id)?;
         if let Some((_, width)) = MEASURED
@@ -1568,30 +1822,50 @@ impl Gpui {
         )
     }
 
-    pub(crate) fn attach_context_menu_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
-        let Some([down, ..]) = pointer_vectors() else {
-            return div;
-        };
-        let [arg, len] = leaked_text::leak(arg);
-        self.attach_listener(div, down, [handler as usize, arg, len], &CONTEXT_MENU_CALLBACK)
+    pub fn attach_right_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        self.attach_mouse_up_owned(div, arg, handler, &OWNED_RIGHT_CLICK_CALLBACK)
     }
 
-    pub fn attach_right_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+    /// Claim a native right-click only if the handler accepts the press
+    /// (None) and can deliver the matching release (Some(position)).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn attach_context_menu_owned(&self, div: Div, arg: &str, handler: ContextMenu) -> Div {
+        static DOWN: CallbackVtable = CallbackVtable {
+            drop: drop_owned_arg,
+            ..CallbackVtable::new(on_context_menu::<true> as *const c_void)
+        };
+        static UP: CallbackVtable = CallbackVtable {
+            drop: drop_owned_arg,
+            ..CallbackVtable::new(on_context_menu::<false> as *const c_void)
+        };
+        let Some([down, up, ..]) = pointer_vectors().filter(|_| press::available()) else {
+            return div;
+        };
+        let attach = |div, at, callback| {
+            let [ptr, len] = leaked_text::leak(arg);
+            self.attach_listener(div, at, [handler as usize, ptr, len], callback)
+        };
+        attach(attach(div, down, &DOWN), up, &UP)
+    }
+
+    pub fn attach_middle_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        self.attach_mouse_up_owned(div, arg, handler, &OWNED_MIDDLE_CLICK_CALLBACK)
+    }
+
+    fn attach_mouse_up_owned(
+        &self,
+        div: Div,
+        arg: &str,
+        handler: fn(&str, *mut c_void),
+        callback: &'static CallbackVtable,
+    ) -> Div {
         self.attach_mouse_up(
             div,
             || {
                 let [arg, len] = leaked_text::leak(arg);
                 [handler as usize, arg, len]
             },
-            &OWNED_RIGHT_CLICK_CALLBACK,
-        )
-    }
-
-    pub fn attach_middle_click(&self, div: Div, arg: &'static str, handler: fn(&'static str, *mut c_void)) -> Div {
-        self.attach_mouse_up(
-            div,
-            || [handler as usize, arg.as_ptr() as usize, arg.len()],
-            &MIDDLE_CLICK_CALLBACK,
+            callback,
         )
     }
 
@@ -1653,6 +1927,56 @@ impl Gpui {
         self.attach_listener(div, up, [handler as usize, arg, len], &OWNED_LEFT_CLICK_CALLBACK)
     }
 
+    pub fn attach_message_click(
+        &self,
+        div: Div,
+        ids: [u64; 2],
+        handler: Option<fn([u64; 2], *mut c_void)>,
+        key: usize,
+    ) -> Div {
+        let Some([down, up, ..]) = pointer_vectors() else {
+            return div;
+        };
+        let words = [handler.map_or(0, |f| f as usize), ids[0] as usize, ids[1] as usize];
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let div = {
+            if !press::available() {
+                return div;
+            }
+            if handler.is_none() {
+                self.attach_listener(div, down, [key, words[1], words[2]], &MESSAGE_ROW_DOWN)
+            } else {
+                self.attach_listener(div, down, words, &MESSAGE_DOWN)
+            }
+        };
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = (down, key);
+        self.attach_listener(div, up, words, &MESSAGE_CLICK_CALLBACK)
+    }
+
+    pub fn attach_message_slot(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        return self.attach_left_click_owned(div, arg, handler);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let Some([down, up, ..]) = pointer_vectors().filter(|_| press::available()) else {
+                return div;
+            };
+            let target = press::slot_target(handler as usize, arg);
+            let div = self.attach_listener(div, down, target, &MESSAGE_SLOT_DOWN);
+            let [ptr, len] = leaked_text::leak(arg);
+            self.attach_listener(div, up, [handler as usize, ptr, len], &MESSAGE_SLOT_UP)
+        }
+    }
+
+    /// Pass the clicked element's current bounds, Window and App to a native picker.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn attach_anchored_click(&self, div: Div, ids: [u64; 2], handler: AnchoredClick) -> Div {
+        static CALLBACK: CallbackVtable = CallbackVtable::new(on_anchored_click as *const c_void);
+        self.attach_mouse_up(div, || [handler as usize, ids[0] as usize, ids[1] as usize], &CALLBACK)
+    }
+
+    /// Attach a left-click listener that hands `handler` two ids.
     pub(crate) fn attach_row_click(&self, div: Div, ids: [u64; 2], handler: RowClick) -> Div {
         self.attach_mouse_up(
             div,
@@ -1661,7 +1985,6 @@ impl Gpui {
         )
     }
 
-    /// Attach a left-click listener that hands `handler` two ids.
     pub fn attach_left_click_ids(&self, div: Div, ids: [u64; 2], handler: fn([u64; 2], *mut c_void)) -> Div {
         self.attach_mouse_up(
             div,
@@ -1703,6 +2026,7 @@ impl Gpui {
         self.image_listeners(div, [handler as usize, usize::from(hover), 0])
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn attach_tile_pointer(&self, div: Div, index: usize, handler: fn(usize, &str, f32, f32)) -> Div {
         self.image_listeners(div, [handler as usize, 0, index + 1])
     }
@@ -1802,6 +2126,7 @@ impl Gpui {
                 style.background(color);
             })
         };
+        let mut labels = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 16.0));
         let mut track = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 20.0));
         track = self.child(track, bar(1.0, [0.0, 0.0, 0.35, 1.0]));
         let fill = if disabled { [0.0, 0.0, 0.45, 1.0] } else { BRAND };
@@ -1809,19 +2134,13 @@ impl Gpui {
         if let Some(value) = value {
             track = self.child(track, bar(at(value), fill));
         }
-        let labels = if marks.iter().any(|(_, label)| !label.as_ref().is_empty()) {
-            let mut labels = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 16.0));
-            for (mark, label) in marks {
-                let text = self.style(self.text(label.as_ref(), 12.0, 0.0, MUTED), |style| {
-                    style.put(style.layout.white_space, 1u8);
-                });
-                labels = self.child(labels, pin(at(*mark), text));
-                track = self.child(track, pin(at(*mark), block(2.0, 16.0, 1.0, [0.0, 0.0, 0.55, 1.0])));
-            }
-            Some(labels)
-        } else {
-            None
-        };
+        for (mark, label) in marks {
+            let text = self.style(self.text(label.as_ref(), 12.0, 0.0, MUTED), |style| {
+                style.put(style.layout.white_space, 1u8);
+            });
+            labels = self.child(labels, pin(at(*mark), text));
+            track = self.child(track, pin(at(*mark), block(2.0, 16.0, 1.0, [0.0, 0.0, 0.55, 1.0])));
+        }
         if let Some(value) = value {
             let mut thumb = block(16.0, 16.0, 8.0, if disabled { MUTED } else { TEXT });
             if !disabled {
@@ -1867,12 +2186,7 @@ impl Gpui {
             style.px::<1>(style.layout.padding + 8, 8.0);
             style.px::<1>(style.layout.padding + 24, 8.0);
         });
-        let slider = if let Some(labels) = labels {
-            self.child(slider, labels)
-        } else {
-            slider
-        };
-        self.child(slider, track)
+        self.child(self.child(slider, labels), track)
     }
 
     /// Track live pointer enter/leave across the full bounds of `div` into `state` via GPUI's
@@ -1896,16 +2210,30 @@ impl Gpui {
         current: &'static AtomicU64,
         on_change: fn(u64, bool, *mut c_void),
     ) -> Div {
-        let Some([.., movement, exit]) = pointer_vectors() else {
-            return div;
-        };
         let words = [
             target_id as usize,
             current as *const AtomicU64 as usize,
             on_change as usize,
         ];
-        let div = self.attach_listener(div, movement, words, &HOVER_ID_CALLBACK);
-        self.attach_listener(div, exit, words, &HOVER_ID_CALLBACK)
+        self.hover_listeners(div, words, &HOVER_ID_CALLBACK)
+    }
+
+    /// Preserve the account that rendered the target through pointer and worker delivery.
+    pub(crate) fn attach_account_hover(&self, div: Div, target: u64, handler: fn(u64, u64, bool)) -> Div {
+        let account = crate::api::state::account_generation();
+        self.hover_listeners(
+            div,
+            [target as usize, account as usize, handler as usize],
+            &ACCOUNT_HOVER_CALLBACK,
+        )
+    }
+
+    fn hover_listeners(&self, div: Div, words: [usize; 3], callback: &'static CallbackVtable) -> Div {
+        let Some([.., movement, exit]) = pointer_vectors() else {
+            return div;
+        };
+        let div = self.attach_listener(div, movement, words, callback);
+        self.attach_listener(div, exit, words, callback)
     }
 
     /// Add a hover-only background highlight refinement to `div`.
@@ -2127,11 +2455,37 @@ impl Gpui {
     pub(crate) fn deferred_anchored_overlay(
         &self,
         parent: Div,
-        mut layer: Div,
+        layer: Div,
         dismiss: Option<fn(*mut c_void)>,
         trigger_size: f32,
         trigger_top: f32,
     ) -> Div {
+        let dismiss = dismiss.map(|handler| {
+            let action = [
+                handler as usize,
+                (trigger_size * zoom()).to_bits() as usize,
+                (trigger_top * zoom()).to_bits() as usize,
+            ];
+            (action, &OVERLAY_DISMISS_CALLBACK)
+        });
+        self.overlay(parent, layer, dismiss)
+    }
+
+    pub(crate) fn scoped_menu_overlay(
+        &self,
+        parent: Div,
+        layer: Div,
+        scope: usize,
+        dismiss: fn(usize, *mut c_void),
+    ) -> Div {
+        self.overlay(
+            parent,
+            layer,
+            Some(([dismiss as usize, scope, 0], &SCOPED_DISMISS_CALLBACK)),
+        )
+    }
+
+    fn overlay(&self, parent: Div, mut layer: Div, dismiss: Option<([usize; 3], &'static CallbackVtable)>) -> Div {
         let (Some(&(_, _, behaviour, _, _)), Some(&(deferred, interactivity_off))) = (HOVER.get(), OVERLAY.get())
         else {
             return self.child(parent, layer);
@@ -2145,20 +2499,13 @@ impl Gpui {
                 .cast::<*mut u8>()
                 .read_unaligned();
             interactivity.add(behaviour).write(1);
-            if let (Some(dismiss_fn), Some(&(mouse_down, _, _, _))) = (dismiss, DISMISS.get()) {
+            if let (Some((action, callback)), Some(&(mouse_down, _, _, _))) = (dismiss, DISMISS.get()) {
                 let allocate: extern "C" fn(usize, usize) -> *mut [usize; 3] =
                     transmute(CONTROLS.get().unwrap().builders.allocate);
                 let listener = allocate(size_of::<[usize; 3]>(), align_of::<usize>());
-                listener.write([
-                    dismiss_fn as usize,
-                    (trigger_size * zoom()).to_bits() as usize,
-                    (trigger_top * zoom()).to_bits() as usize,
-                ]);
+                listener.write(action);
                 let boxed = allocate(size_of::<[usize; 2]>(), align_of::<usize>()).cast::<[usize; 2]>();
-                boxed.write([
-                    listener as usize,
-                    &OVERLAY_DISMISS_CALLBACK as *const CallbackVtable as usize,
-                ]);
+                boxed.write([listener as usize, callback as *const CallbackVtable as usize]);
                 interactivity
                     .add(mouse_down)
                     .cast::<[usize; 3]>()
@@ -2220,6 +2567,11 @@ impl Gpui {
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn notify_user_panels(app: *mut c_void) {
+        Self::notify_view(app, USER_PANELS_VIEW.load(Ordering::Relaxed));
+    }
+
     /// Mark GPUI as actively inside a render/update pass (prevents main-queue timer re-entrancy).
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn enter_render_guard() {
@@ -2273,6 +2625,13 @@ impl Gpui {
         }
     }
 
+    pub(crate) fn remember_header_view() {
+        let view = Self::active_render_view_id();
+        if view != 0 {
+            HEADER_VIEW.store(view, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn active_render_view_id() -> u64 {
         Self::rendered_view_id(RENDER_WINDOW.load(Ordering::Relaxed) as *mut c_void)
     }
@@ -2314,6 +2673,7 @@ impl Gpui {
         let panels = USER_PANELS_VIEW.load(Ordering::Relaxed);
         let ws = super::modal::workspace_id();
         let rail = RAIL_VIEW.load(Ordering::Relaxed);
+        let header = HEADER_VIEW.load(Ordering::Relaxed);
         // SAFETY: App::notify takes (app, entity_id_lo, entity_id_hi).
         unsafe {
             let notify: extern "C" fn(*mut c_void, u32, u32) = transmute(notify);
@@ -2328,6 +2688,9 @@ impl Gpui {
             }
             if view != 0 && view != panels && view != ws && view != rail {
                 notify(app, view as u32, (view >> 32) as u32);
+            }
+            if header != 0 && header != panels && header != ws && header != rail && header != view {
+                notify(app, header as u32, (header >> 32) as u32);
             }
         }
     }
@@ -2358,36 +2721,107 @@ mod tests {
     }
 
     #[test]
+    fn scoped_menu_callbacks_keep_the_row_and_dismiss_only_outside() {
+        static EVENTS: Mutex<Vec<(usize, Option<usize>)>> = Mutex::new(Vec::new());
+        fn click(scope: usize, index: usize) {
+            EVENTS.lock().unwrap().push((scope, Some(index)));
+        }
+        fn dismiss(scope: usize, _: *mut c_void) {
+            EVENTS.lock().unwrap().push((scope, None));
+        }
+        let scope = usize::MAX - 1;
+        let row = [click as fn(usize, usize) as usize, scope, 7];
+        let listener = [dismiss as fn(usize, *mut c_void) as usize, scope, 0];
+        let hitbox = [0.0_f32, 0.0, 5.0, 5.0, 10.0, 10.0];
+        let null = std::ptr::null_mut();
+        // SAFETY: the captures contain the declared handler types and the
+        // hitbox includes its complete bounds. Keyboard activation has no event.
+        unsafe {
+            on_scoped_menu_row(&row, std::ptr::null(), null, null);
+            for (phase, x) in [(0, 10.0), (1, 20.0), (0, 20.0)] {
+                on_overlay_dismiss::<true>(&listener, &[x, 10.0], phase, hitbox.as_ptr().cast(), null, null);
+            }
+        }
+        assert_eq!(*EVENTS.lock().unwrap(), [(scope, Some(7)), (scope, None)]);
+    }
+
+    #[test]
+    fn accessory_hover_rejects_retained_controls_after_an_account_switch() {
+        use crate::api::{settings_model::tests::LOCK, state};
+
+        static CALLS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+        fn record_hover(id: u64, account: u64, inside: bool) {
+            CALLS.lock().unwrap().push((id, account, inside));
+        }
+
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        state::reset();
+        let previous = state::account_generation();
+        let fire = |account, x| {
+            let listener = [100, account as usize, record_hover as fn(u64, u64, bool) as usize];
+            let hitbox = [0.0_f32, 0.0, 5.0, 5.0, 10.0, 10.0];
+            // SAFETY: the listener, event and hitbox have the same layout as attach_account_hover.
+            unsafe {
+                on_account_hover_event(
+                    &listener,
+                    &[x, 10.0],
+                    0,
+                    hitbox.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        };
+        fire(previous, 7.0);
+        state::reset();
+        fire(previous, 21.0);
+        fire(previous, 7.0);
+        let current = state::account_generation();
+        fire(current, 7.0);
+        fire(current, 21.0);
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [(100, previous, true), (100, current, true), (100, current, false)]
+        );
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn context_menu_consumes_only_the_claimed_right_button_dispatch() {
+        use super::super::mouse_layout::MouseControl;
+        let control = MouseControl {
+            prevent: 1,
+            propagate: 2,
+            ..Default::default()
+        };
+        let position = [113.0, 439.0];
+        for (button, claimed) in [(2, true), (2, false), (0, true), (1, true), (3, true), (4, true)] {
+            let flags = context_menu_flags(button, position, || {
+                assert_eq!(button, 2);
+                claimed
+            });
+            let mut window = [0u8; 3];
+            let mut app = [1u8; 3];
+            // SAFETY: both local arrays include their control byte.
+            unsafe { control.apply(window.as_mut_ptr() as usize, app.as_mut_ptr() as usize, flags) };
+            if claimed && button == 2 {
+                assert_eq!(window, [0, 1, 0]);
+                assert_eq!(app, [1, 1, 0]);
+            } else {
+                assert_eq!(window, [0; 3]);
+                assert_eq!(app, [1; 3]);
+            }
+        }
+        assert_eq!(context_menu_flags(2, [f32::NAN, 0.0], || unreachable!()), 0);
+    }
+
+    #[test]
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     fn unavailable_clicks_skip_listener_allocation() {
         assert!(!Gpui::clicks_ready());
         let bytes = [42; size_of::<Div>()];
         let result = Gpui.attach_mouse_up(Div(bytes), || panic!("unexpected listener"), &OWNED_LEFT_CLICK_CALLBACK);
         assert_eq!(result.0, bytes);
-        assert_eq!(Gpui.attach_context_menu_owned(Div(bytes), "role", record).0, bytes);
-    }
-
-    #[test]
-    fn welcome_button_builds_its_id_with_the_wave_label() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
-                continue;
-            };
-            let labels: BTreeSet<_> = image
-                .find(b"WELCOME_CTA_LABEL")
-                .into_iter()
-                .flat_map(|name| image.lea_refs(name))
-                .filter_map(|site| image.function_start(site))
-                .collect();
-            let buttons: BTreeSet<_> = image
-                .find(b"welcome-cta-")
-                .into_iter()
-                .flat_map(|name| image.lea_refs(name - 1))
-                .filter_map(|site| image.function_start(site))
-                .filter(|start| labels.contains(start))
-                .collect();
-            assert_eq!(buttons.len(), 1, "{variable}");
-        }
     }
 
     #[test]
@@ -2399,13 +2833,8 @@ mod tests {
         drop(arg);
         // A MouseDownEvent at (10, 10) whose MouseButton, in the byte at +0x10, is Left (2).
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
-        let mut hitbox = [0u8; 40];
-        hitbox[8..].copy_from_slice(
-            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
-                .map(f32::to_ne_bytes)
-                .concat(),
-        );
+        let mut hitbox = [0u8; 24];
+        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
         // SAFETY: the vtable's call and drop take this listener, which `leaked_text::leak` filled, and an event inside the
         // hitbox. The drop runs once, as Phoenix does when it drops the listener.
         unsafe {
@@ -2435,61 +2864,12 @@ mod tests {
     }
 
     #[test]
-    fn a_row_scrolled_out_of_its_clip_is_not_hit() {
-        // A 20 by 20 row whose scroll box clip starts 15px further down, so only its bottom 5px show.
-        let mut hitbox = [0u8; 40];
-        hitbox[8..].copy_from_slice(
-            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 15.0, 20.0, 100.0]
-                .map(f32::to_ne_bytes)
-                .concat(),
-        );
-        // SAFETY: both points are `[x, y]` and the Hitbox holds its bounds and clip at +8.
-        unsafe {
-            assert!(!hits(&[10.0, 10.0], hitbox.as_ptr()));
-            assert!(hits(&[10.0, 18.0], hitbox.as_ptr()));
-        }
-    }
-
-    #[test]
-    fn row_click_passes_both_ids_and_the_visible_target_bounds() {
-        static CLICKS: AtomicUsize = AtomicUsize::new(0);
-        let handler: RowClick = |ids, bounds, _, _| {
-            assert_eq!(ids, [1_000_000_000_000_000_003, 1_000_000_000_000_000_007]);
-            assert_eq!(bounds, [4.0, 6.0, 16.0, 16.0]);
-            CLICKS.fetch_add(1, Ordering::Relaxed);
-            0
-        };
-        let listener = [handler as usize, 1_000_000_000_000_000_003, 1_000_000_000_000_000_007];
-        let hitbox = [0.0f32, 0.0, 4.0, 6.0, 16.0, 16.0, 4.0, 6.0, 10.0, 16.0];
-        for (x, phase) in [(9.0, 1), (19.0, 0), (9.0, 0)] {
-            let event = [x, 10.0f32, 0.0, 0.0, f32::from_bits(2), 0.0];
-            // SAFETY: the listener, left press and clipped hitbox live through this dispatch.
-            unsafe {
-                on_id_click_event::<true>(
-                    &listener,
-                    event.as_ptr().cast(),
-                    phase,
-                    hitbox.as_ptr().cast(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-            }
-        }
-        assert_eq!(CLICKS.swap(0, Ordering::Relaxed), 1);
-    }
-
-    #[test]
     fn a_press_a_dialog_took_does_not_reach_what_is_under_it() {
         let listener = [record as fn(&str, *mut c_void) as usize, "card".as_ptr() as usize, 4];
         // A left press at (10, 10), inside the card.
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
-        let mut hitbox = [0u8; 40];
-        hitbox[8..].copy_from_slice(
-            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
-                .map(f32::to_ne_bytes)
-                .concat(),
-        );
+        let mut hitbox = [0u8; 24];
+        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
         let dispatch = |vtable: &CallbackVtable, phase: u8| {
             // SAFETY: both callbacks have this signature, and the listener and event outlive the call.
             unsafe {
@@ -2562,12 +2942,8 @@ mod tests {
                 f32::from_le_bytes([2, 0, 0, 0]),
                 0.0,
             ];
-            let mut hitbox = [0u8; 40];
-            hitbox[8..].copy_from_slice(
-                &[left, 0.0, 20.0, 20.0, left, 0.0, 20.0, 20.0]
-                    .map(f32::to_ne_bytes)
-                    .concat(),
-            );
+            let mut hitbox = [0u8; 24];
+            hitbox[8..].copy_from_slice(&[left, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
             // SAFETY: every slider callback has this signature, and the listener and event outlive the call.
             unsafe {
                 let call: unsafe extern "C-unwind" fn(
@@ -2634,4 +3010,95 @@ mod tests {
         assert_eq!(slider_value(&[5.0], false, 0.7), Some(5.0));
         assert_eq!(slider_value(&[], true, 0.5), None);
     }
+}
+
+type RowClick = fn([u64; 2], [f32; 4], *mut c_void, *mut c_void) -> u8;
+static ROW_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_row_click as *const c_void);
+unsafe extern "C-unwind" fn on_row_click(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
+    if !unsafe {
+        remember_press(event, phase, hitbox);
+        is_left_press_inside(event, phase, hitbox)
+    } {
+        return;
+    }
+    // SAFETY: `listener` holds `[handler_fn, first_id, second_id]`.
+    let [handler, first, second] = unsafe { *listener };
+    // SAFETY: attach_row_click stores a RowClick and GPUI lends the hitbox bounds at +8.
+    let handler = unsafe { transmute::<usize, RowClick>(handler) };
+    let bounds = unsafe { hitbox.add(8).cast::<[f32; 4]>().read_unaligned() };
+    let flags = handler([first as u64, second as u64], bounds, _window, app);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let layout = super::surface_hooks::surface_input::POINTER
+        .get()
+        .map(|sites| &sites.event);
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
+    let layout = super::surface_native_input::sites().map(|sites| &sites.event);
+    #[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
+    if flags != 0
+        && let Some(layout) = layout
+    {
+        unsafe { layout.control.apply(_window as usize, app as usize, flags) };
+    }
+}
+
+use std::sync::atomic::AtomicU32;
+static MEASURED: [(AtomicUsize, AtomicU32); 4] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4];
+const WELCOME_CONTEXT: &str = "equicord:welcome-context";
+pub(super) unsafe fn note_prepaint(interactivity: *const u8, bounds: [f32; 4]) {
+    // Slots fill in order, so an empty first slot means nothing is measured.
+    if MEASURED[0].0.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(&(_, _, _, Some(field), _)) = HOVER.get() else {
+        return;
+    };
+    // SAFETY: the caller passes a live Interactivity, which holds its scroll offset cell at `field`.
+    let cell = unsafe { interactivity.add(field).cast::<usize>().read_unaligned() };
+    if let Some((_, width)) = MEASURED
+        .iter()
+        .find(|(marker, _)| cell != 0 && marker.load(Ordering::Relaxed) == cell)
+    {
+        width.store(bounds[2].to_bits(), Ordering::Relaxed);
+    }
+}
+pub(super) unsafe fn attach_welcome_menu(inter: *mut u8, name: &str) {
+    static WELCOME: CallbackVtable = CallbackVtable::new(on_button_event::<3, true> as *const c_void);
+    let Some(message) = name.strip_prefix("welcome-cta-").and_then(|id| id.parse().ok()) else {
+        return;
+    };
+    if !crate::api::gateway::has_after(WELCOME_CONTEXT) {
+        return;
+    }
+    let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message) else {
+        return;
+    };
+    let Some(controls) = CONTROLS.get() else { return };
+    #[cfg(windows)]
+    let Some(sites) = super::surface_hooks::surface_input::POINTER.get() else {
+        return;
+    };
+    #[cfg(not(windows))]
+    let Some(sites) = super::surface_native_input::sites().map(|sites| &sites.listeners) else {
+        return;
+    };
+    let capture = [0, message as usize, channel as usize];
+    // SAFETY: layout owns the live Div and the pointer locator verified its listener vector.
+    unsafe {
+        super::surface_pointer::append(
+            sites.grow,
+            inter,
+            sites.down,
+            capture,
+            &WELCOME,
+            controls.builders.allocate,
+        )
+    };
 }

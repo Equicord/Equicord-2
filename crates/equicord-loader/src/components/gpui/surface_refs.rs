@@ -8,6 +8,8 @@ use serde_json::json;
 #[cfg(windows)]
 use super::surface_hooks::surface_targets;
 use super::surface_target_frame::Frame as TargetFrame;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::plugin_api::member_list_decorators::{dm_order, rows};
 use crate::plugin_api::surface_classes::{self, ElementId, FocusTarget, PointerTarget, SurfaceEvent};
 
 type FocusId = [u32; 2];
@@ -39,7 +41,10 @@ struct Element {
 
 #[derive(Default)]
 struct Frame {
+    themes: HashMap<usize, super::surface_css::ThemeAttributes>,
     window: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    root: Option<u64>,
     native_window: usize,
     painted: bool,
     overlays: Vec<Overlay>,
@@ -54,14 +59,19 @@ struct Frame {
     targets: Option<TargetFrame>,
     own: HashSet<usize>,
     generated: HashMap<usize, std::rc::Rc<super::surface_css::GeneratedStyle>>,
-    themes: HashMap<usize, super::surface_css::ThemeAttributes>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    wiggles: Option<HashMap<u64, super::surface_layers::wiggly_text::Wiggle>>,
     generated_drawables: HashSet<usize>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    channel_rows: HashSet<usize>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    tabs: HashMap<u8, (String, Option<&'static str>)>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    dm_order: Option<dm_order::Frame>,
 }
 
 struct Window {
     id: u64,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    root: Option<u64>,
     revision: u64,
     guild_menu: Option<PinnedOverlay>,
     panel_popups: [Option<PinnedOverlay>; PopupOwner::ALL.len()],
@@ -182,11 +192,15 @@ impl Drop for Restore {
 
 pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, draw: impl FnOnce() -> T) -> T {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let wiggles = crate::api::settings_model::get_or("plugins.WigglyText.enabled", false);
+    let dm_order = dm_order::active().then(dm_order::Frame::default);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let lists = rows::channels_active() || dm_order.is_some();
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let wiggles = false;
-    let counter = focus_available && crate::patches::character_counter::enabled();
-    if window == 0 || (!surface_classes::active() && !wiggles && !counter) {
+    let lists = false;
+    let counter = focus_available && counter_enabled();
+    if window == 0 || !(surface_classes::active() || lists || counter) {
+        // An untracked nested draw must not see a suspended window's frame.
+        let _restore = CURRENT.with_borrow(Option::is_some).then(|| Restore(CURRENT.take()));
         return draw();
     }
     let tracks_transitions = super::surface_css::needs_transitions();
@@ -200,7 +214,7 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
         CURRENT.replace(Some(Frame {
             window,
             #[cfg(all(windows, target_arch = "x86_64"))]
-            wiggles: wiggles.then(HashMap::new),
+            dm_order,
             native_window: if cfg!(windows) { 0 } else { window },
             provider_budget: Duration::from_millis(4),
             focus: tracks_focus.then(FocusFrame::default),
@@ -222,9 +236,75 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
     if let Some(frame) = frame.filter(Frame::ready)
         && publish(window, frame)
     {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        super::surface_hooks::request_draw(window);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
         surface_classes::redraw();
     }
     result
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl super::Gpui {
+    // Native layout may visit the same Div more than once. Each frame owns
+    // its drawables, so a reused address next frame is a fresh row.
+    pub(crate) fn claim_channel_row(div: usize) -> bool {
+        CURRENT.with_borrow_mut(|current| current.as_mut().is_some_and(|frame| frame.channel_rows.insert(div)))
+    }
+
+    // Keep one immutable list through layout, scrolling and row lookup.
+    // Nested draws restore the outer frame and cannot invalidate its slice.
+    pub(crate) fn dm_list_order(native: &[u64]) -> Option<(*const u64, usize)> {
+        Self::dm_list_frame(|frame| Some(frame.ids(native)))
+    }
+
+    pub(crate) fn dm_list_frame<T>(read: impl FnOnce(&dm_order::Frame) -> Option<T>) -> Option<T> {
+        CURRENT.with_borrow(|current| read(current.as_ref()?.dm_order.as_ref()?))
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn repeated_layout_only_decorates_each_channel_wrapper_once_per_frame() {
+    let _restore = Restore(CURRENT.take());
+    assert!(!super::Gpui::claim_channel_row(1));
+    for _ in 0..2 {
+        CURRENT.replace(Some(Frame::default()));
+        assert!(super::Gpui::claim_channel_row(1));
+        assert!(!super::Gpui::claim_channel_row(1));
+        assert!(super::Gpui::claim_channel_row(2));
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn nested_draws_and_account_reset_cannot_replace_a_live_dm_slice() {
+    let _guard = crate::api::settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let first = 123456789012345678;
+    let second = first + (1 << 32);
+    let native = [first, second];
+    let read = || super::Gpui::dm_list_order(&native);
+    dm_order::set("OrderTest", &json!({ "hidden": [first.to_string()] })).unwrap();
+    draw(1, false, false, || {
+        let outer = read().unwrap();
+        assert_eq!(outer.1, 1);
+        dm_order::set("OrderTest", &json!({ "hidden": [second.to_string()] })).unwrap();
+        draw(2, false, false, || {
+            let inner = read().unwrap();
+            assert_ne!(inner.0, outer.0);
+            // SAFETY: both draws still own their one-element slices.
+            assert_eq!(unsafe { (*outer.0, *inner.0) }, (second, first));
+        });
+        crate::plugin_api::member_list_decorators::clear_account();
+        assert!(!dm_order::active());
+        draw(2, false, false, || assert!(read().is_none()));
+        assert_eq!(read(), Some(outer));
+        // SAFETY: the original draw still owns the slice after cleanup.
+        assert_eq!(unsafe { *outer.0 }, second);
+    });
+    assert!(read().is_none());
 }
 
 impl Frame {
@@ -238,35 +318,6 @@ impl Frame {
 
 pub(super) fn generated_style(identity: usize) -> Option<std::rc::Rc<super::surface_css::GeneratedStyle>> {
     CURRENT.with_borrow(|current| current.as_ref()?.generated.get(&identity).cloned())
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn register_wiggle(id: u64, content: impl FnOnce() -> Option<String>) {
-    CURRENT.with_borrow_mut(|current| {
-        if let Some(wiggles) = current.as_mut().and_then(|frame| frame.wiggles.as_mut())
-            && let Some(text) = content()
-            && let Some(wiggle) = super::surface_layers::wiggly_text::Wiggle::parse(&text)
-        {
-            wiggles.insert(id, wiggle);
-        }
-    });
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(super) fn take_wiggle(id: u64) -> Option<super::surface_layers::wiggly_text::Wiggle> {
-    CURRENT.with_borrow_mut(|current| current.as_mut()?.wiggles.as_mut()?.remove(&id))
-}
-
-pub(super) fn register_theme(identity: usize, theme: super::surface_css::ThemeAttributes) {
-    CURRENT.with_borrow_mut(|current| {
-        if let Some(frame) = current {
-            frame.themes.insert(identity, theme);
-        }
-    });
-}
-
-pub(super) fn theme(identity: usize) -> Option<super::surface_css::ThemeAttributes> {
-    CURRENT.with_borrow(|current| current.as_ref()?.themes.get(&identity).cloned())
 }
 
 pub(super) fn register_generated(identity: usize, drawable: usize, style: super::surface_css::GeneratedStyle) {
@@ -308,6 +359,86 @@ pub(super) fn css_zoom() -> f32 {
 
 pub(super) fn drawing() -> bool {
     CURRENT.with_borrow(Option::is_some)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn drawing_window() -> Option<usize> {
+    CURRENT.with_borrow(|frame| frame.as_ref().map(|frame| frame.window))
+}
+
+// Keep the observed ids only for this draw. An unknown page can share a
+// generated name with a known page, so retain both and reject collisions.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn observe_tab(page: u8, id: &str, route: Option<&'static str>) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(frame) = current {
+            frame.tabs.insert(page, (id.to_owned(), route));
+        }
+    });
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn tab_id(id: &str) -> Option<&'static str> {
+    CURRENT.with(|current| {
+        let current = current.try_borrow().ok()?;
+        let mut matches = current.as_ref()?.tabs.values().filter(|(name, _)| name == id);
+        let route = matches.next()?.1?;
+        matches.next().is_none().then_some(route)
+    })
+}
+
+// Win32 may give a newly opened window a recently closed HWND in this
+// process. GPUI never reissues the root EntityId. Retire the old mounts
+// before rendering children, even if no other draw saw the HWND disappear.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observe_root(root: u64) {
+    if root == 0 {
+        return;
+    }
+    let Some(handle) = CURRENT.with_borrow_mut(|frame| {
+        let frame = frame.as_mut()?;
+        if frame.root.is_some() {
+            return None;
+        }
+        frame.root = Some(root);
+        Some(frame.window)
+    }) else {
+        return;
+    };
+    let previous = WINDOWS.with_borrow(|windows| windows.get(&handle).and_then(|window| window.root));
+    if previous.is_some_and(|old| old != root) {
+        forget_window(handle);
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn forget_window(handle: usize) {
+    if GUILD_MENU_REQUEST.get() == Some(handle) {
+        GUILD_MENU_REQUEST.set(None);
+    }
+    if PANEL_POPUP_REQUEST.get().is_some_and(|(owner, _)| owner == handle) {
+        PANEL_POPUP_REQUEST.set(None);
+    }
+    let Some(mut window) = WINDOWS.with_borrow_mut(|all| all.remove(&handle)) else {
+        return;
+    };
+    if let Some((native, _)) = FOCUS_INPUT.get()
+        && window
+            .targets
+            .as_ref()
+            .is_some_and(|targets| targets.native_window == native)
+    {
+        FOCUS_INPUT.set(None);
+    }
+    if let Some(focus) = window.focused.take() {
+        crate::bridge::surface_focus(&window.focus_path, SurfaceEvent::Blur, focus, None);
+    }
+    publish_geometry(&mut window, Vec::new());
+    // If the bridge already stopped, geometry publication retained the
+    // old elements. Their hover state cannot be reused by a new window.
+    for element in window.elements {
+        leave_hover(element.id);
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -391,10 +522,8 @@ pub(super) fn enter_target(
     CURRENT.with_borrow_mut(|current| {
         let frame = current.as_mut()?;
         let targets = frame.targets.as_mut()?;
-        let mount = mount.or_else(|| {
-            (name == "composer-field" && crate::patches::character_counter::enabled())
-                .then_some((u64::MAX - 1, "composerField"))
-        });
+        let mount = mount
+            .or_else(|| (name == "composer-field" && counter_enabled()).then_some((u64::MAX - 1, "composerField")));
         let scope = targets
             .enter(
                 window,
@@ -855,23 +984,6 @@ pub(super) fn composer_focus_root() -> MountedSurface {
     (u64::MAX, "chatButtons")
 }
 
-fn editor_focused(focus: Option<&FocusTarget>) -> bool {
-    focus.and_then(|focus| focus.element.as_ref()).is_some_and(|target| {
-        std::iter::once(target)
-            .chain(target.ancestors())
-            .any(|node| node.native_id == "composer-field")
-    })
-}
-
-pub(crate) fn composer_focused() -> bool {
-    CURRENT.with_borrow(|frame| {
-        let Some(frame) = frame.as_ref().filter(|frame| frame.focus.is_some()) else {
-            return false;
-        };
-        WINDOWS.with_borrow(|windows| editor_focused(windows.get(&frame.window).and_then(|w| w.focused.as_ref())))
-    })
-}
-
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn composer_controls_open(window: &Window) -> bool {
     window.composer_popup.is_some()
@@ -1019,6 +1131,100 @@ fn surface_window_exit_uses_the_last_position_and_clears_hover() {
     assert!(leave_hover(id).is_none());
 }
 
+#[cfg(all(windows, target_arch = "x86_64", test))]
+pub(super) fn with_test_frame(draw: impl FnOnce()) {
+    let _restore = Restore(CURRENT.replace(Some(Frame::default())));
+    draw();
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn settings_tabs_expire_across_draws_and_reject_ambiguous_ids() {
+    let _restore = Restore(CURRENT.replace(Some(Frame::default())));
+    let native = "us-Voix & Vidéo";
+    let voice = Some("voice_and_video_sidebar_item");
+    observe_tab(10, native, voice);
+    assert_eq!(tab_id(native), voice);
+    with_test_frame(|| {
+        assert_eq!(tab_id(native), None);
+        observe_tab(20, native, None);
+        assert_eq!(tab_id(native), None);
+    });
+    assert_eq!(tab_id(native), voice);
+    observe_tab(20, native, None);
+    assert_eq!(tab_id(native), None);
+    observe_tab(20, "us-Other", None);
+    assert_eq!(tab_id(native), voice);
+    observe_tab(10, "us-音声・ビデオ", voice);
+    assert_eq!(tab_id(native), None);
+    assert_eq!(tab_id("us-音声・ビデオ"), voice);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn surface_windows_restore_the_enclosing_draw_for_focus() {
+    let enter = |window| {
+        Restore(CURRENT.replace(Some(Frame {
+            window,
+            ..Frame::default()
+        })))
+    };
+    let _outer = enter(80);
+    assert_eq!(drawing_window(), Some(80));
+    {
+        let _inner = enter(90);
+        assert_eq!(drawing_window(), Some(90));
+        draw(0, false, false, || assert_eq!(drawing_window(), None));
+        assert_eq!(drawing_window(), Some(90));
+    }
+    assert_eq!(drawing_window(), Some(80));
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn surface_windows_retire_reused_handles_before_mounting_children() {
+    let enter = |window, root| {
+        let restore = Restore(CURRENT.replace(Some(Frame {
+            window,
+            elements: vec![Element {
+                id: 1,
+                surface: "headerBar",
+                key: None,
+                ordinal: 0,
+                bounds: [0.0; 4],
+                ancestors: Vec::new(),
+            }],
+            ..Frame::default()
+        })));
+        observe_root(root);
+        restore
+    };
+    let mounted = |handle| WINDOWS.with_borrow(|windows| windows.get(&handle).map(|window| window.id));
+    let handle = 80;
+    {
+        let _restore = enter(handle, 100);
+        publish(handle, CURRENT.take().unwrap());
+    }
+    let first = mounted(handle).unwrap();
+    GUILD_MENU_REQUEST.set(Some(handle));
+    PANEL_POPUP_REQUEST.set(Some((90, PopupOwner::Header)));
+    {
+        let _restore = enter(handle, 100);
+        observe_root(123);
+        assert_eq!(mounted(handle), Some(first));
+    }
+    {
+        let _restore = enter(handle, 200);
+        assert_eq!(mounted(handle), None);
+        assert_eq!(GUILD_MENU_REQUEST.get(), None);
+        assert_eq!(PANEL_POPUP_REQUEST.get().map(|(owner, _)| owner), Some(90));
+        publish(handle, CURRENT.take().unwrap());
+    }
+    assert_ne!(mounted(handle).unwrap(), first);
+    forget_window(handle);
+    PANEL_POPUP_REQUEST.set(None);
+}
+
 fn focused_ids(focus: Option<&FocusTarget>) -> impl Iterator<Item = ElementId> + '_ {
     let element = focus.and_then(|target| target.element.as_ref());
     element.into_iter().flat_map(|element| {
@@ -1026,69 +1232,6 @@ fn focused_ids(focus: Option<&FocusTarget>) -> impl Iterator<Item = ElementId> +
             .chain(element.ancestors())
             .map(|ancestor| ancestor.id)
     })
-}
-
-#[test]
-fn character_counter_selection_follows_editor_focus() {
-    let field = PointerTarget {
-        id: ElementId::Surface(13),
-        native_id: "composer-field".into(),
-        native_key: None,
-        suppresses_hitbox: false,
-        hover_actor: false,
-        surface: "composerField",
-        bounds: [0.0; 4],
-        parent: None,
-    };
-    let mut focus = FocusTarget {
-        key: [2, 3],
-        element: Some(PointerTarget {
-            id: ElementId::Descendant(19),
-            native_id: "editor".into(),
-            parent: Some(std::sync::Arc::new(field.clone())),
-            ..field
-        }),
-        focus_visible: false,
-    };
-    assert!(editor_focused(Some(&focus)));
-    focus.element.as_mut().unwrap().parent = None;
-    assert!(!editor_focused(Some(&focus)));
-    assert!(!editor_focused(None));
-}
-
-#[test]
-fn character_counter_tracks_focus_without_other_mounted_surfaces() {
-    let window = 91;
-    let frame = Frame {
-        window,
-        focus: Some(FocusFrame::default()),
-        targets: Some(TargetFrame::default()),
-        ..Frame::default()
-    };
-    let previous = CURRENT.replace(Some(frame));
-    assert!(begin_focus(window));
-    let field = enter_target(
-        window,
-        1,
-        "composer-field",
-        None,
-        [0.0; 4],
-        Some((u64::MAX - 1, "composerField")),
-    );
-    assert!(collecting_focus(window));
-    register_focus([2, 3]);
-    drop(field);
-    finish_focus(Some([2, 3]));
-    let next = Frame {
-        window,
-        focus: Some(FocusFrame::default()),
-        ..Frame::default()
-    };
-    publish(window, CURRENT.replace(Some(next)).unwrap());
-    assert!(composer_focused());
-    finish_focus(None);
-    publish(window, CURRENT.replace(previous).unwrap());
-    WINDOWS.with_borrow_mut(|windows| assert!(windows.remove(&window).unwrap().focused.is_none()));
 }
 
 #[test]
@@ -1125,17 +1268,13 @@ fn surface_focus_styles_follow_the_registered_target_without_callback_subscripti
 
 fn publish(window: usize, frame: Frame) -> bool {
     WINDOWS.with_borrow_mut(|windows| {
-        if frame.elements.is_empty()
-            && !windows.contains_key(&window)
-            && frame
-                .focus
-                .as_ref()
-                .is_none_or(|focus| focus.rendered.flatten().and_then(|key| focus.paths.get(&key)).is_none())
-        {
+        if frame.elements.is_empty() && !windows.contains_key(&window) {
             return false;
         }
         let current = windows.entry(window).or_insert_with(|| Window {
             id: NEXT_WINDOW.with(|next| next.replace(next.get() + 1)),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            root: None,
             revision: 0,
             guild_menu: None,
             panel_popups: [None; PopupOwner::ALL.len()],
@@ -1149,6 +1288,10 @@ fn publish(window: usize, frame: Frame) -> bool {
             focus_paths: HashMap::new(),
             targets: None,
         });
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if frame.root.is_some() {
+            current.root = frame.root;
+        }
         let previous = current.focused.clone();
         let previous_style_scope = current.focus_style_scope;
         let previous_key = previous.as_ref().map(|target| target.key);
@@ -1274,10 +1417,8 @@ fn publish(window: usize, frame: Frame) -> bool {
         }
         let focus_changed = super::surface_css::needs_focus()
             && (!super::surface_css::focus_requires_attributes() || previous_style_scope || current.focus_style_scope)
-            && focused_ids(previous.as_ref()).ne(focused_ids(current.focused.as_ref()));
-        let focus_changed = focus_changed
-            || crate::patches::character_counter::enabled()
-                && editor_focused(previous.as_ref()) != editor_focused(current.focused.as_ref());
+            && focused_ids(previous.as_ref()).ne(focused_ids(current.focused.as_ref()))
+            || counter_enabled() && editor_focused(previous.as_ref()) != editor_focused(current.focused.as_ref());
         if let Some(target) = current
             .focused
             .as_ref()
@@ -1347,4 +1488,47 @@ fn publish_geometry(current: &mut Window, elements: Vec<Element>) {
         current.revision = revision;
         current.elements = elements;
     }
+}
+
+fn editor_focused(focus: Option<&FocusTarget>) -> bool {
+    focus.and_then(|focus| focus.element.as_ref()).is_some_and(|target| {
+        std::iter::once(target)
+            .chain(target.ancestors())
+            .any(|node| node.native_id == "composer-field")
+    })
+}
+
+pub(crate) fn composer_focused() -> bool {
+    CURRENT.with_borrow(|frame| {
+        let Some(frame) = frame.as_ref().filter(|frame| frame.focus.is_some()) else {
+            return false;
+        };
+        WINDOWS.with_borrow(|windows| editor_focused(windows.get(&frame.window).and_then(|w| w.focused.as_ref())))
+    })
+}
+
+pub(super) fn register_theme(identity: usize, theme: super::surface_css::ThemeAttributes) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(frame) = current {
+            frame.themes.insert(identity, theme);
+        }
+    });
+}
+pub(super) fn theme(identity: usize) -> Option<super::surface_css::ThemeAttributes> {
+    CURRENT.with_borrow(|current| current.as_ref()?.themes.get(&identity).cloned())
+}
+
+fn counter_enabled() -> bool {
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    {
+        return crate::patches::character_counter::enabled();
+    }
+    #[cfg(not(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    false
 }

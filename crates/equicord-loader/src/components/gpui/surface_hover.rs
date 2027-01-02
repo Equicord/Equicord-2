@@ -176,14 +176,19 @@ impl PointerHits {
     }
 
     pub(super) unsafe fn is_hovered(&self, window: usize, hit: usize) -> bool {
+        // SAFETY: the caller supplies the same live Window and Hitbox.
+        unsafe { self.hovered_id(window, hit) }.is_some()
+    }
+
+    pub(super) unsafe fn hovered_id(&self, window: usize, hit: usize) -> Option<usize> {
         if window == 0 || hit == 0 {
-            return false;
+            return None;
         }
         // SAFETY: the resolver supplies a live Window and Hitbox. The locator
         // proved the capture slot and SmallVec layout from the host lookup.
         unsafe {
             let id = (hit as *const usize).read_unaligned();
-            self.hovered_ids(window).any(|candidate| candidate == id)
+            self.hovered_ids(window).find(|&candidate| candidate == id)
         }
     }
 

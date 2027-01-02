@@ -11,6 +11,7 @@ use super::super::surface_pointer::Listeners;
 use super::super::surface_pointer::{self, MouseEventLayout, MouseInput};
 use super::locate::{body, target};
 use super::surface_mouse_event;
+use crate::plugin_api::message_decorations::spoiler_pane;
 use crate::plugin_api::surface_classes::{self, PREVENT_DEFAULT, STOP_PROPAGATION, SurfaceEvent};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
@@ -23,6 +24,14 @@ static MOUSE_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static DOWN: super::super::CallbackVtable = super::super::CallbackVtable::new(mouse_down as *const c_void);
 static MOVE: super::super::CallbackVtable = super::super::CallbackVtable::new(mouse_move as *const c_void);
 static EXIT: super::super::CallbackVtable = super::super::CallbackVtable::new(mouse_exit as *const c_void);
+
+pub(in crate::components::gpui) unsafe fn is_hovered(window: usize, hitbox: usize) -> bool {
+    super::SURFACE_STYLE
+        .get()
+        .and_then(|sites| sites.pointer_hits.as_ref())
+        // SAFETY: the caller is inside a native pointer listener with this Window and Hitbox.
+        .is_some_and(|hits| unsafe { hits.is_hovered(window, hitbox) })
+}
 
 thread_local! {
     static DRAG_RELEASE: Cell<Option<usize>> = const { Cell::new(None) };
@@ -85,7 +94,15 @@ unsafe extern "C-unwind" fn mouse_dispatch(window: usize, input: usize, vtable: 
         };
     }
     let hits = super::SURFACE_STYLE.get().and_then(|sites| sites.pointer_hits.as_ref());
-    unsafe { surface_pointer::with_dispatch(window, hits, || original(window, input, vtable, app)) };
+    unsafe {
+        surface_pointer::with_dispatch(window, hits, || {
+            spoiler_pane::dispatch(window, || original(window, input, vtable, app));
+        })
+    };
+    if let Some(hits) = hits {
+        // SAFETY: the typed dispatcher still owns the native Window.
+        super::surface_reply::after_dispatch(window, |id| unsafe { hits.hovered_ids(window) }.any(|hit| hit == id));
+    }
     let position = POINTER.get().and_then(|sites| sites.event.window_position);
     let Some(position) = position.filter(|_| window != 0) else {
         return;
@@ -111,9 +128,56 @@ unsafe extern "C-unwind" fn mouse_dispatch(window: usize, input: usize, vtable: 
     }
 }
 
+impl super::Gpui {
+    pub(crate) fn can_observe_spoilers(notify: usize) -> bool {
+        super::super::DISMISS.get().is_some_and(|d| d.3 == notify)
+            && POINTER.get().is_some()
+            && super::CONTROLS.get().is_some()
+            && super::SURFACE_STYLE.get().is_some_and(|s| s.pointer_hits.is_some())
+    }
+
+    pub(crate) fn observe_spoiler_row(&self, div: &mut super::Div, row: spoiler_pane::Row) {
+        static UP: super::super::CallbackVtable = super::super::CallbackVtable {
+            size: size_of::<spoiler_pane::Row>(),
+            ..super::super::CallbackVtable::new(spoiler_row as *const c_void)
+        };
+        let (Some(style), Some(controls), Some(sites)) =
+            (super::SURFACE_STYLE.get(), super::CONTROLS.get(), POINTER.get())
+        else {
+            return;
+        };
+        // SAFETY: the row owns its live wrapper Div. Preserve any existing
+        // listener and append an observer with no propagation side effects.
+        unsafe {
+            let inter = (div as *mut super::Div)
+                .cast::<u8>()
+                .add(style.div_field)
+                .cast::<*mut u8>()
+                .read_unaligned();
+            if !inter.is_null() {
+                surface_pointer::append(sites.grow, inter, sites.up, row, &UP, controls.builders.allocate);
+            }
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn spoiler_row(
+    row: *const spoiler_pane::Row,
+    _event: *const u8,
+    phase: u8,
+    hitbox: usize,
+    window: usize,
+    _app: usize,
+) {
+    if phase == 1 && !row.is_null() && crate::plugin_api::extensions::observes_chat_spoilers() {
+        // SAFETY: GPUI owns the capture and both pointer arguments during this call.
+        unsafe { spoiler_pane::mounted(window, row.read(), is_hovered(window, hitbox)) };
+    }
+}
+
 pub(super) unsafe fn attach(interactivity: *mut u8, mount: Option<(u64, &'static str)>) {
     let (capture, mask) = surface_pointer::listener_capture(mount);
-    if mask & SurfaceEvent::MOUSE_MASK == 0 {
+    if mask & SurfaceEvent::MOUSE_MASK == 0 && !surface_classes::has_mouse() {
         return;
     }
     let (Some(sites), Some(controls)) = (POINTER.get(), super::CONTROLS.get()) else {
@@ -122,13 +186,11 @@ pub(super) unsafe fn attach(interactivity: *mut u8, mount: Option<(u64, &'static
     let allocate = controls.builders.allocate;
     // SAFETY: prepaint supplies the unique live native Div for these vectors.
     unsafe {
-        if mask & SurfaceEvent::Down.mask() != 0 {
-            surface_pointer::append(sites.grow, interactivity, sites.down, capture, &DOWN, allocate);
-        }
-        if mask & SurfaceEvent::MOTION_MASK != 0 {
-            surface_pointer::append(sites.grow, interactivity, sites.movement, capture, &MOVE, allocate);
-            surface_pointer::append(sites.grow, interactivity, sites.exit, capture, &EXIT, allocate);
-        }
+        let down = (mask & SurfaceEvent::Down.mask() != 0).then_some(capture);
+        let motion = (mask & SurfaceEvent::MOTION_MASK != 0).then_some(capture);
+        surface_pointer::append(sites.grow, interactivity, sites.down, down, &DOWN, allocate);
+        surface_pointer::append(sites.grow, interactivity, sites.movement, motion, &MOVE, allocate);
+        surface_pointer::append(sites.grow, interactivity, sites.exit, motion, &EXIT, allocate);
     }
 }
 
@@ -417,15 +479,25 @@ fn surface_pointer_append_preserves_native_entries_and_deduplicates_the_same_lis
     // SAFETY: the mock is the same Vec header shape and both allocations and
     // growth use the test allocator. No callback is invoked in this test.
     unsafe {
-        for _ in 0..2 {
+        let bind = |native: &mut Listeners, capture: Option<[usize; 3]>| {
             surface_pointer::append(
                 sites.grow,
-                (&mut native as *mut Listeners).cast(),
+                (native as *mut Listeners).cast(),
                 sites.down,
-                captured,
+                capture,
                 &DOWN,
                 allocate as *const () as usize,
             );
+        };
+        bind(&mut native, None);
+        assert_eq!((native.length, native.capacity), (1, 1));
+        bind(&mut native, Some(captured));
+        let allocation = (*native.pointer.add(1))[0] as *mut [usize; 3];
+        for next in [Some(captured), Some([7, 8, 9]), None, Some([0; 3]), Some(captured)] {
+            bind(&mut native, next);
+            assert_eq!(native.length, 2);
+            assert_eq!((*native.pointer.add(1))[0], allocation as usize);
+            assert_eq!(*allocation, next.unwrap_or(surface_pointer::DETACHED));
         }
         assert_eq!(native.length, 2);
         let slots = Box::from_raw(native.pointer.cast::<[Listener; 2]>());

@@ -20,6 +20,10 @@ static STYLESHEET: RwLock<Stylesheet> = RwLock::new(Stylesheet {
     styles_ids: false,
 });
 static NEEDS_ANCESTRY: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static NEEDS_TABS: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static AVATAR_SIZES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static NEEDS_POSITION: AtomicBool = AtomicBool::new(false);
 static NEEDS_HOVER: AtomicBool = AtomicBool::new(false);
 static NEEDS_FOCUS: AtomicBool = AtomicBool::new(false);
@@ -266,9 +270,59 @@ pub(super) fn needs_components() -> bool {
     HAS_COMPONENTS.load(Ordering::Acquire)
 }
 
-pub(super) fn enter(
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn needs_tabs() -> bool {
+    NEEDS_TABS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn avatar_sizes() -> u8 {
+    AVATAR_SIZES.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn record_avatar(identity: usize, name: &str, key: Option<u64>, vars: Variables) {
+    ANCESTORS.with_borrow_mut(|path| {
+        if let Some(node) = path.last_mut()
+            && node.identity == identity
+            && node.id == name
+            && node.state.native_key == key
+            && !node.own
+        {
+            for (name, value) in vars {
+                node.inline.entry(name).or_insert(value);
+            }
+        }
+    });
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn tab_attributes(mut attributes: Variables, id: &str, path: &[Element]) -> Variables {
+    if id.starts_with("us-")
+        && !attributes.contains_key("data-tab-id")
+        && path.iter().any(|parent| parent.id == "user-settings-sidebar")
+        && let Some(route) = super::surface_refs::tab_id(id)
+    {
+        attributes.insert("data-tab-id".into(), route.into());
+    }
+    attributes
+}
+
+#[cfg(test)]
+fn enter(
     identity: usize,
     id: &str,
+    drawable: usize,
+    components: &[&str],
+    children: impl FnOnce() -> BTreeMap<usize, (usize, usize)>,
+) -> ElementScope {
+    enter_native(identity, id, None, drawable, components, children)
+}
+
+pub(super) fn enter_native(
+    identity: usize,
+    id: &str,
+    native_key: Option<u64>,
     drawable: usize,
     components: &[&str],
     children: impl FnOnce() -> BTreeMap<usize, (usize, usize)>,
@@ -283,6 +337,8 @@ pub(super) fn enter(
     });
     let depth = ANCESTORS.with_borrow_mut(|ancestors| {
         let depth = ancestors.len();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let attributes = tab_attributes(attributes, id, ancestors);
         let position = ancestors
             .last()
             .and_then(|parent| parent.children.get(&drawable).copied());
@@ -310,6 +366,7 @@ pub(super) fn enter(
             attributes,
             inline,
             state: State {
+                native_key,
                 position,
                 ..State::default()
             },
@@ -343,6 +400,73 @@ struct Attribute {
 }
 
 impl Attribute {
+    fn native(&self) -> bool {
+        matches!(self.name.as_str(), "id" | "data-native-key")
+            || (cfg!(all(windows, target_arch = "x86_64")) && self.name == "data-tab-id")
+            || self.contextual()
+    }
+
+    fn contextual(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "data-message-id"
+                | "data-channel-id"
+                | "data-guild-id"
+                | "data-author-id"
+                | "data-author-username"
+                | "data-is-self"
+        )
+    }
+
+    fn matches_context(&self, id: &str, key: Option<u64>) -> bool {
+        use crate::api::state;
+        use crate::plugin_api::{extensions, message_decorations};
+
+        // GPUI names the actual row ("msg", key). A list key can also
+        // identify a non-message item, so require the rendered message
+        // association before exposing even the row's data-message-id.
+        let message = if id == "msg" {
+            key.filter(|&id| extensions::is_snowflake(id))
+        } else if let Some(raw) = id.strip_prefix("message-content-") {
+            if raw.starts_with(['+', '0']) {
+                return false;
+            }
+            let Some(mid) = raw.parse().ok().filter(|&id| extensions::is_snowflake(id)) else {
+                return false;
+            };
+            if self.name == "data-message-id" {
+                return self.matches(raw);
+            }
+            Some(mid)
+        } else {
+            None
+        };
+        let channel = if let Some(mid) = message {
+            message_decorations::rendered_channel(mid)
+        } else if matches!(id, "ch-wrap" | "cat-row" | "dm-row-frame") {
+            key.filter(|&id| extensions::is_snowflake(id))
+        } else {
+            return false;
+        };
+        let Some(channel) = channel else { return false };
+        match self.name.as_str() {
+            "data-message-id" => message.is_some_and(|mid| self.matches(&mid.to_string())),
+            "data-channel-id" => self.matches(&channel.to_string()),
+            "data-guild-id" => state::channel_guild_id(channel).is_some_and(|guild| self.matches(&guild.to_string())),
+            _ => message.is_some_and(|mid| {
+                state::with_message_author(channel, &mid.to_string(), |author, username, own| {
+                    match self.name.as_str() {
+                        "data-author-id" => self.matches(author),
+                        "data-author-username" => username.is_some_and(|name| self.matches(name)),
+                        "data-is-self" => own.is_some_and(|me| self.matches(if me { "true" } else { "false" })),
+                        _ => false,
+                    }
+                })
+                .unwrap_or(false)
+            }),
+        }
+    }
+
     fn matches(&self, actual: &str) -> bool {
         let compare = |expected: &str, compare: fn(&str, &str) -> bool| {
             if self.ignore_case {
@@ -437,8 +561,11 @@ impl Compound {
                     .is_some()
             })
         }) && self.attributes.iter().all(|attribute| match attribute.name.as_str() {
-            "id" => !id.is_empty(),
+            "id" => !id.is_empty() && attribute.matches(id),
             "data-native-key" => state.native_key.is_some_and(|key| attribute.matches(&key.to_string())),
+            _ if attribute.contextual() && !attributes.contains_key(&attribute.name) => {
+                attribute.matches_context(id, state.native_key)
+            }
             name => attributes.get(name).is_some_and(|value| attribute.matches(value)),
         }) && self.pseudos.iter().all(|pseudo| match pseudo {
             Pseudo::Child { reverse, index } => state.position.is_some_and(|(start, end)| {
@@ -468,9 +595,7 @@ impl Compound {
     }
 
     fn has_data(&self) -> bool {
-        self.attributes
-            .iter()
-            .any(|attr| !matches!(attr.name.as_str(), "id" | "data-native-key"))
+        self.attributes.iter().any(|attr| !attr.native())
             || self
                 .pseudos
                 .iter()
@@ -480,23 +605,29 @@ impl Compound {
     fn targets_native(&self) -> bool {
         // No native element has the id of the web client's root.
         self.div
-            || self
-                .attributes
-                .iter()
-                .any(|attr| matches!(attr.name.as_str(), "id" | "data-native-key"))
+            || self.attributes.iter().any(Attribute::native)
             || self.id.as_deref().is_some_and(|id| id != "app-mount")
             || self.pseudos.iter().any(|pseudo| {
                 matches!(pseudo, Pseudo::Is(branches) | Pseudo::Where(branches)
-                if !branches.is_empty() && branches.iter().all(Self::targets_native))
+                if !branches.is_empty() && branches.iter().all(|branch| branch.targets_native() || branch.requires_attributes()))
             })
     }
 
     fn requires_attributes(&self) -> bool {
-        self.attributes.iter().any(|attr| attr.name != "id")
+        self.attributes.iter().any(|attr| !attr.native())
             || self.pseudos.iter().any(|pseudo| {
                 matches!(pseudo, Pseudo::Is(branches) | Pseudo::Where(branches)
                 if !branches.is_empty() && branches.iter().all(Self::requires_attributes))
             })
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn uses_tabs(&self) -> bool {
+        self.attributes.iter().any(|attribute| attribute.name == "data-tab-id")
+            || self
+                .pseudos
+                .iter()
+                .any(|pseudo| pseudo.branches().iter().any(Self::uses_tabs))
     }
 
     fn uses(&self, predicate: fn(&Pseudo) -> bool) -> bool {
@@ -889,6 +1020,9 @@ fn selector<'i>(input: &mut Parser<'i>) -> Result<Selector, ParseError<()>> {
     if node.component.is_some() || (!has_data && !native && !matches!(node.part, Part::Svg | Part::Node)) {
         return Err(ParseError::custom(()));
     }
+    if native && has_data {
+        has_data = node.requires_attributes() || ancestors.iter().any(|(node, _)| node.requires_attributes());
+    }
     Ok(Selector {
         target: node,
         ancestors,
@@ -1039,7 +1173,7 @@ fn compound<'i>(input: &mut Parser<'i>, depth: usize) -> Result<Compound, ParseE
 
 fn attribute<'i>(input: &mut Parser<'i>) -> Result<Attribute, ParseError<()>> {
     let name = input.expect_ident_cloned()?.to_string();
-    if !(name.starts_with("data-") || name == "id" && input.is_exhausted()) {
+    if !(name.starts_with("data-") || name == "id") {
         return Err(ParseError::custom(()));
     }
     if input.is_exhausted() {
@@ -1437,6 +1571,23 @@ pub(crate) fn refresh(revision: u64) {
     let focus_requires_attributes =
         needs_focus && all_rules().all(|rule| rule.selector.pseudo_requires_attributes(focus));
     let needs_position = all_rules().any(|rule| rule.selector.uses(|pseudo| matches!(pseudo, Pseudo::Child { .. })));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let needs_tabs = all_rules().any(|rule| {
+        rule.selector.target.uses_tabs() || rule.selector.ancestors.iter().any(|(node, _)| node.uses_tabs())
+    });
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let needs_tabs = false;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let avatar_sizes = all_rules()
+        .flat_map(|rule| &rule.declarations)
+        .fold(0, |mask, declaration| match &declaration.value {
+            DeclarationValue::Custom(value) | DeclarationValue::Property(PropertyValue::Deferred(value)) => {
+                mask | super::surface_hooks::surface_avatar::requested(value)
+            }
+            _ => mask,
+        });
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let avatar_sizes = 0;
     let components = all_rules().any(|rule| rule.selector.ancestors.iter().any(|(node, _)| node.component.is_some()));
     let mut parts = 0;
     for rule in &sheet.rules {
@@ -1461,6 +1612,7 @@ pub(crate) fn refresh(revision: u64) {
             .iter()
             .any(|name| css.contains(name));
     let needs_ancestry = parts != 0
+        || needs_tabs
         || avatar_variables
         || needs_position
         || scoped_variables
@@ -1499,6 +1651,10 @@ pub(crate) fn refresh(revision: u64) {
     }) || (has_placement && variables_hover);
     *STYLESHEET.write().unwrap_or_else(|error| error.into_inner()) = sheet;
     NEEDS_ANCESTRY.store(needs_ancestry, Ordering::Release);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    NEEDS_TABS.store(needs_tabs, Ordering::Release);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    AVATAR_SIZES.store(avatar_sizes, Ordering::Release);
     NEEDS_POSITION.store(needs_position, Ordering::Release);
     NEEDS_HOVER.store(needs_hover, Ordering::Release);
     HOVER_REQUIRES_ATTRIBUTES.store(hover_requires_attributes, Ordering::Release);
@@ -2065,6 +2221,26 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
                 return;
             }
             let current = path.iter().rposition(|element| element.identity == identity);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let attributes = tab_attributes(attributes, id, &path[..current.unwrap_or(path.len())]);
+            // The native avatar is known after entering the Div, before
+            // applying its picture layers. Inherit only within this layout.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let inline = {
+                let mut inline = inline;
+                if avatar_sizes() != 0
+                    && let Some(index) = current
+                    && path[index].id == id
+                    && path[index].state.native_key == state.native_key
+                {
+                    for (name, value) in &path[index].inline {
+                        if name.starts_with("--avatar-url-") {
+                            inline.entry(name.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                inline
+            };
             let state = current.map_or(state, |index| {
                 let element = &mut path[index];
                 if element.attributes != attributes {
@@ -2074,6 +2250,7 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
                     element.inline.clone_from(&inline);
                 }
                 element.state = State {
+                    native_key: state.native_key.or(element.state.native_key),
                     position: element.state.position,
                     hovered: element.prepaint_hover.unwrap_or(state.hovered),
                     ..state
@@ -2403,6 +2580,111 @@ fn native_key_selects_only_the_requested_dm_row() {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn avatar_css_inherits_inside_one_native_layout_only() {
+    let sheet = compile(
+        r#"
+        :root { --avatar-url-128: url("https://a.test/self.png"); }
+        #face { background-image: var(--avatar-url-128); }
+        "#,
+    );
+    let current = || {
+        let mut image = None;
+        ANCESTORS.with_borrow(|path| {
+            visit_rules(&sheet, "face", &Variables::new(), false, path, false, |_, value| {
+                image = Some(value);
+            });
+        });
+        image
+    };
+    let displayed = r#"url("https://a.test/displayed.png")"#;
+    let root = style::parse("background-image", r#"url("https://a.test/self.png")"#);
+    let vars = || Variables::from([("--avatar-url-128".into(), displayed.into())]);
+    let name = "profile-avatar-face";
+    assert_eq!(current(), root);
+    {
+        let _scope = enter_native(10, name, Some(14), 0, &[], BTreeMap::new);
+        record_avatar(10, name, Some(15), vars());
+        record_avatar(11, name, Some(14), vars());
+        record_avatar(10, "other", Some(14), vars());
+        assert_eq!(current(), root);
+        record_avatar(10, name, Some(14), vars());
+        assert_eq!(current(), style::parse("background-image", displayed));
+    }
+    let _next = enter_native(10, name, Some(14), 0, &[], BTreeMap::new);
+    assert_eq!(current(), root);
+}
+
+#[test]
+fn native_key_reaches_picture_rules_before_the_parent_style_is_resolved() {
+    let sheet = compile(
+        r#"
+        #dm-row-frame[data-native-key="848339671629299742"] {
+            --avatar: url("https://a.test/avatar.png");
+        }
+        #dm-row-frame[data-native-key="848339671629299742"] > #dm-avatar {
+            background-image: var(--avatar);
+        }
+        "#,
+    );
+    let channel = 848339671629299742;
+    for key in [Some(channel), Some(channel + 1), None] {
+        let _row = enter_native(10, "dm-row-frame", key, 0, &[], BTreeMap::new);
+        let picture = || {
+            let mut image = None;
+            ANCESTORS.with_borrow(|path| {
+                visit_rules(
+                    &sheet,
+                    "dm-avatar",
+                    &Variables::new(),
+                    false,
+                    path,
+                    false,
+                    |_, value| {
+                        image = Some(value);
+                    },
+                );
+            });
+            image
+        };
+        let expected = (key == Some(channel))
+            .then(|| style::parse("background-image", r#"url("https://a.test/avatar.png")"#).unwrap());
+        assert_eq!(picture(), expected);
+        apply(10, "dm-row-frame", State::default(), |_, _| {});
+        assert_eq!(picture(), expected);
+    }
+}
+
+#[test]
+fn native_rows_match_without_a_provider_when_an_attribute_is_optional() {
+    let key = 848339671629299742;
+    let state = State {
+        native_key: Some(key),
+        hovered: true,
+        ..State::default()
+    };
+    for selector in [
+        r#":is([data-panel], [data-native-key="848339671629299742"]):hover"#,
+        r#"#dm-row-frame:not([data-hidden])"#,
+    ] {
+        let sheet = compile(&format!("{selector} {{ opacity: .5; }}"));
+        assert!(sheet.styles_ids, "{selector}");
+        let mut values = Vec::new();
+        visit_rules(
+            &sheet,
+            "dm-row-frame",
+            &Variables::new(),
+            state,
+            &[],
+            false,
+            |_, value| values.push(value),
+        );
+        assert_eq!(values, [style::Value::Scalar(1, 0.5)], "{selector}");
+    }
+    assert!(!compile("[data-panel] > #dm-row-frame { opacity: .5; }").styles_ids);
+}
+
 #[test]
 fn attribute_rules_use_live_values_specificity_and_importance() {
     let rules = compile(
@@ -2630,6 +2912,11 @@ fn div_selectors_distinguish_named_and_anonymous_children() {
         ("div", true, true),
         ("div[id]", true, false),
         ("div:not([id])", false, true),
+        (r#"[id="chat-row-42"]"#, true, false),
+        (r#"div[id^="chat-row-"][id$="42"]"#, true, false),
+        (r#"[id="CHAT-ROW-42" i]"#, true, false),
+        (r#"[id="chat-row-43"]"#, false, false),
+        (r#"[id=""]"#, false, false),
         ("#chat-row-*", true, false),
         ("#*row*42", true, false),
         ("#chat*chat-row-42", false, false),
@@ -2752,6 +3039,10 @@ fn selector_ancestry_keeps_child_boundaries_and_considers_farther_matches() {
 fn surface_css_scopes_interaction_only_when_each_actor_requires_attributes() {
     for (selector, hover_scope, focus_scope) in [
         ("[data-panel]:hover > *", true, true),
+        (r#"#dm-row-frame[data-native-key="77"]:hover"#, false, true),
+        ("[data-native-key]:focus-within", true, false),
+        (":is([data-native-key], [data-panel]):hover", false, true),
+        ("[data-native-key][data-panel]:hover", true, true),
         (
             ":is([data-rail], [data-sidebar]):not(:hover, :focus-within)",
             true,

@@ -557,7 +557,7 @@ mod runtime {
                         }
                     }
                     let scope = track.then(|| {
-                        surface_css::enter(inter as usize, id, drawable as usize, &[], || {
+                        surface_css::enter_native(inter as usize, id, key, drawable as usize, &[], || {
                             sites
                                 .children
                                 .map(|field| {

@@ -3,6 +3,9 @@
     all(target_os = "macos", target_arch = "x86_64")
 ))]
 mod badge_directory;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod button_foreground;
+pub(crate) mod entity;
 mod intern;
 pub(crate) mod locate;
 pub(crate) mod menu_label;
@@ -14,6 +17,8 @@ pub mod platform;
 mod scroll_offset;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod selectable;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) use selectable::CodeColors;
 #[cfg(any(
     all(any(windows, target_os = "linux"), target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
@@ -135,11 +140,17 @@ mod surface_transform;
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod surface_transition;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_hooks::{animation_frame, current_draw_view};
+pub(crate) use surface_refs::composer_focused;
+pub(crate) use surface_transition::animate_text_color;
 mod widgets;
 
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ops::ControlFlow;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -167,12 +178,16 @@ pub use locate::{
 use locate::{decode_arm64, direct_calls, unwrap_arm64_call};
 #[cfg(any(windows, target_os = "macos"))]
 pub use modal::ViewRefusal;
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) use modal::input_field_anchors;
 pub use modal::{
     Ask, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, close_view_modal, forget_text_inputs,
     open_custom_view_modal, open_plugin_confirm, open_plugin_info, prepare_modals, redraw_view, remember_workspace,
     render_app, set_view_modal_meta,
 };
 pub(crate) use modal::{close_view_modal_if, workspace_id};
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use modal::{field_constructor, seed_new_field};
 #[cfg(test)]
 pub use modal::{has_text_input, remember_text_input};
 pub(crate) use scroll_offset::ScrollOffset;
@@ -180,13 +195,6 @@ pub(crate) use scroll_offset::ScrollOffset;
 pub(crate) use widgets::MENU_SURFACE;
 pub(crate) use widgets::MenuMark;
 pub use widgets::{Choice, LAST_PRESS, slider_value};
-
-pub(crate) fn click_count() -> u32 {
-    LAST_PRESS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .map_or(1, |press| press.1)
-}
 
 #[repr(C, align(8))]
 pub struct Div([u8; 0x88]);
@@ -196,6 +204,22 @@ struct Switch([u8; 0x260]);
 
 #[repr(C, align(16))]
 struct Button([u8; 0x400]);
+
+pub struct ButtonAppearance {
+    pub variant: u8,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub foreground: Option<[f32; 4]>,
+}
+
+impl From<u8> for ButtonAppearance {
+    fn from(variant: u8) -> Self {
+        Self {
+            variant,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            foreground: None,
+        }
+    }
+}
 
 #[repr(C, align(16))]
 struct Svg([u8; 0x600]);
@@ -238,6 +262,8 @@ impl CallbackVtable {
 static SWITCH_CALLBACK: CallbackVtable = CallbackVtable::new(on_switch as *const c_void);
 static BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_button as *const c_void);
 static BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_for as *const c_void);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static BOUNDS_BUTTON_CALLBACK: CallbackVtable = CallbackVtable::new(on_bounds_button as *const c_void);
 static OWNED_BUTTON_FOR_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..BUTTON_FOR_CALLBACK
@@ -246,6 +272,46 @@ static OWNED_SWITCH_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..SWITCH_CALLBACK
 };
+
+// Keep typed plugin data on our own heap. The native callback's first word
+// owns one reference, even when several buttons share the same panel.
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct ButtonHandler<T>(T);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl<T: Fn() + Send + Sync + 'static> ButtonHandler<T> {
+    const VTABLE: CallbackVtable = CallbackVtable {
+        drop: Self::release,
+        ..CallbackVtable::new(Self::invoke as *const c_void)
+    };
+
+    fn capture(handler: T) -> ([usize; 3], &'static CallbackVtable) {
+        let owned = Arc::into_raw(Arc::new(Self(handler)));
+        ([owned as usize, 0, 0], &Self::VTABLE)
+    }
+
+    unsafe extern "C" fn release(action: *mut c_void) {
+        // SAFETY: Phoenix drops this capture once, releasing the count from capture.
+        unsafe { Arc::decrement_strong_count(*action.cast::<usize>() as *const Self) };
+    }
+
+    unsafe extern "C-unwind" fn invoke(
+        action: *const [usize; 3],
+        _event: *const c_void,
+        _window: *mut c_void,
+        _app: *mut c_void,
+    ) {
+        // SAFETY: this vtable belongs to the matching live capture. Keep a
+        // separate reference in case the handler removes its own control.
+        let handler = unsafe {
+            let raw = (*action)[0] as *const Self;
+            Arc::increment_strong_count(raw);
+            Arc::from_raw(raw)
+        };
+        (handler.0)();
+    }
+}
+
 /// What a switch calls when it changes: a handler and the text it hands the handler.
 pub struct SwitchAction {
     action: [usize; 3],
@@ -335,11 +401,9 @@ unsafe extern "C-unwind" fn on_button_for(
     struct ClickAppGuard;
     impl Drop for ClickAppGuard {
         fn drop(&mut self) {
-            CLICK_WINDOW.set(std::ptr::null_mut());
             CLICK_APP.store(0, Ordering::Relaxed);
         }
     }
-    CLICK_WINDOW.set(_window);
     CLICK_APP.store(app as usize, Ordering::Relaxed);
     let _guard = ClickAppGuard;
     // SAFETY: our GPUI closure captures a click handler and the text it is called with, which lives as long as the
@@ -356,6 +420,27 @@ unsafe extern "C-unwind" fn on_button_for(
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+type BoundsButton = fn([u64; 2], [f32; 4], *mut c_void, *mut c_void);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C-unwind" fn on_bounds_button(
+    action: *const [usize; 3],
+    bounds: *const [f32; 4],
+    _event: *const c_void,
+    window: *mut c_void,
+    app: *mut c_void,
+) {
+    if bounds.is_null() {
+        return;
+    }
+    // SAFETY: the native Bounds listener lends the bounds, Window and App only for this call.
+    unsafe {
+        let [click, first, second] = *action;
+        transmute::<usize, BoundsButton>(click)([first as u64, second as u64], bounds.read_unaligned(), window, app);
+    }
+}
+
 struct Controls {
     builders: Builders,
     switch_label: usize,
@@ -365,7 +450,6 @@ struct Controls {
 }
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
-static FALLBACK_LAYOUT: OnceLock<locate::Layout> = OnceLock::new();
 // StyleRefinement::default and the Interactivity hover_style, hitbox behaviour and
 // scroll_offset offsets. See docs/re/hover.md and docs/re/select.md.
 static HOVER: OnceLock<(usize, usize, usize, Option<usize>, usize)> = OnceLock::new();
@@ -388,7 +472,6 @@ const HOVER_TINT: [f32; 4] = [0.0, 0.0, 1.0, 0.10];
 static ICON_SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
 static CLICK_APP: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
-    pub(crate) static CLICK_WINDOW: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static IMAGE_APP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 static DIV_VTABLE: AtomicUsize = AtomicUsize::new(0);
@@ -402,13 +485,6 @@ pub fn is_ready() -> bool {
 
 pub(super) fn controls_ready() -> bool {
     BASICS.get().is_some() && CONTROLS.get().is_some()
-}
-
-fn style_layout() -> Option<&'static locate::Layout> {
-    CONTROLS
-        .get()
-        .map(|controls| &controls.builders.layout)
-        .or_else(|| FALLBACK_LAYOUT.get())
 }
 
 /// Returns the live GPUI `&mut App` pointer while inside a `button_for` / `slot_icon_button`
@@ -441,6 +517,13 @@ pub fn render_with_app<R>(app: *mut c_void, render: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(IMAGE_APP.replace(app as usize));
     render()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn drawing_picker_target() -> Option<crate::plugin_api::composer::picker::Target> {
+    // SAFETY: render_with_app borrows this thread's App for the current
+    // synchronous draw. Only the pane identity leaves the callback.
+    unsafe { crate::plugin_api::composer::picker::Target::active(IMAGE_APP.get() as *mut c_void) }
 }
 
 fn real_target(image: &Image, insn: &Insn) -> Option<usize> {
@@ -1022,6 +1105,12 @@ fn windows_arm64_notify_args(image: &Image, function: usize, end: usize) -> bool
     .unwrap_or(false)
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn test_view_notifications(image: &Image) -> Result<([usize; 2], usize), String> {
+    let (_, _, views, notify) = prepare_dismiss(image, locate::basics(image)?.into_any)?;
+    Ok((views, notify))
+}
+
 fn prepare_dismiss(image: &Image, into_any: usize) -> Result<(usize, usize, [usize; 2], usize), String> {
     let functions = |what: &str, file: &[u8], col: u32| -> Result<Vec<usize>, String> {
         let file_name = String::from_utf8_lossy(file);
@@ -1534,7 +1623,7 @@ fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize)
         .ok_or_else(|| "switch disabled field missing".to_owned())
 }
 
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn prepare_for_gif_picker(image: &Image) -> Result<(), String> {
     install(image)?;
     if !controls_ready() {
@@ -1550,10 +1639,6 @@ pub fn prepare(image: &Image) -> Result<(), String> {
         && let Some(controls) = CONTROLS.get()
     {
         artwork::ready(controls.builders.allocate);
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        if let Some(child) = selectable::locate(image) {
-            let _ = selectable::CHILD.set(child);
-        }
         #[cfg(any(
             all(windows, target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "x86_64")
@@ -1565,10 +1650,6 @@ pub fn prepare(image: &Image) -> Result<(), String> {
         if let Ok(sites) = surface_native_input::Sites::resolve(image) {
             let _ = surface_native_input::INPUT.set(sites);
         }
-    } else if FALLBACK_LAYOUT.get().is_none()
-        && let Ok(layout) = locate::Layout::resolve(image)
-    {
-        let _ = FALLBACK_LAYOUT.set(layout);
     }
     let _ = PREPARED.set(result.is_ok());
     result
@@ -1578,6 +1659,10 @@ fn prepare_controls(image: &Image) -> Result<(), String> {
     let basics = BASICS.get().ok_or("GPUI builders not located")?;
     let controls = controls(image, basics)?;
     artwork::ready(controls.builders.allocate);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Err(err) = menu_label::leyline::install(image, basics.div_child_text, controls.builders.layout.text_color) {
+        crate::log(&format!("Leyline menu label colors off: {err}"));
+    }
     if let Err(err) = menu_label::install(basics.div_child_text) {
         crate::log(&format!("menu label colors off: {err}"));
     }
@@ -1626,6 +1711,12 @@ fn prepare_controls(image: &Image) -> Result<(), String> {
     match prepare_button_fields(image, controls.builders.button_new, controls.builders.button_size) {
         Ok(fields) => {
             let _ = BUTTON_FIELDS.set(fields);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(colors) = button_foreground::locate(image, &controls.builders) {
+                let _ = button_foreground::FIELDS.set(colors);
+            } else {
+                crate::log("settings: native button foreground overrides unavailable");
+            }
         }
         Err(err) => crate::log(&format!("settings: button icons and disabled buttons off: {err}")),
     }
@@ -1663,6 +1754,9 @@ fn controls(image: &Image, basics: &Basics) -> Result<Controls, String> {
         size_of::<Button>(),
         size_of::<Svg>(),
     )?;
+    if builders.layout.decorations.is_none() {
+        crate::log("gpui: text decorations unavailable, italic, underline and strikethrough draw plain");
+    }
     let switches = direct_calls(image, anchor(image, b"a11y-image-descriptions")?, 0x300, false)?;
     // On Linux the setter sits one call below a wrapper. A setter can also drop the old value through a helper
     // that gets the field's address.
@@ -1891,38 +1985,6 @@ pub(super) fn observe_composer_expression(window: *mut c_void) {
     );
 }
 
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) use {surface_refs::composer_focused, surface_transition::animate_text_color};
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use surface_hooks::{animation_frame, current_draw_view};
-
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) fn current_draw_view() -> u64 {
-    Gpui::rendered_view_id(surface_scene::DRAW_WINDOW.get() as *mut _)
-}
-
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) fn animation_frame() -> Option<std::time::Instant> {
-    let window = surface_scene::DRAW_WINDOW.get();
-    // SAFETY: with_native_draw and render_with_app scope both borrows to the draw callback.
-    if window == 0
-        || unsafe { surface_animation::reduce_motion(IMAGE_APP.get()) || !surface_animation::request_frame(window) }
-    {
-        return None;
-    }
-    Some(std::time::Instant::now())
-}
-
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_controls_pinned() -> bool {
     surface_refs::composer_controls_pinned()
@@ -2043,6 +2105,16 @@ impl Gpui {
         self.callback(field, action, &BUTTON_FOR_CALLBACK);
     }
 
+    /// Installs a callback into a verified empty native Bounds listener field.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn bounds_click_handler(&self, field: *mut u8, ids: [u64; 2], click: BoundsButton) {
+        self.callback(
+            field,
+            [click as usize, ids[0] as usize, ids[1] as usize],
+            &BOUNDS_BUTTON_CALLBACK,
+        );
+    }
+
     pub(crate) fn header_bar_button(
         &self,
         parent: Div,
@@ -2051,6 +2123,9 @@ impl Gpui {
         title_bar: bool,
     ) -> Div {
         let box_size = 24.0;
+        if title_bar {
+            Self::remember_header_view();
+        }
         let icon_size = button.icon_size.unwrap_or(16.0).clamp(1.0, box_size);
         let (color, hover, _) = Self::bar_icon_colors(&serde_json::Value::Null, title_bar);
         let color = if button.selected { hover } else { color };
@@ -2182,8 +2257,9 @@ impl Gpui {
             wide,
             icon,
             disabled,
-            None,
-            Some((action, &BUTTON_CALLBACK)),
+            false,
+            action,
+            &BUTTON_CALLBACK,
         )
     }
 
@@ -2208,9 +2284,15 @@ impl Gpui {
             false,
             icon,
             false,
-            None,
-            Some((action, &BUTTON_FOR_CALLBACK)),
+            false,
+            action,
+            &BUTTON_FOR_CALLBACK,
         )
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    pub(crate) fn button_foreground_ready() -> bool {
+        button_foreground::FIELDS.get().is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2220,25 +2302,9 @@ impl Gpui {
         id: &'static str,
         arg: &str,
         label: &str,
-        variant: u8,
+        variant: impl Into<ButtonAppearance>,
         size: u8,
         icon: Option<&'static str>,
-        click: fn(&str),
-    ) -> Div {
-        self.button_for_owned(parent, id, arg, label, variant, size, icon, None, click)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn button_for_owned(
-        &self,
-        parent: Div,
-        id: &'static str,
-        arg: &str,
-        label: &str,
-        variant: u8,
-        size: u8,
-        icon: Option<&'static str>,
-        tooltip: Option<&str>,
         click: fn(&str),
     ) -> Div {
         let [arg, len] = leaked_text::leak(arg);
@@ -2251,9 +2317,22 @@ impl Gpui {
             false,
             icon,
             false,
-            tooltip,
-            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
+            false,
+            [click as usize, arg, len],
+            &OWNED_BUTTON_FOR_CALLBACK,
         )
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn button_with_handler(
+        &self,
+        parent: Div,
+        id: &'static str,
+        label: &str,
+        click: impl Fn() + Send + Sync + 'static,
+    ) -> Div {
+        let (action, vtable) = ButtonHandler::capture(click);
+        self.any_button_with(parent, id, label, 1, 0, false, None, false, false, action, vtable)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2277,8 +2356,9 @@ impl Gpui {
             false,
             None,
             disabled,
-            None,
-            Some((action, &BUTTON_FOR_CALLBACK)),
+            false,
+            action,
+            &BUTTON_FOR_CALLBACK,
         )
     }
 
@@ -2291,24 +2371,7 @@ impl Gpui {
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
-        self.any_button_with(
-            parent,
-            id,
-            label,
-            variant,
-            1,
-            false,
-            None,
-            false,
-            None,
-            Some((action, vtable)),
-        )
-    }
-
-    fn tooltip_fields() -> Option<(usize, usize)> {
-        let &(text, position) = modal::TOOLTIP.get()?;
-        let size = CONTROLS.get()?.builders.button_size;
-        (text.checked_add(size_of::<SharedString>())? <= size && position < size).then_some((text, position))
+        self.any_button_with(parent, id, label, variant, 1, false, None, false, false, action, vtable)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2317,13 +2380,14 @@ impl Gpui {
         mut parent: Div,
         id: &'static str,
         label: &str,
-        variant: u8,
+        variant: impl Into<ButtonAppearance>,
         size: u8,
         wide: bool,
         icon: Option<&'static str>,
         disabled: bool,
-        tooltip: Option<&str>,
-        callback: Option<([usize; 3], &'static CallbackVtable)>,
+        tooltip: bool,
+        action: [usize; 3],
+        vtable: &'static CallbackVtable,
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
@@ -2354,7 +2418,15 @@ impl Gpui {
                     0,
                 ],
             );
-            button.0[builders.button_variant] = variant;
+            let appearance = variant.into();
+            button.0[builders.button_variant] = appearance.variant;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some([h, s, l, a]) = appearance.foreground
+                && let Some(fields) = button_foreground::FIELDS.get()
+            {
+                let rgba = super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8);
+                fields.apply(&mut button, rgba);
+            }
             button.0[controls.button_scale] = size;
             if let (true, Some(at)) = (wide, controls.button_wide) {
                 button.0[at] = 1;
@@ -2365,21 +2437,11 @@ impl Gpui {
             if let (true, Some(&(_, at))) = (disabled, BUTTON_FIELDS.get()) {
                 button.0[at] = 1;
             }
-            if let Some(hint) = tooltip
-                && let Some((at, position)) = Self::tooltip_fields()
-            {
-                if hint != label {
-                    // SAFETY: the fresh button owns its initially empty Option<SharedString>.
-                    button
-                        .0
-                        .as_mut_ptr()
-                        .add(at)
-                        .cast::<SharedString>()
-                        .write_unaligned(SharedString::owned(hint));
-                }
+            // With a position and no text Mana shows the label.
+            if let (true, Some(&(_, position))) = (tooltip, modal::TOOLTIP.get()) {
                 button.0[position] = 0;
             }
-            if !disabled && let Some((action, vtable)) = callback {
+            if !disabled {
                 self.callback(button.0.as_mut_ptr().add(builders.button_click), action, vtable);
             }
             let child_fn = BASICS.get().unwrap().div_child_button;
@@ -2454,15 +2516,12 @@ impl Gpui {
     }
 
     pub fn style(&self, mut div: Div, apply: impl FnOnce(Style)) -> Div {
-        let (Some(basics), Some(layout)) = (BASICS.get(), style_layout()) else {
-            return div;
-        };
         // SAFETY: the ActionRow style accessor returns this Div's live refinement.
         unsafe {
-            let style_mut: extern "C" fn(*mut u8) -> *mut u8 = transmute(basics.style_mut);
+            let style_mut: extern "C" fn(*mut u8) -> *mut u8 = transmute(BASICS.get().unwrap().style_mut);
             apply(Style {
                 ptr: style_mut(div.0.as_mut_ptr()),
-                layout,
+                layout: &CONTROLS.get().unwrap().builders.layout,
             });
         }
         div
@@ -2636,6 +2695,23 @@ impl Gpui {
         self.child(card, mascot)
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn view_images_available() -> bool {
+        is_ready()
+            && DISMISS.get().is_some()
+            && surface_hooks::drawing_views_available()
+            && CONTROLS.get().is_some_and(|controls| controls.builders.raster.is_ok())
+    }
+
+    pub(crate) fn raster_ready(&self) -> bool {
+        CONTROLS.get().is_some_and(|controls| {
+            controls.builders.raster.as_ref().is_ok_and(|raster| match raster.last {
+                RasterArg::Location => BASICS.get().is_some_and(|basics| basics.location != 0),
+                RasterArg::App => IMAGE_APP.get() != 0,
+            })
+        })
+    }
+
     pub fn button_image(&self, node: &serde_json::Value, box_size: f32) -> Option<(Div, f32)> {
         let light = node["imageLight"]
             .as_str()
@@ -2646,8 +2722,7 @@ impl Gpui {
         if node["disabled"] == true || !(platform || bundled) {
             return None;
         }
-        let raster = CONTROLS.get()?.builders.raster.as_ref().ok()?;
-        if matches!(raster.last, RasterArg::App) && IMAGE_APP.get() == 0 {
+        if !self.raster_ready() {
             return None;
         }
         let size = node["imageSize"].as_f64().map(|size| size.clamp(1.0, 128.0) as f32);
@@ -2773,10 +2848,7 @@ impl Gpui {
                     [asset.as_ptr() as usize, asset.len(), last, 0, 0, 0, 0, 0],
                 );
             }
-            #[cfg(any(
-                all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-                all(target_os = "macos", target_arch = "aarch64")
-            ))]
+            #[cfg(all(windows, target_arch = "x86_64"))]
             if let (Some(id), Some(&(_, offset, ..))) = (_animation_id, DISMISS.get()) {
                 // Img and Div start with GPUI's Interactivity. A native Img needs an
                 // ElementId to keep its frame index and schedule further frames.
@@ -2838,7 +2910,7 @@ impl Gpui {
 
     /// # Safety
     /// A non-null window must be borrowed from the current native render callback.
-    pub(super) unsafe fn layout_viewport(window: *mut c_void) -> Option<[f32; 2]> {
+    pub(crate) unsafe fn layout_viewport(window: *mut c_void) -> Option<[f32; 2]> {
         #[cfg(any(
             all(any(windows, target_os = "linux"), target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
@@ -2873,6 +2945,16 @@ impl Gpui {
         })
     }
 
+    /// An icon that does not take pointer events, so a click lands on the element behind it.
+    pub fn icon(&self, asset: &'static str, size: f32, color: [f32; 4]) -> Div {
+        let group = self.style(self.div(), |style| style.px::<2>(style.layout.size, size));
+        self.svg_layer(group, asset, |style| {
+            style.px::<4>(style.layout.inset, 0.0);
+            style.px::<2>(style.layout.size, size);
+            style.put(style.layout.text_color + 4, color);
+        })
+    }
+
     pub fn has_icon(&self, path: &str) -> bool {
         if path.starts_with("equicord/") && path.ends_with(".svg") {
             return crate::components::artwork::has(path);
@@ -2880,7 +2962,10 @@ impl Gpui {
         if !(path.starts_with("icons/") && path.ends_with(".svg")) {
             return false;
         }
-        ICON_SET.get().is_none_or(|set| set.contains(path))
+        match ICON_SET.get() {
+            Some(set) => set.contains(path),
+            None => true,
+        }
     }
 
     pub fn icon_id(path: &str) -> Option<u16> {
@@ -2888,7 +2973,10 @@ impl Gpui {
     }
 
     pub fn style_at(ptr: *mut u8) -> Option<Style> {
-        style_layout().map(|layout| Style { ptr, layout })
+        CONTROLS.get().map(|controls| Style {
+            ptr,
+            layout: &controls.builders.layout,
+        })
     }
 
     pub fn valid_icon(&self, meta: &serde_json::Value) -> Option<&'static str> {
@@ -2994,7 +3082,7 @@ impl Gpui {
     /// An invisible button over the whole of the div it is put in, for the tooltip and the click.
     pub fn cover_button(&self, arg: &'static str, tooltip: &str, size: u8, click: fn(&'static str)) -> Div {
         let action = [click as usize, arg.as_ptr() as usize, arg.len()];
-        self.cover(arg, tooltip, size, Some((action, &BUTTON_FOR_CALLBACK)))
+        self.cover(arg, tooltip, size, Some(action), &BUTTON_FOR_CALLBACK)
     }
 
     pub fn cover_button_owned(&self, id: &'static str, arg: &str, tooltip: &str, size: u8, click: fn(&str)) -> Div {
@@ -3003,15 +3091,27 @@ impl Gpui {
             id,
             tooltip,
             size,
-            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
+            Some([click as usize, arg, len]),
+            &OWNED_BUTTON_FOR_CALLBACK,
         )
     }
 
+    /// Passive badges use Mana's disabled tooltip without a click listener.
+    /// Leave the visible badge alone if the native fields are unavailable.
+    pub(crate) fn badge_cover(&self, id: &'static str, arg: Option<&str>, label: &str, click: fn(&str)) -> Option<Div> {
+        if let Some(arg) = arg {
+            return Some(self.cover_button_owned(id, arg, label, 0, click));
+        }
+        BUTTON_FIELDS.get()?;
+        modal::TOOLTIP.get()?;
+        (!label.is_empty()).then(|| self.cover(id, label, 0, None, &OWNED_BUTTON_FOR_CALLBACK))
+    }
+
     pub(crate) fn with_tooltip(&self, content: Div, id: &'static str, tooltip: &str) -> Div {
-        if tooltip.is_empty() || Self::tooltip_fields().is_none() {
+        if tooltip.is_empty() || modal::TOOLTIP.get().is_none() {
             return content;
         }
-        self.child(content, self.cover(id, tooltip, 0, None))
+        self.child(content, self.cover(id, tooltip, 0, None, &OWNED_BUTTON_FOR_CALLBACK))
     }
 
     fn cover(
@@ -3019,7 +3119,8 @@ impl Gpui {
         id: &'static str,
         tooltip: &str,
         size: u8,
-        callback: Option<([usize; 3], &'static CallbackVtable)>,
+        action: Option<[usize; 3]>,
+        vtable: &'static CallbackVtable,
     ) -> Div {
         let button = self.any_button_with(
             self.div(),
@@ -3029,9 +3130,10 @@ impl Gpui {
             size,
             true,
             None,
-            false,
-            (!tooltip.is_empty()).then_some(tooltip),
-            callback,
+            action.is_none(),
+            !tooltip.is_empty(),
+            action.unwrap_or_default(),
+            vtable,
         );
         self.style(self.flex(button), |style| {
             style.put(style.layout.align_items, 4u8); // Center
@@ -3570,6 +3672,28 @@ mod tests {
         assert_eq!(color, Gpui::slot_icon_colors(&serde_json::Value::Null).0);
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_typed_button_holds_one_capture_until_its_native_drop() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let (mut action, vtable) = ButtonHandler::capture(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        // SAFETY: the matching action remains live across two calls and is dropped once.
+        unsafe {
+            let invoke: unsafe extern "C-unwind" fn(*const [usize; 3], *const c_void, *mut c_void, *mut c_void) =
+                transmute(vtable.call);
+            for _ in 0..2 {
+                invoke(&action, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            assert_eq!(Arc::strong_count(&calls), 2);
+            (vtable.drop)((&raw mut action).cast());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(Arc::strong_count(&calls), 1);
+    }
+
     #[test]
     fn an_owned_button_hands_its_copy_to_the_handler_and_frees_it() {
         let arg = String::from("remove:390884143749136386");
@@ -3750,14 +3874,6 @@ mod tests {
             pins.pin("button_scale_offset", Offset(controls.button_scale));
             pins.pin("button_wide_offset", controls.button_wide.map(Offset));
         }
-    }
-
-    #[test]
-    fn style_skips_callback_without_controls() {
-        let mut called = false;
-        let div = Gpui::new(0).style(Div([0x5a; 0x88]), |_| called = true);
-        assert!(!called);
-        assert_eq!(div.0, [0x5a; 0x88]);
     }
 
     #[test]

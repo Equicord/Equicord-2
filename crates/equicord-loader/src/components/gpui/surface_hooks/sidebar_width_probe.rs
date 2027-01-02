@@ -117,6 +117,15 @@ struct WidthMotion {
 
 pub(super) struct FrameScope(Option<Frame>);
 
+impl super::Gpui {
+    /// Both the full Window draw and the root-only fallback own this native
+    /// Window for the lifetime of FrameScope, including nested Leyline layout.
+    pub(crate) fn drawing_view_id() -> u64 {
+        DRAW.get()
+            .map_or(0, |frame| Self::rendered_view_id(frame.window as *mut _))
+    }
+}
+
 impl Drop for FrameScope {
     fn drop(&mut self) {
         if let Some(frame) = DRAW.replace(self.0.take()) {

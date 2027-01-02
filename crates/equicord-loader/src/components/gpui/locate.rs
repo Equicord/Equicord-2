@@ -111,6 +111,36 @@ impl Style {
     pub fn flex_shrink(&self, value: f32) {
         self.put(self.layout.flex_shrink, (u64::from(value.to_bits()) << 32) | 1);
     }
+
+    /// Text in this Div draws italic. Builds without the field keep plain text.
+    pub fn italic(&self) {
+        let Some(at) = self.layout.decorations else {
+            return;
+        };
+        self.put(at.font_style, ITALIC);
+    }
+
+    /// Text in this Div draws underlined in its own colour. Builds without the field keep plain text.
+    pub fn underline(&self) {
+        let Some(at) = self.layout.decorations else {
+            return;
+        };
+        self.put(
+            at.underline,
+            Underline {
+                line: Line::plain(),
+                wavy: false,
+            },
+        );
+    }
+
+    /// Text in this Div draws struck through in its own colour. Builds without the field keep plain text.
+    pub fn strikethrough(&self) {
+        let Some(at) = self.layout.decorations else {
+            return;
+        };
+        self.put(at.strikethrough, Line::plain());
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -164,7 +194,9 @@ pub struct Raster {
 }
 
 fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<usize> {
-    let input = argument_after_output(image, 1).ok()?;
+    if !cfg!(all(windows, target_arch = "x86_64")) || image.arm64 {
+        return None;
+    }
     let (_, end) = image.function_bounds(construct)?;
     // The Img constructor initializes the adjacent Contain and grayscale fields with one store.
     let (mut fits, mut finalize) = (Vec::new(), None);
@@ -176,20 +208,14 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
                 fits.push(state.address(mem, 0));
             }
             Op::Call(target) if fits.len() == 1 && finalize.is_none() => {
-                finalize = Some((target, fits[0], state.value(input)));
+                finalize = Some((target, fits[0], state.argument(2)));
             }
             _ => {}
         }
         ControlFlow::Continue(())
     });
-    let ([_], Some((target, Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
+    let ([_], Some((Target::Direct(finalizer), Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
         return None;
-    };
-    // Linux calls the finalizer through its GOT slot.
-    let finalizer = match target {
-        Target::Direct(at) => at,
-        Target::Slot(slot) => image.slot(slot, Slots::InImage)?,
-        Target::Register(_) | Target::Memory(_) => return None,
     };
     let offset = fit - img;
     if offset <= 0 || offset + 8 > extent as i64 {
@@ -214,6 +240,11 @@ struct RasterCall {
     target: usize,
     output: Value,
     arguments: [Value; 3],
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn tested_raster(image: &Image) -> Result<Raster, String> {
+    Raster::resolve(image, size_of::<super::Svg>())
 }
 
 impl Raster {
@@ -441,10 +472,108 @@ pub struct Layout {
     pub flex_shrink: usize,
     pub display: usize,
     pub mouse_cursor: usize,
+    pub decorations: Option<Decorations>,
+}
+
+/// Where a Div's text refinement keeps the font style, underline and
+/// strikethrough. `Style::italic`, `underline` and `strikethrough` write them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decorations {
+    pub font_style: usize,
+    pub underline: usize,
+    pub strikethrough: usize,
+}
+
+// GPUI's Option<FontStyle> is one byte with None at 0xff, and Italic is 1.
+// Option<UnderlineStyle> and Option<StrikethroughStyle> start with the tag of
+// their own optional colour, 0 for none and 1 for some, and are None as a
+// whole at 2. Then the colour, the thickness and for an underline `wavy`.
+const FONT_STYLE_NONE: u64 = 0xff;
+const ITALIC: u8 = 1;
+const LINE_NONE: u64 = 2;
+
+#[repr(C)]
+struct Line {
+    color: u32,
+    hsla: [f32; 4],
+    thickness: f32,
+}
+
+#[repr(C)]
+struct Underline {
+    line: Line,
+    wavy: bool,
+}
+
+impl Line {
+    fn plain() -> Self {
+        // No colour of its own, so GPUI draws the line in the text colour.
+        Self {
+            color: 0,
+            hsla: [0.0; 4],
+            thickness: zoom(),
+        }
+    }
+}
+
+impl Decorations {
+    // Each field's Debug vtable gives its size, and the Option formatter
+    // tests the None niche first. A change to either keeps plain text.
+    fn resolve(image: &Image, fields: &TypedFields) -> Option<Self> {
+        let field = |name: &[u8], size: usize, width: u8, none: u64| {
+            let &(offset, Some(vtable)) = fields.get(name)? else {
+                return None;
+            };
+            let fmt = image.slot(vtable + 3 * size_of::<usize>(), Slots::InCode)?;
+            (image.read_uint(vtable + size_of::<usize>(), size_of::<usize>())? == size
+                && none_niche(image, fmt)? == (width, none))
+                .then_some(offset)
+        };
+        Some(Self {
+            font_style: field(b"font_style", 1, 1, FONT_STYLE_NONE)?,
+            underline: field(b"underline", size_of::<Underline>(), 4, LINE_NONE)?,
+            strikethrough: field(b"strikethrough", size_of::<Line>(), 4, LINE_NONE)?,
+        })
+    }
+}
+
+// A formatter's fields by name, with their offset and Debug vtable.
+type TypedFields<'a> = HashMap<&'a [u8], (usize, Option<usize>)>;
+
+// The first test in an Option's Debug formatter, the width and value it
+// compares the start of the Option with.
+fn none_niche(image: &Image, fmt: usize) -> Option<(u8, u64)> {
+    let (start, end) = image.function_bounds(fmt)?;
+    flow::walk(image, start, end, |insn, state| {
+        let Some(test) = state.test(insn) else {
+            return ControlFlow::Continue(());
+        };
+        let found = match (test.lhs, test.rhs) {
+            (
+                Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset: 0,
+                    size,
+                },
+                Value::Constant(value),
+            ) if size == test.size && size <= 8 => Some((size, value & (u64::MAX >> (64 - 8 * u32::from(size))))),
+            _ => None,
+        };
+        ControlFlow::Break(found)
+    })
+    .flatten()
 }
 
 impl Layout {
     fn fields(image: &Image, formatter: usize) -> Result<HashMap<&[u8], usize>, String> {
+        Ok(Self::typed_fields(image, formatter)?
+            .into_iter()
+            .map(|(name, (offset, _))| (name, offset))
+            .collect())
+    }
+
+    // Each field the formatter prints, with its offset and Debug vtable.
+    fn typed_fields(image: &Image, formatter: usize) -> Result<TypedFields<'_>, String> {
         let (start, end) = image
             .function_bounds(formatter)
             .ok_or("style formatter bounds missing")?;
@@ -463,7 +592,11 @@ impl Layout {
                 }
                 && let Some(field) = image.read(name, length as usize)
             {
-                fields.insert(field, offset);
+                let vtable = match state.argument(4) {
+                    Value::Address(at) => Some(at),
+                    _ => None,
+                };
+                fields.insert(field, (offset, vtable));
             }
             ControlFlow::Continue(())
         });
@@ -471,91 +604,6 @@ impl Layout {
     }
 
     pub(crate) fn resolve(image: &Image) -> Result<Self, String> {
-        image
-            .cached_locate(
-                "gpui::layout",
-                |&(formatter, ref layout): &(usize, Layout), w| {
-                    w.proof_code(formatter);
-                    w.usize(layout.size);
-                    w.usize(layout.max_size);
-                    w.opt_usize(layout.margin);
-                    w.opt_usize(layout.flex_direction);
-                    w.opt_usize(layout.align_self);
-                    w.usize(layout.padding);
-                    w.usize(layout.gap);
-                    w.usize(layout.align_items);
-                    w.usize(layout.justify_content);
-                    w.usize(layout.corner_radii);
-                    w.opt_usize(layout.box_shadow);
-                    w.usize(layout.border_widths);
-                    w.usize(layout.border_color);
-                    w.usize(layout.background);
-                    w.usize(layout.position);
-                    w.usize(layout.inset);
-                    w.usize(layout.text_color);
-                    w.opt_usize(layout.font_family);
-                    w.usize(layout.font_size);
-                    w.usize(layout.font_weight);
-                    w.usize(layout.line_height);
-                    w.usize(layout.white_space);
-                    w.usize(layout.text_overflow);
-                    w.usize(layout.line_clamp);
-                    w.usize(layout.min_size);
-                    w.usize(layout.overflow);
-                    w.usize(layout.opacity);
-                    w.usize(layout.flex_wrap);
-                    w.usize(layout.flex_basis);
-                    w.usize(layout.flex_grow);
-                    w.usize(layout.flex_shrink);
-                    w.usize(layout.display);
-                    w.usize(layout.mouse_cursor);
-                },
-                |r| {
-                    Some((
-                        0,
-                        Layout {
-                            size: r.usize()?,
-                            max_size: r.usize()?,
-                            margin: r.opt_usize()?,
-                            flex_direction: r.opt_usize()?,
-                            align_self: r.opt_usize()?,
-                            padding: r.usize()?,
-                            gap: r.usize()?,
-                            align_items: r.usize()?,
-                            justify_content: r.usize()?,
-                            corner_radii: r.usize()?,
-                            box_shadow: r.opt_usize()?,
-                            border_widths: r.usize()?,
-                            border_color: r.usize()?,
-                            background: r.usize()?,
-                            position: r.usize()?,
-                            inset: r.usize()?,
-                            text_color: r.usize()?,
-                            font_family: r.opt_usize()?,
-                            font_size: r.usize()?,
-                            font_weight: r.usize()?,
-                            line_height: r.usize()?,
-                            white_space: r.usize()?,
-                            text_overflow: r.usize()?,
-                            line_clamp: r.usize()?,
-                            min_size: r.usize()?,
-                            overflow: r.usize()?,
-                            opacity: r.usize()?,
-                            flex_wrap: r.usize()?,
-                            flex_basis: r.usize()?,
-                            flex_grow: r.usize()?,
-                            flex_shrink: r.usize()?,
-                            display: r.usize()?,
-                            mouse_cursor: r.usize()?,
-                        },
-                    ))
-                },
-                || Self::resolve_uncached(image),
-            )
-            .map(|(_, layout)| layout)
-    }
-
-    fn resolve_uncached(image: &Image) -> Result<(usize, Self), String> {
         let formatter = anchor(image, b"StyleRefinement")?;
         let fields = Self::fields(image, formatter)?;
         let at = |field: &[u8]| {
@@ -564,51 +612,54 @@ impl Layout {
                 .copied()
                 .ok_or_else(|| format!("style formatter field {} missing", String::from_utf8_lossy(field)))
         };
-        let text = Self::fields(image, anchor(image, b"TextStyleRefinement")?)?;
+        let text = Self::typed_fields(image, anchor(image, b"TextStyleRefinement")?)?;
         let text_base = at(b"text")?;
+        let decorations = Decorations::resolve(image, &text).map(|d| Decorations {
+            font_style: text_base + d.font_style,
+            underline: text_base + d.underline,
+            strikethrough: text_base + d.strikethrough,
+        });
         let text_field = |name: &[u8]| {
             text.get(name)
-                .map(|&at| text_base + at)
+                .map(|&(at, _)| text_base + at)
                 .ok_or_else(|| format!("text formatter field {} missing", String::from_utf8_lossy(name)))
         };
-        Ok((
-            formatter,
-            Self {
-                size: at(b"size")?,
-                max_size: at(b"max_size")?,
-                margin: fields.get(&b"margin"[..]).copied(),
-                flex_direction: fields.get(&b"flex_direction"[..]).copied(),
-                align_self: fields.get(&b"align_self"[..]).copied(),
-                padding: at(b"padding")?,
-                gap: at(b"gap")?,
-                align_items: at(b"align_items")?,
-                justify_content: at(b"justify_content")?,
-                corner_radii: at(b"corner_radii")?,
-                box_shadow: fields.get(&b"box_shadow"[..]).copied(),
-                border_widths: at(b"border_widths")?,
-                border_color: at(b"border_color")?,
-                background: at(b"background")?,
-                position: at(b"position")?,
-                inset: at(b"inset")?,
-                text_color: text_field(b"color")?,
-                font_family: text.get(&b"font_family"[..]).map(|&at| text_base + at),
-                font_size: text_field(b"font_size")?,
-                font_weight: text_field(b"font_weight")?,
-                line_height: text_field(b"line_height")?,
-                white_space: text_field(b"white_space")?,
-                text_overflow: text_field(b"text_overflow")?,
-                line_clamp: text_field(b"line_clamp")?,
-                min_size: at(b"min_size")?,
-                overflow: at(b"overflow")?,
-                opacity: at(b"opacity")?,
-                flex_wrap: at(b"flex_wrap")?,
-                flex_basis: at(b"flex_basis")?,
-                flex_grow: at(b"flex_grow")?,
-                flex_shrink: at(b"flex_shrink")?,
-                display: at(b"display")?,
-                mouse_cursor: at(b"mouse_cursor")?,
-            },
-        ))
+        Ok(Self {
+            size: at(b"size")?,
+            max_size: at(b"max_size")?,
+            margin: fields.get(&b"margin"[..]).copied(),
+            flex_direction: fields.get(&b"flex_direction"[..]).copied(),
+            align_self: fields.get(&b"align_self"[..]).copied(),
+            padding: at(b"padding")?,
+            gap: at(b"gap")?,
+            align_items: at(b"align_items")?,
+            justify_content: at(b"justify_content")?,
+            corner_radii: at(b"corner_radii")?,
+            box_shadow: fields.get(&b"box_shadow"[..]).copied(),
+            border_widths: at(b"border_widths")?,
+            border_color: at(b"border_color")?,
+            background: at(b"background")?,
+            position: at(b"position")?,
+            inset: at(b"inset")?,
+            text_color: text_field(b"color")?,
+            font_family: text.get(&b"font_family"[..]).map(|&(at, _)| text_base + at),
+            font_size: text_field(b"font_size")?,
+            font_weight: text_field(b"font_weight")?,
+            line_height: text_field(b"line_height")?,
+            white_space: text_field(b"white_space")?,
+            text_overflow: text_field(b"text_overflow")?,
+            line_clamp: text_field(b"line_clamp")?,
+            min_size: at(b"min_size")?,
+            overflow: at(b"overflow")?,
+            opacity: at(b"opacity")?,
+            flex_wrap: at(b"flex_wrap")?,
+            flex_basis: at(b"flex_basis")?,
+            flex_grow: at(b"flex_grow")?,
+            flex_shrink: at(b"flex_shrink")?,
+            display: at(b"display")?,
+            mouse_cursor: at(b"mouse_cursor")?,
+            decorations,
+        })
     }
 }
 
@@ -732,53 +783,35 @@ pub(super) fn unwrap_arm64_call(image: &Image, caller: usize, mut target: usize)
             if !(code.base..code.base + code.size).contains(&dest) {
                 return true;
             }
-            let Some(&word) = image.read(dest, 4).and_then(|bytes| bytes.first_chunk::<4>()) else {
+            let Ok(first) = decode_arm64(image, dest, 4) else {
                 return false;
             };
-            let w = u32::from_le_bytes(word);
-            if w & 0xFC00_0000 == 0x1400_0000 {
-                let imm = (((w as i32) << 6) >> 6) as isize * 4;
-                dest = dest.wrapping_add(imm as usize);
+            if let [(_, Ins::B(next))] = first[..] {
+                dest = next;
             } else {
                 return false;
             }
         }
         !(code.base..code.base + code.size).contains(&dest)
     };
-    let is_pe = image.read(image.base, 2) == Some(b"MZ");
     for hop in 0..4 {
         if !(code.base..code.base + code.size).contains(&target) {
             return None;
         }
-        let bytes = image.read(target, 40)?;
-        let words = bytes.as_chunks::<4>().0;
-        let w0 = u32::from_le_bytes(words[0]);
-        // Fast-path standard function prologues (`sub sp, sp, #imm` or 64-bit `stp x29, x30, ...`) without
-        // decoding all 10 instructions (Windows ARM64 veneers start with `adrp x16`).
-        if (w0 & 0xFF80_03FF == 0xD100_03FF && w0 & 0x003F_FC00 != 0)
-            || w0 & 0xFFC0_7FFF == 0xA900_7BFD
-            || w0 & 0xFFC0_7FFF == 0xA980_7BFD
+        let insns = decode_arm64(image, target, 40).ok()?;
+        if let [(_, first), (_, second), (_, third), ..] = insns[..]
+            && let Some(dest) = arm64::veneer(first, second, third)
+            && image.read(image.base, 2) == Some(b"MZ")
         {
-            return Some(target);
+            target = dest;
+            continue;
         }
-        if is_pe && w0 & 0x9F00_001F == 0x9000_0010 {
-            let first = arm64::decode(w0, target);
-            let second = arm64::decode(u32::from_le_bytes(words[1]), target + 4);
-            let third = arm64::decode(u32::from_le_bytes(words[2]), target + 8);
-            if let Some(dest) = arm64::veneer(first, second, third) {
-                target = dest;
-                continue;
-            }
-        }
-        let mut insns = [Ins::Other; 10];
         let mut followed = None;
         let mut mutates_mem = false;
         let mut uses_caller_frame = false;
         let mut reads_arg_reg = false;
         let mut writes_x0 = false;
-        for (i, chunk) in words.iter().enumerate() {
-            let ins = arm64::decode(u32::from_le_bytes(*chunk), target + i * 4);
-            insns[i] = ins;
+        for (i, &(_, ins)) in insns.iter().enumerate() {
             match ins {
                 Ins::Ret => {
                     // Filter out LLVM machine-outlined snippets (always >= 1 insn before `ret`;
@@ -799,11 +832,11 @@ pub(super) fn unwrap_arm64_call(image: &Image, caller: usize, mut target: usize)
                 }
                 Ins::B(dest)
                     if i == 0
-                        || (i == 1 && matches!(insns[0], Ins::Mov { .. }))
+                        || (i == 1 && matches!(insns[0].1, Ins::Mov { .. }))
                         || (i <= 3
                             && writes_x0
                             && !reads_arg_reg
-                            && insns[..i].iter().all(|w| matches!(w, Ins::Mov { .. })))
+                            && insns[..i].iter().all(|&(_, w)| matches!(w, Ins::Mov { .. })))
                         || (i < 10
                             && !mutates_mem
                             && (uses_caller_frame
@@ -919,30 +952,17 @@ pub(super) fn unwrap_arm64_call(image: &Image, caller: usize, mut target: usize)
 
 pub fn direct_calls(image: &Image, start: usize, len: usize, through_return: bool) -> Result<Vec<usize>, String> {
     if image.arm64 {
-        let bytes = image
-            .read(start, len)
-            .ok_or_else(|| format!("code outside image at {start:#x}"))?;
         let mut calls = Vec::new();
-        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let w = u32::from_le_bytes(*chunk);
-            if w & 0xFC00_0000 == 0x9400_0000 {
-                let pc = start + i * 4;
-                let imm = (((w as i32) << 6) >> 6) as isize * 4;
-                let target = pc.wrapping_add(imm as usize);
-                if let Some(real) = unwrap_arm64_call(image, pc, target) {
-                    calls.push(real);
-                }
-            } else if through_return {
-                if w & 0xFFFF_FC1F == 0xD65F_0000 || w == 0xD65F_0BFF || w == 0xD65F_0FFF {
-                    break;
-                }
-                if w & 0xFC00_0000 == 0x1400_0000 {
-                    let pc = start + i * 4;
-                    let imm = (((w as i32) << 6) >> 6) as isize * 4;
-                    if is_outlined_epilogue(image, pc.wrapping_add(imm as usize)) {
-                        break;
+        for (pc, ins) in decode_arm64(image, start, len)? {
+            match ins {
+                Ins::Ret if through_return => break,
+                Ins::B(target) if through_return && is_outlined_epilogue(image, target) => break,
+                Ins::Bl(target) => {
+                    if let Some(real) = unwrap_arm64_call(image, pc, target) {
+                        calls.push(real);
                     }
                 }
+                _ => {}
             }
         }
         return Ok(calls);
@@ -1268,45 +1288,6 @@ pub(crate) fn settings_row_calls(image: &Image) -> Result<(usize, Vec<usize>), S
 }
 
 pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
-    image.cached_locate(
-        "gpui::basics",
-        |b: &Basics, w| {
-            w.code(b.sign_in);
-            w.code(b.div_new);
-            w.addr(b.location);
-            w.code(b.div_flex);
-            w.code(b.flex_col);
-            w.code(b.style_mut);
-            w.code(b.text_block);
-            w.code(b.div_child);
-            w.code(b.div_child_button);
-            w.code(b.div_child_text);
-            w.code(b.into_any);
-            w.code(b.push);
-            w.usize(b.children);
-        },
-        |r| {
-            Some(Basics {
-                sign_in: r.code()?,
-                div_new: r.code()?,
-                location: r.addr()?,
-                div_flex: r.code()?,
-                flex_col: r.code()?,
-                style_mut: r.code()?,
-                text_block: r.code()?,
-                div_child: r.code()?,
-                div_child_button: r.code()?,
-                div_child_text: r.code()?,
-                into_any: r.code()?,
-                push: r.code()?,
-                children: r.usize()?,
-            })
-        },
-        || basics_uncached(image),
-    )
-}
-
-fn basics_uncached(image: &Image) -> Result<Basics, String> {
     let sign_in = anchor(image, b"phoenix-updates-sign-in")?;
     let (row, calls) = settings_row_calls(image)?;
     let [
@@ -1785,127 +1766,6 @@ pub(super) fn section_renderer(image: &Image) -> Result<usize, String> {
 }
 
 pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
-    let icon_key = icons.join(",");
-    let key = format!("gpui::sidebar::{icon_key}");
-    image.cached_locate(
-        &key,
-        |s: &Sidebar, w| {
-            w.code(s.render);
-            w.usize(match s.view {
-                SectionView::Argument => 0,
-                SectionView::Captured => 1,
-            });
-            w.code(s.nav);
-            w.usize(s.page_at);
-            w.code(s.label);
-            w.code(s.label_ctor);
-            w.code(s.normalize);
-            w.code(s.parent);
-            w.code(s.page_name);
-            w.code(s.write_str);
-            w.addr(s.table);
-            w.usize(s.table_end - s.table);
-            w.usize(s.entry);
-            w.usize(s.table_reads.len());
-            for tr in &s.table_reads {
-                w.code(tr.start);
-                w.code_slice(&tr.ends);
-            }
-            w.code_slice(&s.native_starts);
-            w.usize(s.bounds.len());
-            for b in &s.bounds {
-                w.code(b.at);
-                w.usize(b.limit as usize);
-            }
-            w.usize(usize::from(s.last_section));
-            w.usize(usize::from(s.last_native_page));
-            w.code_slice(&s.last_section_tests);
-            w.addr(s.icon_table);
-            w.code_slice(&s.icon_sites);
-            w.code_slice(&s.icon_offset_sites);
-            w.usize(s.icons.len());
-            for &icon in &s.icons {
-                w.usize(usize::from(icon));
-            }
-        },
-        |r| {
-            let render = r.code()?;
-            let view = match r.usize()? {
-                0 => SectionView::Argument,
-                1 => SectionView::Captured,
-                _ => return None,
-            };
-            let nav = r.code()?;
-            let page_at = r.usize()?;
-            let label = r.code()?;
-            let label_ctor = r.code()?;
-            let normalize = r.code()?;
-            let parent = r.code()?;
-            let page_name = r.code()?;
-            let write_str = r.code()?;
-            let table = r.addr()?;
-            let table_span = r.usize()?;
-            let table_end = table.checked_add(table_span)?;
-            let entry = r.usize()?;
-            let tr_len = r.count()?;
-            let mut table_reads = Vec::with_capacity(tr_len);
-            for _ in 0..tr_len {
-                table_reads.push(TableRead {
-                    start: r.code()?,
-                    ends: r.code_slice()?,
-                });
-            }
-            let native_starts = r.code_slice()?;
-            let b_len = r.count()?;
-            let mut bounds = Vec::with_capacity(b_len);
-            for _ in 0..b_len {
-                bounds.push(Bound {
-                    at: r.code()?,
-                    limit: u32::try_from(r.usize()?).ok()?,
-                });
-            }
-            let last_section = u8::try_from(r.usize()?).ok()?;
-            let last_native_page = u8::try_from(r.usize()?).ok()?;
-            let last_section_tests = r.code_slice()?;
-            let icon_table = r.addr()?;
-            let icon_sites = r.code_slice()?;
-            let icon_offset_sites = r.code_slice()?;
-            let ic_len = r.count()?;
-            let mut out_icons = Vec::with_capacity(ic_len);
-            for _ in 0..ic_len {
-                out_icons.push(u16::try_from(r.usize()?).ok()?);
-            }
-            Some(Sidebar {
-                render,
-                view,
-                nav,
-                page_at,
-                label,
-                label_ctor,
-                normalize,
-                parent,
-                page_name,
-                write_str,
-                table,
-                table_end,
-                entry,
-                table_reads,
-                native_starts,
-                bounds,
-                last_section,
-                last_native_page,
-                last_section_tests,
-                icon_table,
-                icon_sites,
-                icon_offset_sites,
-                icons: out_icons,
-            })
-        },
-        || sidebar_uncached(image, icons),
-    )
-}
-
-fn sidebar_uncached(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
     let render = section_renderer(image)?;
     let cpu = arguments::abi(image).map_err(|_| "settings section ABI unknown")?;
     let (args, _) = abi(image);
@@ -1968,15 +1828,35 @@ fn sidebar_uncached(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
 
     // The settings view stores a new page byte, then calls the nav bridge.
     let stores: Vec<(usize, usize)> = if image.arm64 {
-        image
-            .byte_store_offsets(page_at)
-            .ok_or("executable code range missing")?
-            .into_iter()
-            .map(|pc| (pc, pc + 4))
+        let code = image.code().ok_or("executable code range missing")?;
+        let words = code.read(code.base, code.size).ok_or("code outside image")?;
+        words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, word)| (code.base + i * 4, u32::from_le_bytes(*word)))
+            .filter(|&(pc, word)| {
+                matches!(
+                    arm64::decode(word, pc),
+                    Ins::Store {
+                        offset,
+                        size: 1,
+                        mode: Addressing::Offset,
+                        simd: false,
+                        ..
+                    } if offset as usize == page_at
+                )
+            })
+            .map(|(pc, _)| (pc, pc + 4))
             .collect()
     } else {
-        image
-            .byte_store_offsets(page_at)
+        let page_hits = if cfg!(windows) {
+            image.byte_store_offsets(page_at)
+        } else {
+            image.find_code(&(page_at as u32).to_le_bytes())
+        };
+        page_hits
             .unwrap_or_default()
             .into_iter()
             .flat_map(|hit| [(hit.wrapping_sub(2), hit + 4), (hit.wrapping_sub(3), hit + 4)])
@@ -2027,7 +1907,7 @@ fn sidebar_uncached(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
 
     let mut loops = Vec::new();
     for id in image.find(b"USER_SETTINGS_USER_SECTION") {
-        for slot in image.pointer_refs(id) {
+        for slot in image.find(&id.to_le_bytes()) {
             for site in image.lea_refs(slot - 8) {
                 let Some((start, end)) = image.function_bounds(site) else {
                     continue;
@@ -2314,6 +2194,8 @@ fn sidebar_uncached(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
 }
 
 fn sidebar_arm64(image: &Image, render: usize, page_at: usize, nav: usize, icons: &[&str]) -> Result<Sidebar, String> {
+    let code = image.code().ok_or("executable code range missing")?;
+    let code_bytes = code.read(code.base, code.size).ok_or("code outside image")?;
     let is_section = |entry: usize| {
         let word = |i: usize| {
             image
@@ -2368,7 +2250,7 @@ fn sidebar_arm64(image: &Image, render: usize, page_at: usize, nav: usize, icons
     let mut tables = Vec::new();
     let mut loops = Vec::new();
     for id in image.find(b"USER_SETTINGS_USER_SECTION") {
-        for slot in image.pointer_refs(id) {
+        for slot in image.find(&id.to_le_bytes()) {
             let tbl = slot - 8;
             let count = (0..=SECTIONS).take_while(|&i| is_section(tbl + i * ENTRY)).count();
             if count != SECTIONS {
@@ -2656,32 +2538,25 @@ fn sidebar_arm64(image: &Image, render: usize, page_at: usize, nav: usize, icons
                 && body.iter().any(|&(_, ins)| matches!(ins, Ins::Csinc { rd: 0, .. }))
         })
         .collect();
-    // `and wN/xN, w0/x0, #0x1c` encodes as 0x121e_0800 | rd (32-bit) or 0x927e_0800 | rd (64-bit).
-    let and_1c_sites = image
-        .find_arm64_words(0x7F9F_FFE0, 0x121E_0800)
-        .ok_or("executable code range missing")?;
     if normalizers.is_empty() {
-        for &pc in &and_1c_sites {
-            let Ok(head) = decode_arm64(image, pc, 16) else {
-                continue;
-            };
-            if let [
-                (_, Ins::And { rd, rn: 0, imm: 0x1c }),
-                (
-                    _,
-                    Ins::Add {
+        for (i, chunk) in code_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*chunk);
+            let pc = code.base + i * 4;
+            if let Ins::And { rd, rn: 0, imm: 0x1c } = arm64::decode(word, pc) {
+                let Ok(tail) = decode_arm64(image, pc + 4, 12) else {
+                    continue;
+                };
+                if matches!(
+                    tail.as_slice(),
+                    [(_, Ins::Add {
                         rd: 31,
                         rn,
                         imm: -4,
                         flags: true,
-                    },
-                ),
-                (_, Ins::Csinc { rd: 0, .. }),
-                (_, Ins::Ret),
-            ] = head.as_slice()
-                && *rn == *rd
-            {
-                normalizers.push(pc);
+                    }), (_, Ins::Csinc { rd: 0, .. }), (_, Ins::Ret)] if *rn == rd
+                ) {
+                    normalizers.push(pc);
+                }
             }
         }
     }
@@ -2694,33 +2569,31 @@ fn sidebar_arm64(image: &Image, render: usize, page_at: usize, nav: usize, icons
 
     // Parent page lookup: `and wN, w0, #0x1c; cmp wN, #4; mov wN, #1; cneg w0, wN, ne; ret`.
     let mut parents = Vec::new();
-    for &pc in &and_1c_sites {
-        let Ok(head) = decode_arm64(image, pc, 20) else {
-            continue;
-        };
-        if let [
-            (
-                _,
-                Ins::And {
-                    rd: tmp,
-                    rn: 0,
-                    imm: 0x1c,
-                },
-            ),
-            (
-                _,
+    let words: Vec<u32> = code_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    for i in 0..words.len().saturating_sub(4) {
+        let pc = code.base + i * 4;
+        if let Ins::And {
+            rd: tmp,
+            rn: 0,
+            imm: 0x1c,
+        } = arm64::decode(words[i], pc)
+            && matches!(
+                arm64::decode(words[i + 1], pc + 4),
                 Ins::Add {
                     rd: 31,
                     rn,
                     imm: -4,
-                    flags: true,
-                },
-            ),
-            (_, Ins::Mov { imm: 1, .. }),
-            (_, Ins::Csneg { rd: 0, .. }),
-            (_, Ins::Ret),
-        ] = head.as_slice()
-            && *rn == *tmp
+                    flags: true
+                } if rn == tmp
+            )
+            && matches!(arm64::decode(words[i + 2], pc + 8), Ins::Mov { imm: 1, .. })
+            && matches!(arm64::decode(words[i + 3], pc + 12), Ins::Csneg { rd: 0, .. })
+            && matches!(arm64::decode(words[i + 4], pc + 16), Ins::Ret)
         {
             parents.push(pc);
         }
@@ -2946,14 +2819,11 @@ fn asset_loader_for(image: &Image, first_asset: &[u8], label: &str) -> Result<us
     let (args, _) = abi(image);
     let mut loaders = Vec::new();
     for path in image.find(first_asset) {
-        let mut tail = [0u8; 16];
-        tail[..8].copy_from_slice(&first_asset.len().to_le_bytes());
-        for record in image
-            .pointer_refs(path)
-            .into_iter()
-            .filter(|&slot| image.read(slot + 8, 16) == Some(&tail[..]))
-        {
-            for bundle in image.pointer_refs(record) {
+        let mut record = Vec::from(path.to_le_bytes());
+        record.extend(first_asset.len().to_le_bytes());
+        record.extend(0usize.to_le_bytes());
+        for record in image.find(&record) {
+            for bundle in image.find(&record.to_le_bytes()) {
                 // The loader passes the bundle as its lookup's second argument (on x86) or
                 // first argument alongside x8 sret (on arm64, distinguishing load from list).
                 for site in image.lea_refs(bundle) {
@@ -3646,6 +3516,21 @@ mod tests {
         pins.pin("children_offset", Offset(basics.children));
     }
 
+    #[test]
+    fn locates_text_decorations() {
+        assert_eq!(size_of::<Line>(), 0x18);
+        assert_eq!(size_of::<Underline>(), 0x1c);
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let layout = Layout::resolve(&image).unwrap();
+        let at = layout.decorations.expect("text decorations");
+        let mut pins = Pins::open(&image, "gpui.text_decorations");
+        pins.pin("font_style_offset", Offset(at.font_style));
+        pins.pin("underline_offset", Offset(at.underline));
+        pins.pin("strikethrough_offset", Offset(at.strikethrough));
+    }
+
     fn located(variable: &str) -> Option<(Vec<u64>, Image, Builders)> {
         let (memory, image) = load(variable)?;
         let basics = basics(&image).unwrap();
@@ -3723,7 +3608,6 @@ mod tests {
         }
         pins.pin("layout.font_family_offset", l.font_family.map(Offset));
         pins.pin("raster.source", raster.source.map(|at| Address(at - image.base)));
-        pins.pin("raster.object_fit_offset", raster.object_fit.map(Offset));
         pins.pin("widgets.switch_size", Size(builders.switch_size));
         pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);

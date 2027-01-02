@@ -15,17 +15,31 @@ mod panel_mount;
 mod sidebar_width_probe;
 pub(super) use sidebar_width_probe::schedule_motion_frame;
 pub(crate) use sidebar_width_probe::{animation_frame, current_draw_view};
+pub(super) mod surface_avatar;
 pub(super) mod surface_focus;
+mod surface_forward;
 pub(super) mod surface_input;
 mod surface_mouse_event;
+mod surface_reply;
+mod surface_reply_owner;
+mod surface_reply_root;
+mod surface_tabs;
 pub(super) mod surface_targets;
 mod window;
 
+pub(crate) use super::surface_refs::observe_root;
 pub(super) use sidebar_width_probe::native_title_progress;
 pub(super) use sidebar_width_probe::{
     account_dock_fill, account_indicator, account_reveal, account_width, observe_account_indicator,
     sample_account_reveal, uses_split_navigation,
 };
+pub(crate) use surface_focus::current_focus_key;
+pub(crate) use surface_reply::{
+    clear_forward_hover, clear_link_hover, clear_reply_hover, forward_hover_delivery, link_hover_delivery,
+    reply_hover_delivery, retire_deleted_previews, retire_edited_previews,
+};
+#[cfg(all(test, feature = "quickjs"))]
+pub(crate) use surface_reply::{forward_preview_generation, inline_link_generation, reply_preview_generation};
 
 pub(crate) fn sample_composer_actions(row: &Div, expanded: bool) -> Option<(f32, Option<f32>)> {
     let sites = SURFACE_STYLE.get()?;
@@ -169,8 +183,6 @@ type DivLayout = unsafe extern "C-unwind" fn(usize, *const u8, *const *mut u8) -
 type Resolve = unsafe extern "C-unwind" fn(*mut u8, *const u8, usize, usize, usize, usize) -> *mut u8;
 static DRAW: Trampoline<Draw> = Trampoline::new();
 static DRAW_ROOTS: Trampoline<unsafe extern "C-unwind" fn(usize, usize)> = Trampoline::new();
-static REDRAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SURFACE_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PREPAINT: Trampoline<Prepaint> = Trampoline::new();
 static REQUEST_LAYOUT: Trampoline<RequestLayout> = Trampoline::new();
 static PAINT_ELEMENT: Trampoline<PaintElement> = Trampoline::new();
@@ -264,13 +276,28 @@ pub(crate) fn install_surface_styles(image: &Image) -> Result<(), String> {
                 unsafe { Hook::install(target, translate_prepaint as *const () as usize, &TRANSLATE_PREPAINT.0) }
             {
                 crate::log(&format!("surface classes: translation unavailable, {error}"));
+            } else {
+                super::surface_offset::register_cursor_buddy();
             }
         }
         Err(error) => crate::log(&format!("surface classes: translation unavailable, {error}")),
     }
     super::surface_animation::prepare(image);
+    if let Err(error) = surface_avatar::prepare(image) {
+        crate::log(&format!("surface classes: avatar CSS variables unavailable, {error}"));
+    }
+    if let Err(error) = surface_tabs::install(image) {
+        crate::log(&format!("surface classes: settings tab ids unavailable, {error}"));
+    }
     if let Err(error) = surface_input::prepare(image) {
         crate::log(&format!("surface classes: pointer callbacks unavailable, {error}"));
+    } else if DIV_LAYOUT.has_trampoline() {
+        surface_reply::prepare(image);
+        if let Err(error) = surface_forward::install(image) {
+            crate::log(&format!(
+                "messages: native forwarded preview hover unavailable, {error}"
+            ));
+        }
     }
     if let Err(error) = surface_targets::prepare(image) {
         crate::log(&format!(
@@ -289,16 +316,7 @@ pub(crate) fn install_surface_styles(image: &Image) -> Result<(), String> {
             Err(error) => crate::log(&format!("surface classes: native draw scopes unavailable, {error}")),
         }
     }
-    if translation.is_ok() {
-        super::surface_offset::register_cursor_buddy();
-    }
     Ok(())
-}
-
-unsafe fn cursor_buddy_offset(window: usize) -> Option<super::surface_offset::Scope> {
-    let (_, _, stack) = SURFACE_STYLE.get()?.translation.as_ref().ok()?;
-    // SAFETY: both draw callbacks own the live Window until the offset guard drops.
-    unsafe { stack.cursor_buddy(window, Gpui::main_window()) }
 }
 
 fn install_draw_roots(image: &Image) -> Result<(), String> {
@@ -307,18 +325,31 @@ fn install_draw_roots(image: &Image) -> Result<(), String> {
     unsafe { Hook::install(entry, draw_roots as *const () as usize, &DRAW_ROOTS.0) }.map(std::mem::forget)
 }
 
+unsafe fn cursor_buddy_offset(window: usize) -> Option<super::surface_offset::Scope> {
+    let (_, _, stack) = SURFACE_STYLE.get()?.translation.as_ref().ok()?;
+    // SAFETY: both draw callbacks own the live Window until the offset guard drops.
+    unsafe { stack.cursor_buddy(window, Gpui::main_window()) }
+}
+
 unsafe extern "C-unwind" fn draw_roots(window: usize, app: usize) {
     // SAFETY: this callback owns the native Window and App during the root draw.
     let tracks_focus = surface_focus::begin_live_draw(window);
     let collects_targets = surface_refs::begin_target_frame(window);
     let _sidebar = unsafe { sidebar_width_probe::begin_frame(window, app) };
     let _offset = unsafe { cursor_buddy_offset(window) };
-    unsafe { super::render_with_app(app as *mut _, || DRAW_ROOTS.original()(window, app)) };
+    {
+        let _replies = surface_reply_owner::begin_frame();
+        unsafe { super::render_with_app(app as *mut _, || DRAW_ROOTS.original()(window, app)) };
+    }
     if tracks_focus {
         // SAFETY: the root draw owns the live Window during focus publication.
         unsafe { surface_focus::finish_live_draw(window) };
     }
+    crate::plugin_api::composer::frame_drawn(window);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    super::widgets::scroll_frame_drawn(window, app);
     header_cache::frame_drawn(window);
+    surface_reply::frame_drawn(window);
     if collects_targets && surface_targets::cache_available() {
         // SAFETY: this root draw still owns the rendered Window.
         unsafe { surface_refs::finish_target_frame(window) };
@@ -330,11 +361,12 @@ pub(crate) fn surface_styles_ready() -> bool {
 }
 
 pub(crate) fn guild_menu_requested() {
-    surface_refs::request_guild_menu(SURFACE_WINDOW.load(Ordering::Acquire));
+    // SAFETY: the native menu opens on the owning UI thread.
+    surface_refs::request_guild_menu(unsafe { window::GetActiveWindow() });
 }
 
 pub(crate) fn redraw_surfaces() {
-    request_draw(SURFACE_WINDOW.load(Ordering::Acquire));
+    window::redraw_all();
 }
 
 pub(crate) fn install_draw(image: &Image) -> String {
@@ -353,19 +385,8 @@ pub(crate) fn request_active_draw() -> bool {
     request_draw(unsafe { window::GetActiveWindow() })
 }
 
-fn request_draw(hwnd: Hwnd) -> bool {
-    if hwnd == 0 || !DRAW.has_trampoline() {
-        return false;
-    }
-    if REDRAW.swap(hwnd, Ordering::Relaxed) == hwnd {
-        return true;
-    }
-    if window::redraw(hwnd) {
-        true
-    } else {
-        let _ = REDRAW.compare_exchange(hwnd, 0, Ordering::Relaxed, Ordering::Relaxed);
-        false
-    }
+pub(crate) fn request_draw(hwnd: Hwnd) -> bool {
+    DRAW.has_trampoline() && window::redraw(hwnd)
 }
 
 unsafe fn draw_window(platform: usize, hwnd: Hwnd, force: bool) -> Option<isize> {
@@ -378,13 +399,7 @@ unsafe fn draw_window(platform: usize, hwnd: Hwnd, force: bool) -> Option<isize>
 unsafe fn draw_window_inner(platform: usize, hwnd: Hwnd, force: bool) -> Option<isize> {
     // SAFETY: draw keeps Phoenix's Windows Rust scalar-pair return ABI.
     let original = unsafe { DRAW.original() };
-    if hwnd != 0 {
-        SURFACE_WINDOW.store(hwnd, Ordering::Release);
-    }
-    let requested = hwnd != 0
-        && REDRAW
-            .compare_exchange(hwnd, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok();
+    let requested = window::begin_draw(hwnd, force);
     let force = force || requested;
     // SAFETY: the call retains the native draw ABI.
     unsafe { original(platform, hwnd, force) }
@@ -420,6 +435,20 @@ unsafe extern "C-unwind" fn request_layout(drawable: *mut u8, window: usize, app
     unsafe { original(drawable, window, app) }
 }
 
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+pub(crate) fn draw_ready() -> bool {
+    DRAW.has_trampoline()
+}
+
+pub(super) fn drawing_views_available() -> bool {
+    surface_focus::available() || DRAW_ROOTS.has_trampoline()
+}
+
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+pub(crate) fn channel_rows_ready() -> bool {
+    DIV_LAYOUT.has_trampoline() && draw_ready() && drawing_views_available()
+}
+
 unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *const *mut u8) -> usize {
     // Stateful Divs share this closure but skip the plain Drawable<Div> layout hook.
     // Keep their ancestry through child layout. enter deduplicates plain Divs.
@@ -443,6 +472,9 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                     }
                 }
                 let inter = div.add(sites.div_field).cast::<*const u8>().read_unaligned();
+                if !inter.is_null() {
+                    surface_reply::attach(inter.cast_mut());
+                }
                 if !inter.is_null()
                     && (surface_css::has_child_rules()
                         || surface_css::has_pictures()
@@ -460,12 +492,31 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                         crate::plugin_api::message_decorations::append_reactors(div.cast(), window, app, pill);
                     }
                     with_id(inter.add(sites.id_field), |name, key| {
-                        if let Some(id) = name.strip_prefix("message-content-").and_then(|id| id.parse().ok()) {
-                            super::surface_layers::wiggly_text::render(div.cast(), window, app, id);
-                        }
                         super::widgets::attach_welcome_menu(inter.cast_mut(), name);
                         if name == "dm-header" && super::is_ready() {
                             crate::plugin_api::header_bar::append_dm_header(div.cast(), app);
+                        }
+                        if surface_css::avatar_sizes() != 0 {
+                            surface_avatar::capture(&*div.cast(), inter as usize, name, key, sites);
+                        }
+                        if name == "dm-list-box" && super::is_ready() {
+                            crate::plugin_api::member_list_decorators::dm_order::capture_view(window);
+                        }
+                        if matches!(name, "channel-list" | "channel-list-box") && super::is_ready() {
+                            crate::plugin_api::member_list_decorators::capture_channel_view(
+                                name,
+                                Gpui::rendered_view_id(window as *mut _),
+                            );
+                        }
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if matches!(name, "ch-wrap" | "cat-row") && super::is_ready() {
+                            crate::plugin_api::member_list_decorators::rows::append_channel(
+                                div.cast(),
+                                window,
+                                app,
+                                name,
+                                key,
+                            );
                         }
                         if matches!(name, "badge-directory-content" | "badge-detail-scroller") && super::is_ready() {
                             crate::plugin_api::badges::row::append_directory(div.cast(), app, name, key);
@@ -482,7 +533,7 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                             );
                         }
                         if surface_css::has_pictures() {
-                            super::surface_picture::add(div.cast(), sites.div_field, name, app);
+                            super::surface_picture::add(div.cast(), sites.div_field, name, key, app);
                         }
                     });
                 }
@@ -662,8 +713,8 @@ unsafe fn css_ancestor(
     }
     // SAFETY: the parent layout or paint call keeps the Div and its Interactivity alive.
     Some(unsafe {
-        with_id(inter.add(sites.id_field), |name, _| {
-            surface_css::enter(inter as usize, name, drawable, &components, || {
+        with_id(inter.add(sites.id_field), |name, key| {
+            surface_css::enter_native(inter as usize, name, key, drawable, &components, || {
                 super::surface_layers::prepared_children()
                     .map(|field| super::surface_layers::child_positions(div.cast_mut().cast(), field))
                     .unwrap_or_default()

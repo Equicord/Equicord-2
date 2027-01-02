@@ -14,21 +14,19 @@ pub(super) struct Curve(pub(super) [f32; 4]);
 
 impl Curve {
     const EASE: Self = Self([0.25, 0.1, 0.25, 1.0]);
-    pub(super) const EASE_OUT: Self = Self([0.0, 0.0, 0.58, 1.0]);
-    pub(super) const EASE_IN_OUT: Self = Self([0.42, 0.0, 0.58, 1.0]);
 
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "ease" => Self::EASE,
             "linear" => Self([0.0, 0.0, 1.0, 1.0]),
             "ease-in" => Self([0.42, 0.0, 1.0, 1.0]),
-            "ease-out" => Self::EASE_OUT,
-            "ease-in-out" => Self::EASE_IN_OUT,
+            "ease-out" => Self([0.0, 0.0, 0.58, 1.0]),
+            "ease-in-out" => Self([0.42, 0.0, 0.58, 1.0]),
             _ => return None,
         })
     }
 
-    pub(super) fn sample(self, fraction: f32) -> f32 {
+    fn sample(self, fraction: f32) -> f32 {
         if fraction <= 0.0 || fraction >= 1.0 {
             return fraction.clamp(0.0, 1.0);
         }
@@ -390,44 +388,6 @@ fn opacity_lerp(start: f32, end: f32, progress: f32) -> f32 {
     (start + (end - start) * progress).clamp(0.0, 1.0)
 }
 
-pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
-    use crate::api::styles::{hsl_to_rgb, rgb_to_hsla};
-    #[cfg(windows)]
-    let view = super::Gpui::active_render_view_id();
-    #[cfg(not(windows))]
-    let window = super::surface_scene::DRAW_WINDOW.get();
-    #[cfg(not(windows))]
-    let view = super::current_draw_view();
-    thread_local! {
-        static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
-    }
-    let now = Instant::now();
-    let timing = Timing {
-        duration,
-        ..Timing::default()
-    };
-    let (color, running) = COLORS.with_borrow_mut(|entries| {
-        remembered(entries, ElementId::Surface(view), value, now).update(now, value, timing, |from, to, progress| {
-            let a = hsl_to_rgb(from[0], from[1], from[2]);
-            let b = hsl_to_rgb(to[0], to[1], to[2]);
-            rgb_to_hsla(
-                opacity_lerp(a[0], b[0], progress),
-                opacity_lerp(a[1], b[1], progress),
-                opacity_lerp(a[2], b[2], progress),
-                opacity_lerp(from[3], to[3], progress),
-            )
-        })
-    });
-    #[cfg(windows)]
-    super::surface_hooks::schedule_motion_frame(running);
-    #[cfg(not(windows))]
-    // SAFETY: with_native_draw holds this Window until the draw callback returns.
-    if running && window != 0 && !unsafe { super::surface_animation::request_frame(window) } {
-        crate::plugin_api::surface_classes::redraw();
-    }
-    color
-}
-
 pub(super) fn animate_opacity(id: ElementId, value: f32, timing: Timing) -> (f32, bool) {
     let now = Instant::now();
     OPACITY.with_borrow_mut(|entries| remembered(entries, id, value, now).update(now, value, timing, opacity_lerp))
@@ -611,4 +571,42 @@ fn surface_transform_transition_reverses_the_same_painted_and_interactive_scale(
     let (done, running) = animation.update(at(205), closed, timing, Transform::interpolate);
     assert!(!running);
     assert_eq!(project(done), [140.0, 14.0, 0.0, 12.0]);
+}
+
+pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
+    use crate::api::styles::{hsl_to_rgb, rgb_to_hsla};
+    #[cfg(windows)]
+    let view = super::Gpui::active_render_view_id();
+    #[cfg(not(windows))]
+    let window = super::surface_scene::DRAW_WINDOW.get();
+    #[cfg(not(windows))]
+    let view = super::current_draw_view();
+    thread_local! {
+        static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
+    }
+    let now = Instant::now();
+    let timing = Timing {
+        duration,
+        ..Timing::default()
+    };
+    let (color, running) = COLORS.with_borrow_mut(|entries| {
+        remembered(entries, ElementId::Surface(view), value, now).update(now, value, timing, |from, to, progress| {
+            let a = hsl_to_rgb(from[0], from[1], from[2]);
+            let b = hsl_to_rgb(to[0], to[1], to[2]);
+            rgb_to_hsla(
+                opacity_lerp(a[0], b[0], progress),
+                opacity_lerp(a[1], b[1], progress),
+                opacity_lerp(a[2], b[2], progress),
+                opacity_lerp(from[3], to[3], progress),
+            )
+        })
+    });
+    #[cfg(windows)]
+    super::surface_hooks::schedule_motion_frame(running);
+    #[cfg(not(windows))]
+    // SAFETY: with_native_draw holds this Window until the draw callback returns.
+    if running && window != 0 && !unsafe { super::surface_animation::request_frame(window) } {
+        crate::plugin_api::surface_classes::redraw();
+    }
+    color
 }

@@ -23,6 +23,18 @@ const NATIVE_IDS: &[(&str, &str)] = &[
     ("headerBar", "channel-header"),
     ("userArea", "account-row"),
     ("gifPicker", "gif-picker-tab-panel"),
+    // Element ids seen on screen on Phoenix (docs/quickcss-keys.md, Chat and Popouts). One element each, so a
+    // provider reaches the whole region. They stay mounted while the rows inside are culled.
+    ("messageList", "chat-messages"),
+    ("composer", "composer-area"),
+    ("modal", "modal-host"),
+    ("profilePopout", "profile-popout"),
+    // `member-list` is the scrolling list inside the `side-panel-members` panel and was seen on screen. `member` is
+    // each row in it (one element per member, told apart by key). `rtc-connection-panel` comes from the binary's
+    // string table (voice_panel.rs) and is not confirmed on screen yet, so a provider may find no element.
+    ("memberList", "member-list"),
+    ("memberRow", "member"),
+    ("voicePanel", "rtc-connection-panel"),
 ];
 
 type Strings = BTreeMap<String, String>;
@@ -643,4 +655,31 @@ fn surface_data_filters_props_and_restores_earlier_providers() {
     );
     assert_eq!(release("test_first_surface"), ["guildBar"].into_iter().collect());
     assert!(data("guildBar").is_empty());
+}
+
+#[test]
+fn semantic_surface_ids_map_one_to_one_and_unknown_names_fail() {
+    for (index, &(name, id)) in NATIVE_IDS.iter().enumerate() {
+        assert_eq!(native_id(name), Some(id));
+        assert_eq!(surface_name(id), Some(name));
+        assert!(
+            NATIVE_IDS[..index]
+                .iter()
+                .all(|&(other, native)| other != name && native != id)
+        );
+    }
+    for name in [
+        "messageList",
+        "composer",
+        "modal",
+        "profilePopout",
+        "memberList",
+        "memberRow",
+        "voicePanel",
+    ] {
+        assert!(native_id(name).is_some(), "{name}");
+    }
+    assert_eq!(native_id("nope"), None);
+    assert_eq!(surface_name("nope"), None);
+    assert!(!available(Some("nope".into())));
 }

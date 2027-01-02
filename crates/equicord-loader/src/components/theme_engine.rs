@@ -21,7 +21,9 @@ use crate::plugin_api::notifications::card;
 use crate::utils::arm64;
 use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Bounded, Callees, Follow, Image, Own, X86Jumps, X86Rule};
+#[cfg(windows)]
+use crate::utils::image::Bounded;
+use crate::utils::image::{Callees, Follow, Image, Own, X86Jumps, X86Rule};
 use crate::utils::ops::{self, Compared, Flags, Op, Operand, Reg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,17 +155,9 @@ struct ThemeKey {
     flags: [u8; 12],
 }
 
-const STATUS_TOKENS: [&str; 4] = [
-    "icon-status-online",
-    "icon-status-idle",
-    "icon-status-dnd",
-    "icon-status-offline",
-];
-
 struct CachedTheme {
     key: ThemeKey,
     theme: *const ManaTheme,
-    status: [Option<[f32; 4]>; STATUS_TOKENS.len()],
 }
 
 static CACHED: [AtomicPtr<CachedTheme>; 8] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 8];
@@ -177,7 +171,6 @@ static LEAKED_PALETTES: Leaked = Mutex::new(None);
 
 thread_local! {
     static DRAWN_ROOT: Cell<u64> = const { Cell::new(0) };
-    static CURRENT_THEME: Cell<Option<&'static CachedTheme>> = const { Cell::new(None) };
     static IN_OVERLAY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -197,6 +190,8 @@ extern "C" fn root_begin(view: *const u64) {
     // SAFETY: a view render gets its AnyView, which starts with the view's EntityId.
     let root = unsafe { view.read() };
     DRAWN_ROOT.set(root);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    gpui::surface_hooks::observe_root(root);
     IN_OVERLAY.set(OVERLAY_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&root));
 }
 
@@ -290,33 +285,6 @@ fn hookable(image: &Image, targets: &ThemeEngineTargets) -> Result<(), String> {
 
 /// Locate `ManaTheme::current`, `base_palette_for_theme`, `Palette::mix`, and `ThemeLayout` via zero-hex anchors.
 pub fn locate_theme_engine(image: &Image) -> Result<ThemeEngineTargets, String> {
-    image.cached_locate(
-        "theme_engine::targets",
-        |t: &ThemeEngineTargets, w| {
-            w.code(t.mana_theme_current);
-            w.code(t.base_palette_for_theme);
-            w.code(t.palette_mix);
-            w.usize(t.layout.static_theme_size);
-            w.usize(t.layout.palette_offset);
-            w.usize(t.layout.palette_size);
-        },
-        |r| {
-            Some(ThemeEngineTargets {
-                mana_theme_current: r.code()?,
-                base_palette_for_theme: r.code()?,
-                palette_mix: r.code()?,
-                layout: ThemeLayout {
-                    static_theme_size: r.usize()?,
-                    palette_offset: r.usize()?,
-                    palette_size: r.usize()?,
-                },
-            })
-        },
-        || locate_theme_engine_uncached(image),
-    )
-}
-
-fn locate_theme_engine_uncached(image: &Image) -> Result<ThemeEngineTargets, String> {
     // 1. `ManaTheme::current` is the unique highest-caller function referencing `"mana_gpui::theme::ManaTheme"`.
     let theme_fns: BTreeSet<usize> = image
         .find(b"mana_gpui::theme::ManaTheme")
@@ -380,6 +348,7 @@ fn getter_inlines_scopes(image: &Image, getter: usize) -> bool {
 
 fn choose_wrapper(image: &Image, wrappers: BTreeSet<usize>) -> Result<usize, String> {
     const MIN_CALLERS: u32 = 1000;
+    #[cfg(windows)]
     {
         let mut qualified = wrappers
             .iter()
@@ -404,29 +373,6 @@ fn choose_wrapper(image: &Image, wrappers: BTreeSet<usize>) -> Result<usize, Str
 
 // The wrapper is the getter caller with the most callers, and its first call is `try_global::<Scopes>`.
 fn locate_wrapper(image: &Image, getter: usize) -> Result<Option<(usize, usize)>, String> {
-    image.cached_locate(
-        "theme_engine::wrapper",
-        |v, w| {
-            w.proof_code(getter);
-            match v {
-                Some((wrapper, scopes)) => {
-                    w.usize(1);
-                    w.code(*wrapper);
-                    w.code(*scopes);
-                }
-                None => w.usize(0),
-            }
-        },
-        |r| match r.usize()? {
-            0 => Some(None),
-            1 => Some(Some((r.code()?, r.code()?))),
-            _ => None,
-        },
-        || locate_wrapper_uncached(image, getter),
-    )
-}
-
-fn locate_wrapper_uncached(image: &Image, getter: usize) -> Result<Option<(usize, usize)>, String> {
     if getter_inlines_scopes(image, getter) {
         return Ok(None);
     }
@@ -579,10 +525,6 @@ pub fn locate_palette_mix(image: &Image) -> Result<(usize, usize, ThemeLayout), 
     Err("could not resolve base_palette_for_theme and Palette::mix from theme_mix.rs".to_owned())
 }
 
-pub(crate) fn color_tokens() -> &'static [String] {
-    TOKEN_NAMES.get().map_or(&[], Vec::as_slice)
-}
-
 // Phoenix keeps its design token names in a sorted table with one name per palette slot.
 pub fn locate_token_names(image: &Image, count: usize) -> Result<Vec<String>, String> {
     const KNOWN: &str = "background-base-lowest";
@@ -593,48 +535,30 @@ pub fn locate_token_names(image: &Image, count: usize) -> Result<Vec<String>, St
             .ok()
             .filter(|name| name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')))
     };
-    let first = image
-        .cached_locate(
-            "theme_engine::token_table",
-            |&(first, table_count), w| {
-                w.addr(first);
-                w.usize(table_count);
-            },
-            |r| {
-                let first = r.addr()?;
-                let table_count = r.usize()?;
-                (table_count == count).then_some((first, table_count))
-            },
-            || {
-                for slot in image
-                    .find(KNOWN.as_bytes())
-                    .into_iter()
-                    .flat_map(|at| image.pointer_refs(at))
-                {
-                    if token(slot) != Some(KNOWN) {
-                        continue;
-                    }
-                    let (mut first, mut last) = (slot, slot);
-                    while token(first - 16).is_some_and(|previous| Some(previous) < token(first)) {
-                        first -= 16;
-                    }
-                    while token(last + 16) > token(last) {
-                        last += 16;
-                    }
-                    if (last - first) / 16 + 1 == count {
-                        return Ok((first, count));
-                    }
-                }
-                Err(format!("no table of {count} design token names"))
-            },
-        )?
-        .0;
-    let last = first + (count - 1) * 16;
-    Ok((first..=last)
-        .step_by(16)
-        .filter_map(token)
-        .map(str::to_owned)
-        .collect())
+    for slot in image
+        .find(KNOWN.as_bytes())
+        .into_iter()
+        .flat_map(|at| image.pointer_refs(at))
+    {
+        if token(slot) != Some(KNOWN) {
+            continue;
+        }
+        let (mut first, mut last) = (slot, slot);
+        while token(first - 16).is_some_and(|previous| Some(previous) < token(first)) {
+            first -= 16;
+        }
+        while token(last + 16) > token(last) {
+            last += 16;
+        }
+        if (last - first) / 16 + 1 == count {
+            return Ok((first..=last)
+                .step_by(16)
+                .filter_map(token)
+                .map(str::to_owned)
+                .collect());
+        }
+    }
+    Err(format!("no table of {count} design token names"))
 }
 
 fn read_u32_at(bytes: &[u8], byte_offset: usize) -> u32 {
@@ -992,7 +916,7 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
     let base_palette_fn: unsafe extern "C" fn(u8) -> *const u8 = unsafe { core::mem::transmute(base_fn_addr) };
     // SAFETY: `orig` is null or the live `&ManaTheme` returned by the trampoline.
     let orig_base = unsafe { orig.as_ref() }.map_or(u8::from(orig_is_light), |o| o.base_theme);
-    let token_names = color_tokens();
+    let token_names = TOKEN_NAMES.get().map_or(&[][..], Vec::as_slice);
     // SAFETY: caller ensures `base_palette_for_theme` accepts `u8` base enum `0..=3`.
     let Some((custom_static, base_theme)) =
         rebuild_static(orig_base, layout, token_names, |base| unsafe { base_palette_fn(base) })
@@ -1030,7 +954,6 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
 
 const DANGER_TEXT_TOKENS: [&str; 3] = ["text-danger", "status-danger", "text-feedback-critical"];
 
-#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(super) unsafe fn reply_body_color(app: *const c_void, deleted: bool) -> Option<[f32; 4]> {
     // SAFETY: the style resolver borrows the app for the duration of the callback.
     if !deleted {
@@ -1042,16 +965,10 @@ pub(super) unsafe fn reply_body_color(app: *const c_void, deleted: bool) -> Opti
         .or(Some(super::plugin_modal::RED))
 }
 
-fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light: bool) -> Vec<u64> {
+fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, names: &[String]) -> Vec<u64> {
     let mut out = alloc_words(layout.palette_size);
     let out_bytes = words_bytes_mut(&mut out, layout.palette_size);
     out_bytes.copy_from_slice(src_palette);
-
-    // Phoenix builds without a token table still need the legacy palette.
-    let Some(names) = TOKEN_NAMES.get().filter(|names| !names.is_empty()) else {
-        tint_unnamed_palette(src_palette, out_bytes, layout, is_light);
-        return out;
-    };
 
     // Prefer the active palette, including any user theme overrides.
     let danger = DANGER_TEXT_TOKENS.iter().find_map(|name| {
@@ -1077,50 +994,7 @@ fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light:
     out
 }
 
-fn tint_unnamed_palette(src_palette: &[u8], out_bytes: &mut [u8], layout: ThemeLayout, is_light: bool) {
-    // Exact colors from Original Equicord's `deleteStyleText.css`:
-    // --text-default / --text-muted / --interactive-icon-default: #f04747
-    // --text-strong / --embed-title / --text-link: #be3535
-    let danger_text: [f32; 3] = [0xf0 as f32 / 255.0, 0x47 as f32 / 255.0, 0x47 as f32 / 255.0];
-    let danger_muted: [f32; 3] = [0xd8 as f32 / 255.0, 0x43 as f32 / 255.0, 0x43 as f32 / 255.0];
-    let danger_link: [f32; 3] = [0xbe as f32 / 255.0, 0x35 as f32 / 255.0, 0x35 as f32 / 255.0];
-
-    for i in 0..layout.color_count() {
-        let off = i * 4;
-        let orig_c = read_u32_at(src_palette, off);
-        let orig_a = (orig_c & 0xff) as u8;
-        if orig_a < 160 {
-            continue;
-        }
-        let (bh, bsat, blig, _) = rgba_u32_to_hsl(orig_c);
-        // Link blue tokens -> #be3535 (`--text-link`)
-        if (195.0..=225.0).contains(&bh) && bsat > 0.45 && blig > 0.35 && blig < 0.78 {
-            write_u32_at(out_bytes, off, rgb_f32_to_rgba_u32(danger_link, orig_a));
-            continue;
-        }
-        if bsat >= 0.16 {
-            continue;
-        }
-        if !is_light {
-            // Dark/Ash/Onyx base: bright & mid-lightness neutrals are message text, usernames,
-            // timestamps, and icons; low-lightness (< 0.38) are backgrounds/surfaces - leave untouched.
-            if blig >= 0.72 {
-                write_u32_at(out_bytes, off, rgb_f32_to_rgba_u32(danger_text, orig_a));
-            } else if blig >= 0.42 {
-                write_u32_at(out_bytes, off, rgb_f32_to_rgba_u32(danger_muted, orig_a));
-            }
-        } else {
-            // Light base: dark & mid-dark neutrals are text/icons; high-lightness (> 0.75) are backgrounds.
-            if blig <= 0.35 {
-                write_u32_at(out_bytes, off, rgb_f32_to_rgba_u32(danger_text, orig_a));
-            } else if blig <= 0.60 {
-                write_u32_at(out_bytes, off, rgb_f32_to_rgba_u32(danger_muted, orig_a));
-            }
-        }
-    }
-}
-
-/// Cache a copy with only the default message text token changed when available.
+/// Cache a copy with only the default message text token changed.
 pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palette {
     static CACHE: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
     if src.is_null() {
@@ -1139,7 +1013,7 @@ pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palet
             return cached as *const Palette;
         }
     }
-    let built = build_deleted_text_palette(src_bytes, layout, is_light);
+    let built = build_deleted_text_palette(src_bytes, layout, TOKEN_NAMES.get().map_or(&[], |v| v.as_slice()));
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(&cached) = map.get(&key) {
@@ -1195,12 +1069,8 @@ pub(super) unsafe fn active_token(app: *const c_void, token: &str) -> Option<[f3
     unsafe { palette_token(theme.palette_tag, theme.palette_ptr, token) }
 }
 
-pub(crate) unsafe fn palette_token(tag: u64, palette: *const Palette, token: &str) -> Option<[f32; 4]> {
-    let index = TOKEN_NAMES
-        .get()?
-        .binary_search_by(|name| name.as_str().cmp(token))
-        .ok()?;
-    if tag > 2 || palette.is_null() || index >= current_layout().color_count() {
+fn color_start(tag: u64, palette: *const Palette) -> Option<*const u32> {
+    if tag > 2 || palette.is_null() {
         return None;
     }
     let offset = match tag {
@@ -1208,21 +1078,40 @@ pub(crate) unsafe fn palette_token(tag: u64, palette: *const Palette, token: &st
         2 => 0x10,
         _ => 0,
     };
-    // SAFETY: the named token is within the palette borrowed from the live theme.
-    let rgba = unsafe {
-        palette
-            .cast::<u8>()
-            .add(offset + index * 4)
-            .cast::<u32>()
-            .read_unaligned()
-    };
-    let (h, s, l, a) = rgba_u32_to_hsl(rgba);
-    Some([h / 360.0, s, l, f32::from(a) / 255.0])
+    Some(palette.cast::<u8>().wrapping_add(offset).cast())
 }
 
-pub(crate) fn status_color(token: &str) -> Option<[f32; 4]> {
-    let index = STATUS_TOKENS.iter().position(|&name| name == token)?;
-    CURRENT_THEME.get()?.status[index]
+/// # Safety
+/// The app must be borrowed from the current native render callback.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) unsafe fn with_active_colors<R>(app: *const c_void, read: impl FnOnce(&[u32]) -> R) -> Option<R> {
+    if app.is_null() || WRAPPER_TRAMP.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    // SAFETY: the wrapper borrows the active theme for this render only.
+    let theme = unsafe { mana_theme_wrapper_detour(app).as_ref() }?;
+    let start = color_start(theme.palette_tag, theme.palette_ptr)?;
+    let count = current_layout().color_count();
+    if !start.is_aligned() || count == 0 || TOKEN_NAMES.get()?.len() != count {
+        return None;
+    }
+    // SAFETY: the checked layout contains exactly this many packed colors.
+    Some(read(unsafe { std::slice::from_raw_parts(start, count) }))
+}
+
+pub(crate) unsafe fn palette_token(tag: u64, palette: *const Palette, token: &str) -> Option<[f32; 4]> {
+    let index = TOKEN_NAMES
+        .get()?
+        .binary_search_by(|name| name.as_str().cmp(token))
+        .ok()?;
+    if index >= current_layout().color_count() {
+        return None;
+    }
+    let start = color_start(tag, palette)?;
+    // SAFETY: the named token is within the palette borrowed from the live theme.
+    let rgba = unsafe { start.add(index).read_unaligned() };
+    let (h, s, l, a) = rgba_u32_to_hsl(rgba);
+    Some([h / 360.0, s, l, f32::from(a) / 255.0])
 }
 
 fn themed(orig: *const ManaTheme) -> *const ManaTheme {
@@ -1249,27 +1138,21 @@ fn themed(orig: *const ManaTheme) -> *const ManaTheme {
             .find_map(|slot| unsafe { slot.load(Ordering::Acquire).as_ref() }.filter(|c| c.key == key))
     };
     let active = match cached() {
-        Some(c) => c,
+        Some(c) => c.theme,
         None => {
             let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            cached().unwrap_or_else(|| {
-                let theme = rebuild_theme(orig, orig_is_light).cast_const();
-                let palette = if theme.is_null() { orig } else { theme };
-                // SAFETY: the palette belongs to the live host theme or its leaked replacement.
-                let status = unsafe {
-                    STATUS_TOKENS.map(|name| {
-                        let theme = palette.as_ref()?;
-                        palette_token(theme.palette_tag, theme.palette_ptr, name)
-                    })
-                };
-                let entry = Box::leak(Box::new(CachedTheme { key, theme, status }));
-                CACHED[NEXT_CACHED.fetch_add(1, Ordering::Relaxed) % CACHED.len()].store(entry, Ordering::Release);
-                &*entry
-            })
+            cached().map_or_else(
+                || {
+                    let theme = rebuild_theme(orig, orig_is_light).cast_const();
+                    let entry = Box::leak(Box::new(CachedTheme { key, theme }));
+                    CACHED[NEXT_CACHED.fetch_add(1, Ordering::Relaxed) % CACHED.len()].store(entry, Ordering::Release);
+                    theme
+                },
+                |c| c.theme,
+            )
         }
     };
-    CURRENT_THEME.set(Some(active));
-    if active.theme.is_null() { orig } else { active.theme }
+    if active.is_null() { orig } else { active }
 }
 
 fn on_setting_change(key: &str) {
@@ -1324,10 +1207,7 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
                 [h / 360.0, s, l, 1.0]
             },
         );
-        *cached = (
-            revision,
-            pal.background_image.map(|url| (styles::image_url(&url), shade)),
-        );
+        *cached = (revision, pal.background_image.map(|url| (url, shade)));
     }
     let Some((url, shade)) = cached.1.as_ref() else {
         return;
@@ -1456,16 +1336,6 @@ extern "C" fn root_rendered(element: *mut [u64; 4], window: *const u8, app: *mut
 // the root's name is the one that draws each window.
 pub fn locate_view_render(image: &Image, names: &[&[u8]]) -> Result<usize, String> {
     let view = String::from_utf8_lossy(names[names.len() - 1]).into_owned();
-    let key = format!("theme_engine::view_render::{view}");
-    image.cached_locate(
-        &key,
-        |&at, w| w.code(at),
-        |r| r.code(),
-        || locate_view_render_uncached(image, names, &view),
-    )
-}
-
-fn locate_view_render_uncached(image: &Image, names: &[&[u8]], view: &str) -> Result<usize, String> {
     let names: Vec<usize> = names
         .iter()
         .flat_map(|name| image.find(name))
@@ -1543,8 +1413,6 @@ pub fn install(image: &Image) -> String {
     if let Err(refusal) = hookable(image, &targets) {
         return refusal;
     }
-    // Locate wrapper before hooking ManaTheme::current so it reads unpatched code bytes.
-    let wrapper = locate_wrapper(image, targets.mana_theme_current);
     BASE_PALETTE_FOR_THEME.store(targets.base_palette_for_theme, Ordering::Relaxed);
     PALETTE_MIX.store(targets.palette_mix, Ordering::Relaxed);
     set_layout(targets.layout);
@@ -1594,25 +1462,28 @@ pub fn install(image: &Image) -> String {
             if let Err(err) = overlay {
                 msg.push_str(&format!(" - game overlay left themed: {err}"));
             }
-            msg.push_str(&match wrapper.and_then(|found| {
-                let Some((wrapper, scopes)) = found else {
-                    return Ok(None);
-                };
-                if !image.arm64 {
-                    crate::utils::arguments::forwards(image, wrapper, 1)
-                        .map_err(|refusal| refusal.describe("the wrapper"))?;
-                }
-                SCOPES.store(scopes, Ordering::Relaxed);
-                // SAFETY: the wrapper takes only the app (checked above on x86) and returns `&ManaTheme`.
-                let hook =
-                    unsafe { Hook::install(wrapper, mana_theme_wrapper_detour as *const () as usize, &WRAPPER_TRAMP) }?;
-                std::mem::forget(hook);
-                Ok(Some(wrapper))
-            }) {
-                Ok(Some(wrapper)) => format!(" - wrapper={:#x}", wrapper - image.base),
-                Ok(None) => " - scopes inline".to_owned(),
-                Err(err) => format!(" - wrapper off: {err}"),
-            });
+            msg.push_str(
+                &match locate_wrapper(image, targets.mana_theme_current).and_then(|found| {
+                    let Some((wrapper, scopes)) = found else {
+                        return Ok(None);
+                    };
+                    if !image.arm64 {
+                        crate::utils::arguments::forwards(image, wrapper, 1)
+                            .map_err(|refusal| refusal.describe("the wrapper"))?;
+                    }
+                    SCOPES.store(scopes, Ordering::Relaxed);
+                    // SAFETY: the wrapper takes only the app (checked above on x86) and returns `&ManaTheme`.
+                    let hook = unsafe {
+                        Hook::install(wrapper, mana_theme_wrapper_detour as *const () as usize, &WRAPPER_TRAMP)
+                    }?;
+                    std::mem::forget(hook);
+                    Ok(Some(wrapper))
+                }) {
+                    Ok(Some(wrapper)) => format!(" - wrapper={:#x}", wrapper - image.base),
+                    Ok(None) => " - scopes inline".to_owned(),
+                    Err(err) => format!(" - wrapper off: {err}"),
+                },
+            );
             msg
         }
         Err(err) => format!("theme_engine: hook failed: {err}"),
@@ -1713,10 +1584,18 @@ mod tests {
     fn deleted_text_leaves_the_source_palette_unchanged() {
         let layout = ThemeLayout::default_dev();
         let mut source = vec![0; layout.palette_size];
-        write_u32_at(&mut source, 0, 0xcccc_ccff);
-        let deleted = build_deleted_text_palette(&source, layout, false);
-        assert_eq!(read_u32_at(words_bytes(&deleted, layout.palette_size), 0), 0xf047_47ff);
-        assert_eq!(read_u32_at(&source, 0), 0xcccc_ccff);
+        write_u32_at(&mut source, 0, 0x7654_32ff);
+        write_u32_at(&mut source, 4, 0xcccc_ccba);
+        write_u32_at(&mut source, 8, 0xcccc_ccff);
+        let names = [
+            "text-danger".to_owned(),
+            "text-default".to_owned(),
+            "text-muted".to_owned(),
+        ];
+        let deleted = build_deleted_text_palette(&source, layout, &names);
+        assert_eq!(read_u32_at(words_bytes(&deleted, layout.palette_size), 8), 0xcccc_ccff);
+        assert_eq!(read_u32_at(words_bytes(&deleted, layout.palette_size), 4), 0x7654_32ba);
+        assert_eq!(read_u32_at(&source, 4), 0xcccc_ccba);
     }
 
     #[test]
@@ -1834,9 +1713,6 @@ mod tests {
         let targets = locate_theme_engine(&image).expect("theme engine targets");
         let names = locate_token_names(&image, targets.layout.color_count()).expect("design token names");
         assert!(names.is_sorted() && names.iter().any(|name| name == "white"));
-        for token in STATUS_TOKENS {
-            assert!(names.iter().any(|name| name == token), "{token}");
-        }
         locate_view_render(&image, &ROOT_NAMES).expect("root view render");
         assert!(targets.mana_theme_current > image.base);
         assert!(targets.base_palette_for_theme > image.base);
@@ -1896,10 +1772,7 @@ mod tests {
                 "interactive-icon-hover",
                 "user-profile-overlay-background",
                 "user-profile-overlay-background-hover",
-            ]
-            .into_iter()
-            .chain(STATUS_TOKENS)
-            {
+            ] {
                 assert!(names.iter().any(|name| name == token), "{variable}: missing {token}");
             }
             locate_view_render(&image, &ROOT_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));
@@ -1927,4 +1800,60 @@ mod tests {
                 .unwrap_or_else(|refusal| panic!("{}", refusal.describe(variable)));
         }
     }
+
+    // Secondary windows (call, stream, soundboard, activity, devtools popouts and the
+    // floating popup host) are themed only if their opener wraps the content in the Root
+    // whose render the backdrop hook owns. Every `App::open_window` copy inlines its own
+    // root, so check each caller of `Window::new` names that Root.
+    #[test]
+    fn every_secondary_window_is_drawn_by_the_hooked_root() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let functions = |file: &str, col: u32| -> BTreeSet<usize> {
+            gpui::locate::gpui_functions_at_column(&image, file, col)
+                .into_iter()
+                .map(|(start, _)| start)
+                .collect()
+        };
+        // `Window::new` panics at window.rs:334:36 and window.rs:2984:42 and names app.rs:2742:13.
+        let window_new: Vec<usize> = functions("window.rs", 36)
+            .intersection(&functions("window.rs", 42))
+            .copied()
+            .filter(|start| functions("app.rs", 13).contains(start))
+            .collect();
+        let [window_new] = window_new[..] else {
+            panic!("Window::new not unique ({} matches)", window_new.len());
+        };
+        let naming = |names: &[&[u8]]| -> BTreeSet<usize> {
+            names
+                .iter()
+                .flat_map(|name| image.find(name))
+                .flat_map(|at| image.lea_refs(at))
+                .filter_map(|site| image.function_start(site))
+                .collect()
+        };
+        let roots = naming(&ROOT_NAMES);
+        // The WebView2 readiness harness runs before the client and draws no Phoenix UI.
+        let harness = naming(&[b"discord_desktop_platform::webview2_check::windows_harness::Harness"]);
+        let openers: BTreeSet<usize> = image
+            .callers(window_new)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .collect();
+        assert!(openers.len() > 1, "only {} window openers", openers.len());
+        let unthemed: Vec<String> = openers
+            .iter()
+            .filter(|opener| !roots.contains(opener) && !harness.contains(opener))
+            .map(|opener| format!("{:#x}", opener - image.base))
+            .collect();
+        assert!(
+            unthemed.is_empty(),
+            "window openers without the hooked Root: {unthemed:?}"
+        );
+    }
+}
+
+pub(crate) fn color_tokens() -> &'static [String] {
+    TOKEN_NAMES.get().map_or(&[], Vec::as_slice)
 }

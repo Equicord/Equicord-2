@@ -52,6 +52,12 @@ pub(super) unsafe fn with_id<R>(id: *const u8, image: Option<&Image>, read: impl
                 _ => id,
             })
             .filter(|id| {
+                // User settings include spaces and translated characters in
+                // the generated id. Allow only ids observed in this draw.
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if id.starts_with("us-") && super::surface_refs::tab_id(id).is_some() {
+                    return true;
+                }
                 id.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'{' | b'}' | b'.' | b':'))
             })

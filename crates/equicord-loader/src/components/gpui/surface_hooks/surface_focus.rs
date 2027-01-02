@@ -17,6 +17,7 @@ static SITES: OnceLock<FocusSites> = OnceLock::new();
 #[derive(Debug)]
 pub(super) struct FocusSites {
     registration: usize,
+    live_key: Option<usize>,
     draw: usize,
     rendered_focus: usize,
     rendered_active: usize,
@@ -25,18 +26,29 @@ pub(super) struct FocusSites {
 pub(super) fn install(image: &Image) -> Result<(), String> {
     let sites = locate(image).ok_or("GPUI focus registration or rendered frame was ambiguous")?;
     let registration = sites.registration;
+    let (set, original) = if sites.live_key.is_some() {
+        (set_live_focus_handle as *const () as usize, &LIVE_REGISTRATION)
+    } else {
+        (set_focus_handle as *const () as usize, &SET_FOCUS_HANDLE)
+    };
     let draw = sites.draw;
     SITES.set(sites).map_err(|_| "focus sites already initialized")?;
-    // SAFETY: installed during loader initialization. The native registration
-    // takes Window, FocusHandle and App. Window::draw takes Window and App
+    // SAFETY: the live key comparison identifies the two-argument registration.
+    // Earlier registrations also pass App. Window::draw takes Window and App
     // and returns the arena-clear token in one register on this host.
     unsafe {
         Hook::install_all(&[
-            (registration, set_focus_handle as *const () as usize, &SET_FOCUS_HANDLE),
+            (registration, set, original),
             (draw, draw_window as *const () as usize, &DRAW),
         ])
     }
-    .map_err(|(_, error)| error)
+    .map_err(|(_, error)| error)?;
+    crate::plugin_api::video_playback::enable_ready();
+    crate::plugin_api::voice_playback::enable_ready();
+    if super::DRAW.has_trampoline() {
+        crate::patches::instant_screenshare::enable();
+    }
+    Ok(())
 }
 
 unsafe extern "C-unwind" fn set_focus_handle(window: usize, handle: *const [u32; 2], app: usize) {
@@ -59,19 +71,29 @@ unsafe extern "C-unwind" fn draw_window(window: usize, app: usize) -> usize {
     let collects_targets = super::surface_targets::cache_available() && super::surface_refs::begin_target_frame(window);
     // SAFETY: Native sidebar setters run inside this Window and App draw borrow.
     let sidebar_frame = unsafe { super::sidebar_width_probe::begin_frame(window, app) };
+    let reply_frame = super::surface_reply_owner::begin_frame();
     // SAFETY: this hook has the native GPUI Window rather than its platform handle.
     let token = unsafe {
-        let _offset = super::cursor_buddy_offset(window);
         super::super::surface_scene::with_native_draw(window, || {
             super::super::surface_native_hits::transform::with_draw(window, || {
                 super::super::render_with_app(app as *mut _, || original(window, app))
             })
         })
     };
+    drop(reply_frame);
     super::surface_refs::replace_native_window(outer_window);
     crate::components::theme_engine::window_drawn();
+    // SAFETY: the frame has been committed and Window remains borrowed.
+    let active = || unsafe { rendered_active(window) };
+    // SAFETY: Window and App are still borrowed here after their frame swap.
+    unsafe { crate::plugin_api::video_playback::frame_drawn(window, app, active) };
+    crate::plugin_api::voice_playback::frame_drawn(window, active);
+    crate::plugin_api::composer::frame_drawn(window);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    super::super::widgets::scroll_frame_drawn(window, app);
     // Anchor a new header transition to the frame that shows its starting layout.
     super::header_cache::frame_drawn(window);
+    super::surface_reply::frame_drawn(window);
     drop(sidebar_frame);
     if collects_focus {
         // SAFETY: this GPUI Window is live until the draw callback returns.
@@ -81,7 +103,17 @@ unsafe extern "C-unwind" fn draw_window(window: usize, app: usize) -> usize {
         // SAFETY: Window still owns the frame GPUI just rendered.
         unsafe { super::surface_refs::finish_target_frame(window) };
     }
+    // SAFETY: both native borrows are still live after the frame swap.
+    // Any picker action can cause another draw, so finish collection first.
+    unsafe { crate::patches::instant_screenshare::frame_drawn(window, app, active) };
     token
+}
+
+unsafe fn rendered_active(window: usize) -> bool {
+    // SAFETY: the caller holds the GPUI Window after its frame swap.
+    SITES
+        .get()
+        .is_some_and(|sites| unsafe { (window as *const u8).add(sites.rendered_active).read() == 1 })
 }
 
 unsafe fn rendered_focus(window: usize) -> Option<[u32; 2]> {
@@ -89,7 +121,7 @@ unsafe fn rendered_focus(window: usize) -> Option<[u32; 2]> {
     // SAFETY: the caller holds the current GPUI Window across the platform draw,
     // and locate checks both fields before and after GPUI swaps frames.
     unsafe {
-        if (window as *const u8).add(sites.rendered_active).read() != 1 {
+        if !rendered_active(window) {
             return None;
         }
         let key = (window as *const u8)
@@ -97,6 +129,23 @@ unsafe fn rendered_focus(window: usize) -> Option<[u32; 2]> {
             .cast::<[u32; 2]>()
             .read_unaligned();
         (key[0] != 0).then_some(key)
+    }
+}
+
+/// # Safety
+/// The caller holds the live GPUI Window during keyboard dispatch.
+pub(crate) unsafe fn current_focus_key(window: usize) -> Option<[u32; 2]> {
+    let offset = if DRAW.load(Ordering::Acquire) != 0 {
+        SITES.get()?.live_key?
+    } else {
+        *LIVE_FOCUS.get()?
+    };
+    // SAFETY: locate_live_focus verified both words. A missing key
+    // initializes only the generation, so check it before the index.
+    unsafe {
+        let key = (window as *const u8).add(offset).cast::<u32>();
+        let generation = key.read_unaligned();
+        (generation != 0).then(|| [generation, key.add(1).read_unaligned()])
     }
 }
 
@@ -136,7 +185,8 @@ pub(super) fn begin_live_draw(window: usize) -> bool {
 
 pub(super) unsafe fn finish_live_draw(window: usize) {
     let Some(&offset) = LIVE_FOCUS.get() else { return };
-    let active = unsafe { super::window::GetActiveWindow() } == super::SURFACE_WINDOW.load(Ordering::Acquire);
+    // SAFETY: this draw's enclosing HWND survives nested GPUI draws.
+    let active = super::surface_refs::drawing_window() == Some(unsafe { super::window::GetActiveWindow() });
     // SAFETY: the native draw holds the Window and registration proved both words of its current focus.
     let focus = unsafe { (window as *const u8).add(offset).cast::<[u32; 2]>().read_unaligned() };
     super::surface_refs::finish_focus((active && focus[0] != 0).then_some(focus));
@@ -230,10 +280,12 @@ fn locate_registration(image: &Image) -> Option<usize> {
 
 pub(super) fn locate(image: &Image) -> Option<FocusSites> {
     let registration = locate_registration(image)?;
-    if locate_live_focus(image, registration).is_some() {
-        // Recent builds no longer supply the App to focus registration.
-        return None;
-    }
+    // A refused argument proof cannot select the older registration ABI.
+    crate::utils::arguments::forwards(image, registration, 3).ok()?;
+    // The registration ABI changed independently of the frame swap.
+    // The new registration reads the current key directly from Window.
+    let live_key = locate_live_focus(image, registration);
+    let roots = super::super::surface_resolver::draw_roots(image).ok()?;
     // Window::draw resolves the same rendered Frame focus path on each side
     // of the frame swap. Both calls are guarded by the Option<FocusId> tag.
     let mut frames = functions(
@@ -241,10 +293,25 @@ pub(super) fn locate(image: &Image) -> Option<FocusSites> {
         "ElementArenaScope::exit called with a different arena than was entered",
     )
     .into_iter()
-    .filter_map(|draw| Some((draw, rendered_frame(&body(image, draw)?)?)));
+    .filter_map(|draw| {
+        let code = body(image, draw)?;
+        if !code.iter().any(|ins| target(ins) == Some(roots))
+            || live_key.is_some_and(|key| {
+                !code.windows(2).any(|pair| {
+                    let base = pair[0].memory_base();
+                    load(&pair[0], 4, base) == Some(key) && load(&pair[1], 4, base) == key.checked_add(4)
+                })
+            })
+        {
+            return None;
+        }
+        Some((draw, rendered_frame(&code)?))
+    });
     let (draw, (rendered_focus, rendered_active)) = frames.next()?;
+    crate::utils::arguments::forwards(image, draw, 2).ok()?;
     frames.next().is_none().then_some(FocusSites {
         registration,
+        live_key,
         draw,
         rendered_focus,
         rendered_active,
@@ -345,8 +412,13 @@ fn locates_focus_key_for_root_draw_on_phoenix() {
     let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
         return;
     };
-    if locate(&image).is_none() {
-        let registration = locate_registration(&image).expect("GPUI focus registration");
-        assert!(locate_live_focus(&image, registration).is_some(), "GPUI focus key");
+    let sites = locate(&image).expect("GPUI Window::draw and frame swap");
+    let roots = super::super::surface_resolver::draw_roots(&image).unwrap();
+    assert_ne!(sites.draw, roots);
+    if let Some((registration, offset)) = live_sites(&image) {
+        assert_eq!(registration, sites.registration);
+        assert_eq!(sites.live_key, Some(offset));
+        assert_ne!(offset, sites.rendered_focus);
     }
+    assert_ne!(sites.rendered_focus, sites.rendered_active);
 }

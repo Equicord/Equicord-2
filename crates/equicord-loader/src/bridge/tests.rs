@@ -26324,6 +26324,9 @@ fn new_plugins_manager_tracks_disabled_plugins_and_setting_keys() {
     rig.pump();
     let opened = OPENED.lock().unwrap();
     assert_eq!(opened.len(), 1);
+    assert!(opened[0]["width"].is_null());
+    assert_eq!(opened[0]["maxWidth"], 640);
+    assert_eq!(opened[0]["children"][2]["wrap"], true);
     let grid = &opened[0]["children"][1];
     assert_eq!(grid["gap"], 16);
     let rows = grid["children"].as_array().unwrap();

@@ -35,22 +35,23 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
         group.push({ type: "plugin_card", name, isNew });
     }
     cards.push(...required);
+    const size = cards.length > 1 ? "lg" : "md";
     const rows: Equicord.UiNode[] = [];
     for (let i = 0; i < cards.length; i += 2) {
         const children: Equicord.UiNode[] = [];
         for (const card of [cards[i], cards[i + 1]]) {
             children.push({
-                type: "stack", width: 250, flexGrow: 1, flexShrink: 1,
+                type: "stack", width: 250, minWidth: 0, flexGrow: 1, flexShrink: 1,
                 children: card ? [card] : [],
             });
         }
-        rows.push({ type: "row", gap: 16, wrap: true, align: "stretch", children });
+        rows.push({ type: "row", minWidth: 0, gap: 16, wrap: true, align: "stretch", children });
     }
 
     const body = (): Equicord.UiNode => ({
         type: "stack",
         minWidth: 0,
-        width: cards.length > 1 ? 640 : undefined,
+        maxWidth: cards.length > 1 ? 640 : 440,
         flexShrink: 1,
         gap: 16,
         children: [
@@ -82,6 +83,7 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 type: "row",
                 gap: 8,
                 justify: "between",
+                wrap: true,
                 flexShrink: 0,
                 children: [
                     { type: "button", id: "hide", label: "Don't show this again", variant: "secondary", action: "hide" },
@@ -105,7 +107,7 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
 
     const modal = openModal({
         title,
-        size: "md",
+        size,
         body: body(),
         async onAction(action) {
             if (saving || closeChanges !== close) return;
@@ -126,7 +128,7 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 if (action === "restart" && pending.size) relaunch?.();
             } else if (action === "back") {
                 editing = false;
-                modal.update({ title, size: "md", body: body() });
+                modal.update({ title, size, body: body() });
             } else if (action.startsWith("settings:")) {
                 const name = action.slice("settings:".length);
                 if (!changes.some(change => change.name === name)) return;

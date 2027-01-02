@@ -2126,6 +2126,13 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
             style.px::<1>(style.layout.size, width);
             style.px::<1>(style.layout.min_size, 0.0);
         });
+    } else if let Some(limit) = modal.body.node["maxWidth"].as_f64().filter(|&v| v > 0.0) {
+        // The native modal can be narrower than the window when another panel is open.
+        root = g.style(root, |style| {
+            style.width(1.0);
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.px::<1>(style.layout.max_size, limit as f32);
+        });
     } else if let Some(mw) = min_width {
         root = g.style(root, |style| {
             style.px::<1>(style.layout.min_size, mw);

@@ -172,6 +172,7 @@ struct ClientState {
     mention_names: HashMap<u64, String>,
     user_order: VecDeque<String>,
     guilds: HashMap<String, Box<str>>,
+    member_requests: HashMap<String, Instant>,
     guild_settings: HashMap<String, GuildSettings>,
     guild_owners: HashMap<u64, u64>,
     member_avatars: HashMap<u64, std::collections::HashSet<u64>>,
@@ -304,6 +305,7 @@ impl Default for ClientState {
             mention_names: HashMap::new(),
             user_order: VecDeque::new(),
             guilds: HashMap::new(),
+            member_requests: HashMap::new(),
             guild_settings: HashMap::new(),
             guild_owners: HashMap::new(),
             member_avatars: HashMap::new(),
@@ -1044,11 +1046,12 @@ fn ready_self_member(ready: &Value, guild_index: usize, me_id: &str) -> Option<V
         .get(guild_index)?
         .as_array()?
         .iter()
-        .find(|m| m.get("user_id").and_then(Value::as_str) == Some(me_id))?
+        .find(|m| member_user_id(m) == Some(me_id))?
         .clone();
     member
         .as_object_mut()?
-        .insert("user".to_owned(), json!({ "id": me_id }));
+        .entry("user")
+        .or_insert_with(|| json!({ "id": me_id }));
     Some(member)
 }
 
@@ -1568,6 +1571,7 @@ pub(super) fn ingest_gateway(event: &str, data_json: &str, original_user: Option
             state.mention_names.clear();
             state.user_order.clear();
             state.guilds.clear();
+            state.member_requests.clear();
             state.guild_settings.clear();
             let settings = &data["user_guild_settings"];
             if let Some(entries) = settings.as_array().or_else(|| settings["entries"].as_array()) {
@@ -1646,6 +1650,12 @@ pub(super) fn ingest_gateway(event: &str, data_json: &str, original_user: Option
                 state.read_states.channel(channel, None);
             }
             for (index, g) in data["guilds"].as_array().into_iter().flatten().enumerate() {
+                if let Some(gid) = g["id"].as_str()
+                    && let Some(uid) = state.me_id.as_deref()
+                    && let Some(member) = ready_self_member(&data, index, uid)
+                {
+                    fill_self_member(state, gid, member);
+                }
                 for m in data["merged_members"][index].as_array().into_iter().flatten() {
                     record_member_avatar(state, &g["id"], m, None);
                 }
@@ -1748,6 +1758,7 @@ pub(super) fn ingest_gateway(event: &str, data_json: &str, original_user: Option
                 {
                     self_removed = true;
                 }
+                state.member_requests.remove(guild);
                 forget_guild_message_access(state, Some(guild));
             }
             if let Some(raw) = state.guilds.get_mut(guild)
@@ -1865,6 +1876,7 @@ pub(super) fn ingest_gateway(event: &str, data_json: &str, original_user: Option
             if let Some(id) = data.get("id").and_then(Value::as_str) {
                 state.read_states.remove_guild(id);
                 state.guilds.remove(id);
+                state.member_requests.remove(id);
                 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
                 state.role_icons.remove_guild(id);
                 if data["unavailable"] != true {
@@ -2975,23 +2987,104 @@ pub fn channel_guild_id(channel_id: u64) -> Option<u64> {
     .flatten()
 }
 
-/// Returns whether a cached guild already has full role and channel lists populated.
-#[cfg(not(test))]
-fn guild_needs_hydration(guild_id: u64) -> bool {
-    let key = guild_id.to_string();
-    with_state(|s| {
-        let Some(raw) = s.guilds.get(&key) else {
-            return true;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            return true;
-        };
-        let roles_empty = v.get("roles").and_then(Value::as_array).is_none_or(Vec::is_empty);
-        let channels_empty = v.get("channel_ids").and_then(Value::as_array).is_none_or(Vec::is_empty);
-        let owner_missing = v.get("owner_id").and_then(Value::as_str).is_none_or(str::is_empty);
-        roles_empty || channels_empty || owner_missing
+fn has_self_member(guild: &Value, user: &str) -> bool {
+    guild["members"].as_array().is_some_and(|members| {
+        members
+            .iter()
+            .any(|m| member_user_id(m) == Some(user) && m["roles"].is_array())
     })
-    .unwrap_or(true)
+}
+
+fn fill_self_member(state: &mut ClientState, guild: &str, member: Value) -> bool {
+    let Some(user) = state.me_id.as_deref() else {
+        return false;
+    };
+    if member_user_id(&member) != Some(user) || !member["roles"].is_array() {
+        return false;
+    }
+    let Some(raw) = state.guilds.get_mut(guild) else {
+        return false;
+    };
+    let Ok(mut summary) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if has_self_member(&summary, user) {
+        return false;
+    }
+    let Some(members) = summary["members"].as_array_mut() else {
+        return false;
+    };
+    put_self_member(members, member);
+    *raw = compact(&summary);
+    state.member_requests.remove(guild);
+    forget_guild_message_access(state, Some(guild));
+    true
+}
+
+// Guild metadata can be complete while a cached READY omits our member.
+fn guild_hydration(guild: &str) -> (bool, Option<String>) {
+    with_state(|state| {
+        let raw = state.guilds.get(guild)?;
+        let v = serde_json::from_str::<Value>(raw).ok()?;
+        let metadata = v["roles"].as_array().is_none_or(Vec::is_empty)
+            || v["channel_ids"].as_array().is_none_or(Vec::is_empty)
+            || v["owner_id"].as_str().is_none_or(str::is_empty);
+        let user = state.me_id.as_deref().filter(|id| {
+            v["owner_id"].as_str() != Some(*id)
+                && !has_self_member(&v, id)
+                && state
+                    .member_requests
+                    .get(guild)
+                    .is_none_or(|at| at.elapsed() >= HYDRATE_TTL)
+        });
+        Some((metadata, user.map(str::to_owned)))
+    })
+    .flatten()
+    .unwrap_or((true, None))
+}
+
+fn hydrate_self_member(generation: u64, guild_id: u64, user: &str) {
+    let guild = guild_id.to_string();
+    let started = Instant::now();
+    let scope = super::RequestScope::account();
+    let mut send = false;
+    with_state_mut(|state| {
+        if generation != account_generation()
+            || state.me_id.as_deref() != Some(user)
+            || !state.guilds.contains_key(&guild)
+            || state
+                .member_requests
+                .get(&guild)
+                .is_some_and(|at| at.elapsed() < HYDRATE_TTL)
+        {
+            return;
+        }
+        state.member_requests.insert(guild.clone(), started);
+        send = true;
+    });
+    if !send {
+        return;
+    }
+    let request = json!({ "method": "GET", "path": format!("/guilds/{guild}/members/{user}") });
+    crate::api::rest::send_scoped(&request.to_string(), scope, move |result| {
+        let Ok(response) = result else { return };
+        if response.status != 200 {
+            return;
+        }
+        let Ok(member) = serde_json::from_str::<Value>(&response.text) else {
+            return;
+        };
+        let mut updated = false;
+        with_state_mut(|state| {
+            if generation == account_generation() && state.member_requests.get(&guild) == Some(&started) {
+                updated = fill_self_member(state, &guild, member);
+            }
+        });
+        if updated {
+            crate::plugin_api::member_list_decorators::guild_updated(guild_id, true);
+            crate::bridge::dispatch_account_event("equicord:guild-hydrated", json!({ "guildId": guild }), generation);
+        }
+    });
 }
 
 /// Passively hydrate a guild's metadata, roles, and channels via Phoenix's native REST client
@@ -3004,7 +3097,14 @@ pub fn hydrate_guild_async(guild_id: u64) {
     #[cfg(not(test))]
     {
         let generation = ACCOUNT_GENERATION.load(Ordering::Acquire);
-        if !crate::plugin_api::extensions::is_snowflake(guild_id) || !guild_needs_hydration(guild_id) {
+        if !crate::plugin_api::extensions::is_snowflake(guild_id) {
+            return;
+        }
+        let (metadata, user) = guild_hydration(&guild_id.to_string());
+        if let Some(user) = user {
+            hydrate_self_member(generation, guild_id, &user);
+        }
+        if !metadata {
             return;
         }
         {
@@ -3036,6 +3136,11 @@ pub fn hydrate_guild_async(guild_id: u64) {
                     record_guild(s, &guild_val, None, &mut removed)
                 });
                 removed.retire();
+                if generation == account_generation()
+                    && let Some(user) = guild_hydration(&gid_str).1
+                {
+                    hydrate_self_member(generation, guild_id, &user);
+                }
             }
         });
         let gid_str2 = guild_id.to_string();
@@ -5052,6 +5157,84 @@ mod tests {
         assert_eq!(server_trace(), ["first", "second"]);
         ingest("READY", "{}");
         assert!(server_trace().is_empty());
+    }
+
+    #[test]
+    fn cached_guild_fetches_only_our_missing_member_and_keeps_newer_roles() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "42" },
+                "guilds": [{
+                    "id": "5000",
+                    "owner_id": "12",
+                    "roles": [{ "id": "5000" }],
+                    "channels": [{ "id": "10",  "type": 0 }],
+                    "members": [{ "user_id": "15",  "roles": [] }]
+                }]
+            })
+            .to_string(),
+        );
+        assert_eq!(guild_hydration("5000"), (false, Some("42".into())));
+        hydrate_self_member(account_generation().wrapping_sub(1), 5000, "42");
+        assert_eq!(guild_hydration("5000"), (false, Some("42".into())));
+        crate::api::rest::set_test_mock(Some(|request: &Value| {
+            assert_eq!(guild_hydration("5000"), (false, None));
+            assert_eq!(request["method"], "GET");
+            assert_eq!(request["path"], "/guilds/5000/members/42");
+            Ok(crate::api::rest::Response {
+                status: 200,
+                headers: Default::default(),
+                bytes: Vec::new(),
+                text: json!({ "user": { "id": "42" }, "roles": ["77"] }).to_string(),
+            })
+        }));
+        hydrate_self_member(account_generation(), 5000, "42");
+        crate::api::rest::clear_test_mock();
+        assert_eq!(guild_hydration("5000"), (false, None));
+        assert_eq!(query("guild", "5000", "")["members"][0]["roles"], json!(["77"]));
+        ingest(
+            "GUILD_MEMBER_UPDATE",
+            r#"{ "guild_id": "5000", "user": { "id": "42" }, "roles": [] }"#,
+        );
+        with_state_mut(|state| {
+            assert!(!fill_self_member(
+                state,
+                "5000",
+                json!({ "user_id": "42", "roles": ["77"] })
+            ));
+        });
+        assert_eq!(query("guild", "5000", "")["members"][0]["roles"], json!([]));
+        reset();
+    }
+
+    #[test]
+    fn supplemental_members_fill_missing_roles_without_accepting_another_user() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest("READY", r#"{ "user": { "id": "42" }, "guilds": [{ "id": "5000" }] }"#);
+        with_state_mut(|state| {
+            assert!(!fill_self_member(
+                state,
+                "5000",
+                json!({ "user_id": "15", "roles": ["77"] })
+            ));
+            assert!(!fill_self_member(state, "5000", json!({ "user_id": "42" })));
+        });
+        ingest(
+            "READY_SUPPLEMENTAL",
+            &json!({
+                "guilds": [{ "id": "5000" }],
+                "merged_members": [[{ "user": { "id": "42", "username": "me" }, "roles": [] }]]
+            })
+            .to_string(),
+        );
+        let guild = query("guild", "5000", "");
+        assert_eq!(guild["members"][0]["user"]["username"], "me");
+        assert!(has_self_member(&guild, "42"));
+        reset();
     }
 
     #[test]

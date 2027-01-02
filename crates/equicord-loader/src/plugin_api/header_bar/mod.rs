@@ -37,6 +37,35 @@ static TOOLBAR: OnceLock<Toolbar> = OnceLock::new();
 static APP: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_VIEW: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn sidebar_search_button(
+    app: usize,
+    label: &str,
+    arg: &'static str,
+    activate: fn(&'static str),
+) -> Option<[u64; 4]> {
+    let toolbar = TOOLBAR.get()?;
+    let icon = Gpui::icon_id("icons/MagnifyingGlass.svg")?;
+    let mut label = SharedString::owned(label);
+    let mut clickable = Clickable([0; 0x800]);
+    let mut any = [0u64; 4];
+    let out = clickable.0.as_mut_ptr();
+    // SAFETY: the caller borrows the live App and the toolbar locator verifies the builder and click fields.
+    unsafe {
+        let build: extern "C" fn(*mut u8, *const u8, usize, u16, *mut SharedString, u32, u32, usize) =
+            std::mem::transmute(toolbar.button);
+        build(out, arg.as_ptr(), arg.len(), icon, &mut label, 2, 0, app);
+        if out.add(toolbar.click).cast::<usize>().read() == 0
+            && out.add(toolbar.other_click).cast::<usize>().read() == 0
+        {
+            Gpui.click_handler(out.add(toolbar.click), arg, activate);
+        }
+        let into_any: extern "C" fn(*mut u64, *mut u8, *const Location) = std::mem::transmute(toolbar.into_any);
+        into_any(any.as_mut_ptr(), out, &LOCATION);
+    }
+    Some(any)
+}
+
 pub(crate) fn redraw_toolbar() {
     let _ = crate::plugin_api::notifications::on_app(|app| {
         Gpui::notify_view(app, TOOLBAR_VIEW.load(Ordering::Relaxed));
@@ -363,7 +392,8 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
     }
     let mut buttons: Vec<(f64, Button)> = entries
         .into_iter()
-        .filter(|entry| placement_of(entry) == placement)
+        .filter(|entry| entry.meta["location"] != "sidebartoolbar")
+        .filter(|entry| (entry.meta["location"].as_str() == Some("channeltoolbar")) == channel_toolbar)
         .filter(|entry| entry.meta["visible"] != false)
         .map(|entry| (entry.meta["priority"].as_f64().unwrap_or(0.0), Button::Js(entry)))
         .collect();
@@ -655,8 +685,25 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx
     // Cached sidebar opens on Windows may skip both open_channel and a history fetch.
     let channel = if ch_tag == 1 { ch_id } else { 0 };
     let previous = crate::plugin_api::chat_buttons::MAIN_CHANNEL.swap(channel, Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::patches::better_folders::selection::main_header(previous, channel);
+    if previous != 0 && previous != channel {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let side = crate::patches::sidebar_chat::active();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let side = 0;
+        if previous != side {
+            crate::plugin_api::composer::forget_channel(previous);
+        }
+    }
     if previous != channel && crate::plugin_api::extensions::is_snowflake(channel) {
         crate::bridge::dispatch_event("equicord:channel-mounted", json!({ "channelId": channel.to_string() }));
+    } else if previous != 0 && channel == 0 {
+        crate::plugin_api::extensions::clear_active_channel();
+        crate::bridge::dispatch_event(
+            "equicord:channel-unmounted",
+            json!({ "channelId": previous.to_string() }),
+        );
     }
     if out.is_null() || !gpui::is_ready() {
         return;
@@ -664,7 +711,10 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx
     // SAFETY: the header Context starts with the App pointer and its EntityId.
     unsafe {
         APP.store(cx.read(), Ordering::Relaxed);
-        TOOLBAR_VIEW.store(cx.add(1).read() as u64, Ordering::Relaxed);
+        let view = cx.add(1).read() as u64;
+        let _old_view = TOOLBAR_VIEW.swap(view, Ordering::Relaxed);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        crate::patches::sidebar_chat::header_mounted(channel, previous, _old_view != view);
     }
     // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by the original renderer.
     let orig = unsafe { *out };

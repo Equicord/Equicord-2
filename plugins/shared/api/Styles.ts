@@ -37,6 +37,34 @@ export function registerStyle(name: string, source: string) {
     return () => unregisterStyle(name);
 }
 
+const syntaxTokens = [
+    "text-code", "background-code",
+    "addition", "builtin", "comment", "decorator", "deletion", "error", "escape",
+    "keyword", "namespace", "number", "operator", "property", "regexp", "string", "title", "variable",
+] as const;
+
+export type CodeSyntaxToken = typeof syntaxTokens[number];
+export type CodeSyntaxTheme = Partial<Record<CodeSyntaxToken, string>>;
+
+/**
+ * Set #RRGGBB colors for highlighted code in chat, the editor and file previews.
+ * Native JSON code modals use property for keys and string, number and keyword
+ * for values. Unspecified classes inherit the active theme. Returns a disposer.
+ */
+export function registerCodeSyntaxTheme(name: string, colors: CodeSyntaxTheme) {
+    const supported: readonly string[] = syntaxTokens;
+    const declarations = Object.entries(colors).map(([token, color]) => {
+        if (!supported.includes(token))
+            throw new TypeError(`Unknown code syntax token ${token}`);
+        if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))
+            throw new TypeError(`Expected a #RRGGBB color for ${token}`);
+        const variable = token === "text-code" || token === "background-code" ? token : `text-code-${token}`;
+        return `--${variable}: ${color};`;
+    });
+    if (!declarations.length) throw new TypeError("A code syntax theme needs at least one color");
+    return registerStyle(name, `:root { ${declarations.join(" ")} }`);
+}
+
 export function unregisterStyle(name: string) {
     styleMap.delete(name);
     return equicord.styles.unregister(name);

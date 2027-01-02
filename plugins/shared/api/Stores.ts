@@ -7,7 +7,36 @@ export const UserStore = Object.freeze({ getCurrentUser: stores.me, getUser: sto
 export const NitroStore = Object.freeze({ getPremiumType: stores.premiumType });
 export const SessionsStore = Object.freeze({ getSessionPlatforms: stores.sessionPlatforms });
 export const GuildStore = Object.freeze({ getGuild: stores.guild, getGuilds: stores.guilds, getGuildSettings: stores.guildSettings });
-export const ChannelStore = Object.freeze({ getChannel: stores.channel, getChannels: stores.channels });
+export const UserGuildSettingsStore = Object.freeze({
+    getGuildNotificationSettings: stores.guildNotificationSettings,
+    isChannelMuted: stores.isChannelMuted,
+    isMuted: (guildId: string) => stores.guildNotificationSettings(guildId)?.muted,
+    getMessageNotifications: (guildId: string) => stores.guildNotificationSettings(guildId)?.messageNotifications,
+    isSuppressEveryoneEnabled: (guildId: string) => stores.guildNotificationSettings(guildId)?.suppressEveryone,
+    isSuppressRolesEnabled: (guildId: string) => stores.guildNotificationSettings(guildId)?.suppressRoles,
+});
+export const ChannelStore = Object.freeze({
+    getChannel: stores.channel,
+    getChannels: stores.channels,
+    getDMFromUserId: stores.dmChannelId,
+    isThreadMember: stores.threadMember,
+});
+export const JoinedThreadsStore = Object.freeze({
+    /** Undefined until Phoenix supplies this account's thread notification settings. */
+    isMuted(threadId: string): boolean | undefined {
+        const muted = stores.channel(threadId)?.member?.muted;
+        return typeof muted === "boolean" ? muted : undefined;
+    },
+});
+export const ReadStateStore = Object.freeze({
+    getReadState: stores.channelReadState,
+    hasUnread: (channelId: string) => stores.channelReadState(channelId)?.unread,
+    getMentionCount: (channelId: string) => stores.channelReadState(channelId)?.mentionCount,
+    getUnreadCount(channelId: string): number | undefined {
+        const value = stores.channelReadState(channelId)?.mountedUnread;
+        return value?.estimated === false ? value.count : undefined;
+    },
+});
 export const SelectedChannelStore = Object.freeze({ getChannelId: stores.activeChannelId });
 export const WindowStore = Object.freeze({ isFocused: stores.windowFocused });
 export const RelationshipStore = Object.freeze({
@@ -102,6 +131,14 @@ function computePermissions(context: Record<string, any>, userId?: string, roles
     const guild = typeof guildId === "string" ? (snapshot?.id === guildId ? snapshot : stores.guild(guildId)) : undefined;
     const uid = userId ?? stores.me()?.id;
     if (!guild || !uid) return undefined;
+    // A thread inherits channel overwrites. A missing or stale parent cannot
+    // establish access, even if the guild itself is already hydrated.
+    let source = context;
+    if (isChannel && THREAD_TYPES.has(context.type)) {
+        const parent = context.parent_id && stores.channel(context.parent_id);
+        if (!parent || parent.guild_id !== guildId) return undefined;
+        source = parent;
+    }
     if (String(guild.owner_id ?? "") === uid) return ALL_PERMISSIONS;
 
     const member = (Array.isArray(guild.members) ? guild.members : [])
@@ -110,18 +147,21 @@ function computePermissions(context: Record<string, any>, userId?: string, roles
     const everyone = roles.find(r => String(r?.id ?? "") === guildId);
     const assigned = member?.roles ?? fallbackRoles;
     if (!everyone || !Array.isArray(assigned)) return undefined;
-    const roleIds = new Set<string>(assigned.map(String));
-
+    const assignedIds = new Set<string>(assigned.map(String));
+    const roleIds = new Set<string>();
     let perms = toBits(everyone.permissions);
-    for (const r of roles) {
-        if (roleIds.has(String(r?.id ?? ""))) perms |= toBits(r.permissions);
+    for (const role of roles) {
+        const id = String(role?.id ?? "");
+        if (!assignedIds.has(id) || role?.permissions == null) continue;
+        roleIds.add(id);
+        perms |= toBits(role.permissions);
     }
     if ((perms & PermissionsBits.ADMINISTRATOR) !== 0n) return ALL_PERMISSIONS;
+    // Member assignments and the guild's role list can arrive separately.
+    // A missing role can still grant access or affect an overwrite.
+    if (everyone.permissions == null || roleIds.size !== assignedIds.size) return undefined;
     if (!isChannel) return perms;
 
-    const source = THREAD_TYPES.has(context.type) && context.parent_id
-        ? stores.channel(context.parent_id) ?? context
-        : context;
     const overwrites: any[] = Array.isArray(source.permission_overwrites) ? source.permission_overwrites : [];
     const everyoneOw = overwrites.find(ow => String(ow?.id ?? "") === guildId);
     if (everyoneOw) perms = (perms & ~toBits(everyoneOw.deny)) | toBits(everyoneOw.allow);

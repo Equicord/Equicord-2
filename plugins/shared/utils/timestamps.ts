@@ -14,7 +14,7 @@ export function timestampFormats(unix: number, format: string): Equicord.UiNode[
                 paddingX: 12, paddingY: 8, radius: 8,
                 background: f === format ? "brand" : "active",
                 action: "format:" + f,
-                children: [{ type: "markdown" as const, text: timestampMarkup(unix, f), size: 13, weight: 500 }],
+                children: [{ type: "markdown" as const, blocks: false, text: timestampMarkup(unix, f), size: 13, weight: 500 }],
             })),
         },
         {

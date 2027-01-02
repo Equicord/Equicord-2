@@ -54,6 +54,8 @@ pub mod clip_experiments;
 ))]
 pub mod clips_enhancements;
 pub mod color_sighted;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod composer_reply;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
 pub mod content_warning;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
@@ -88,6 +90,7 @@ pub mod gateway;
 pub mod gif_paste;
 #[cfg(any(test, target_os = "linux"))]
 pub mod global_shortcuts;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod instant_screenshare;
 pub mod invite_defaults;
 #[cfg(windows)]
@@ -127,8 +130,14 @@ pub mod permission_free_will;
 pub mod picture_in_picture;
 pub mod pin_dms;
 pub mod plain_folder_icon;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod quick_switcher;
 pub mod relaunch;
 pub mod repatch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod settings_navigation;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod sidebar_chat;
 pub mod streaming_codec_disabler;
 #[cfg(windows)]
 pub mod text_gamma;
@@ -152,3 +161,5 @@ pub mod volume_booster;
 pub mod whitelisted_emojis;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod whos_watching;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod window_action;

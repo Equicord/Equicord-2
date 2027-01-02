@@ -24,7 +24,9 @@
     const headerBarFactories = new Map();
     let headerBarRendering = false;
     const extensionHandlers = new Map();
+    const styleDisposers = new Map();
     const accessoryFactories = new Map();
+    const headerAccessories = new Set();
     let stopRenderingAccessories;
     const decorationFactories = new Map();
     let stopRenderingDecorations;
@@ -35,6 +37,7 @@
     const modalConfirmHandlers = new Map();
     const noticeCallbacks = new Map();
     const notificationCallbacks = new Map();
+    let nextNotificationSweep = 64;
     let notificationsListening = false;
     const audioProcessorFunctions = {};
     const audioPlayers = new Map();
@@ -45,7 +48,8 @@
     const decorationAnswers = new Map();
     let nextBadgeKey = 1;
     let badgesListening = false;
-    let decoratorsListening = false;
+    const decoratorListeners = new Map();
+    let offListToggles = {};
     let menusListening = false;
     let nextModalId = 1;
     let plugin = null;
@@ -71,18 +75,35 @@
         }
     };
 
+    const submit = "equicord:composer-submit";
+    const submitCallbacks = new Map();
+    const shortcuts = new Map();
+    const profileDraftActions = new Map();
+    const playbackReady = event => event === "equicord:video-playback-ready"
+        || event === "equicord:audio-playback-ready" || event === "equicord:voice-message-ready";
+    const trackAfter = new Set([
+        "equicord:message-selection", "equicord:composer-change", "equicord:draft-change", "equicord:draft-selection",
+    ]);
+    let submitRevision = 0;
     const listen = kind => (event, handler) => {
         if (typeof event !== "string" || typeof handler !== "function") throw new TypeError("expected an event name and a function");
         const map = handlers[kind];
         const entry = { handler, warned: false };
-        if (!map.has(event)) {
-            map.set(event, new Set());
-            host.subscribe(kind, event);
-        }
+        const first = !map.has(event);
+        if (first) map.set(event, new Set());
+        const trackChanges = event === submit || (kind === "after" && trackAfter.has(event));
+        if (kind === "before" && event === submit) submitRevision++;
+        if (first || trackChanges) host.subscribe(kind, event);
+        if (kind === "after" && playbackReady(event)) entry.since = JSON.parse(host.extensionOp("playbackSubscription", "{}"));
         map.get(event).add(entry);
         return () => {
             const set = map.get(event);
-            if (!set?.delete(entry) || set.size) return;
+            if (!set?.delete(entry)) return;
+            if (kind === "before" && event === submit) submitRevision++;
+            if (set.size) {
+                if (trackChanges) host.subscribe(kind, event);
+                return;
+            }
             map.delete(event);
             host.unsubscribe(kind, event);
         };
@@ -138,26 +159,67 @@
         return false;
     };
 
-    const decorationFields = ["icon", "text", "inline", "color", "background", "size", "tooltip", "belowName", "colorDmName"];
-    const decorationKey = (row, identifier) => `${row.type}:${row.guildId}:${row.channelId}:${row.userId}:${identifier}`;
+    let typingDotsAvailable;
+    let dmTypingDotsAvailable;
+    const channelLeadingIcons = new Set();
+    const decorationFields = ["typingDots", "icon", "leadingIcon", "text", "inline", "color", "background", "size", "tooltip", "belowName", "colorDmName"];
+    const dmRecipient = channel => {
+        // Both recipient formats are indexed in the store. Self can appear
+        // first, and a partial or conflicting snapshot has no unique peer.
+        const ids = channel?.recipient_ids;
+        if (channel?.type !== 1 || !Array.isArray(ids) || ids.length > 2) return;
+        return ids.find(id => typeof id === "string" && equicord.stores.dmChannelId(id) === channel.id);
+    };
     const decorate = row => {
         const dm = row.type === "dm";
-        const channel = dm ? equicord.stores.channel(row.channelId) : undefined;
-        const userId = dm ? (channel?.type === 1 ? channel.recipients?.[0]?.id ?? channel.recipient_ids?.[0] : undefined) : row.userId;
-        const props = {
+        const channelRow = row.type === "channel";
+        const channel = dm || channelRow ? equicord.stores.channel(row.channelId) : undefined;
+        const userId = dm ? dmRecipient(channel) : row.userId;
+        const props = channelRow ? {
             type: row.type,
-            user: userId ? equicord.stores.user(userId) ?? channel?.recipients?.[0] ?? { id: userId } : undefined,
+            channelId: row.channelId,
+            guildId: channel?.guild_id,
+            channel,
+        } : {
+            type: row.type,
+            ...(dm ? { channelId: row.channelId } : {}),
+            user: userId ? equicord.stores.user(userId) ?? channel?.recipients?.find(user => user?.id === userId) ?? { id: userId } : undefined,
             channel,
             isOwner: dm ? undefined : row.isOwner,
             guildId: row.guildId || undefined,
         };
-        if (decorationAnswers.size > 4096) decorationAnswers.clear();
+        let callbacks;
         const decorators = [];
         for (const [identifier, { render, onlyIn }] of memberDecorators) {
             if ((row.type === "voice") !== (onlyIn === "voice")) continue;
+            if ((onlyIn === "channels") !== channelRow) continue;
             if ((onlyIn === "guilds" && dm) || (onlyIn === "dms" && !dm)) continue;
-            const items = [guard(`member list decorator ${identifier}`, () => render(props))].flat().filter(item => item && typeof item === "object" && !(item instanceof Promise));
-            decorationAnswers.set(decorationKey(row, identifier), items);
+            const items = guard(`list decorator ${identifier}`, () => {
+                const entries = [render(props)].flat().filter(item => item && typeof item === "object" && !(item instanceof Promise));
+                for (const item of entries) {
+                    if (item.leadingIcon != null) {
+                        const icon = item.leadingIcon;
+                        if (!channelRow || typeof icon !== "string" || !icon.startsWith("icons/") || !icon.endsWith(".svg"))
+                            throw new TypeError("A leading icon must name a native channel list icon");
+                        if (!channelLeadingIcons.has(icon)) {
+                            if (!JSON.parse(host.memberDecoratorOp("channelLeadingIcon", JSON.stringify({ icon }))))
+                                throw new Error("Native channel leading icon unavailable");
+                            channelLeadingIcons.add(icon);
+                        }
+                    }
+                    if (!item.typingDots) continue;
+                    if ((!channelRow && !dm) || item.icon != null) throw new TypeError("Typing dots replace a channel or DM icon decoration");
+                    const available = dm
+                        ? (dmTypingDotsAvailable ??= JSON.parse(host.memberDecoratorOp("dmTypingDotsAvailable", "{}")))
+                        : (typingDotsAvailable ??= JSON.parse(host.memberDecoratorOp("typingDotsAvailable", "{}")));
+                    if (!available) throw new Error("Native typing dots are unavailable");
+                }
+                return entries;
+            }) ?? [];
+            if (items.some(item => typeof item.onClick === "function")) {
+                callbacks ??= new Map();
+                callbacks.set(identifier, items.slice(0, 8)); // Native MOST_ITEMS per decorator.
+            }
             decorators.push({
                 identifier,
                 items: items.map(item => ({
@@ -167,30 +229,110 @@
                 })),
             });
         }
-        return { ...row, decorators };
+        return { answer: { ...row, decorators }, callbacks };
     };
-    const answerDecorators = payload => host.memberDecoratorOp("answer", JSON.stringify(payload.rows.map(decorate)));
+    const answerDecorators = ({ rows, retired }) => {
+        for (const [slot, id] of retired ?? []) {
+            if (decorationAnswers.get(slot)?.id === id) decorationAnswers.delete(slot);
+        }
+        if (!rows.length) return;
+        const prepared = rows.map(decorate);
+        const accepted = JSON.parse(host.memberDecoratorOp("answer", JSON.stringify(prepared.map(item => item.answer))));
+        prepared.forEach(({ answer, callbacks }, index) => {
+            if (!accepted[index]) return;
+            if (callbacks) decorationAnswers.set(answer.rowSlot, { id: answer.requestId, callbacks });
+            else decorationAnswers.delete(answer.rowSlot);
+        });
+    };
     const clickDecorator = payload => {
         if (payload?.owner !== manifest.name) return;
-        const item = decorationAnswers.get(decorationKey(payload, payload.identifier))?.[payload.index];
-        if (typeof item?.onClick === "function") guard(`member list decorator ${payload.identifier}`, () => item.onClick(payload.detail ?? 1));
+        const answer = decorationAnswers.get(payload.rowSlot);
+        if (!answer || answer.id !== payload.requestId) return;
+        const item = answer.callbacks.get(payload.identifier)?.[payload.index];
+        if (typeof item?.onClick === "function") guard(`member list decorator ${payload.identifier}`, () => item.onClick());
+    };
+    const forgetDecorator = identifier => {
+        for (const [slot, { callbacks }] of decorationAnswers) {
+            callbacks.delete(identifier);
+            if (!callbacks.size) decorationAnswers.delete(slot);
+        }
+    };
+    const decoratorEvent = scope => scope === "channels" ? "equicord:channel-decorators" : "equicord:member-decorators";
+    const decoratorId = (identifier, channel) => {
+        if (!identifier) throw new TypeError("A list decorator needs an identifier");
+        return (channel ? "channel:" : "member:") + identifier;
+    };
+    const setListOrder = (method, list, order) => {
+        const event = `equicord:${list}-section-toggle`;
+        const callbacks = new Map();
+        const menus = new Map();
+        if (order?.sections !== undefined) {
+            const sections = order.sections.map(({ onToggle, onContextMenu, ...section }) => {
+                if (onToggle !== undefined) {
+                    if (typeof onToggle !== "function") throw new TypeError("Expected a list section toggle handler");
+                    callbacks.set(section.id, onToggle);
+                }
+                if (onContextMenu !== undefined) {
+                    if (typeof onContextMenu !== "function") throw new TypeError("Expected a list section context menu handler");
+                    menus.set(section.id, onContextMenu);
+                }
+                return { ...section, collapsible: onToggle !== undefined, contextual: onContextMenu !== undefined };
+            });
+            order = { ...order, sections };
+        }
+        const result = JSON.parse(host.memberDecoratorOp(method, JSON.stringify(order)));
+        if (result.error !== undefined) throw new Error(result.error);
+        offListToggles[event]?.();
+        if (callbacks.size || menus.size) {
+            const account = stores.me()?.id;
+            const current = owner => owner === manifest.name && account === stores.me()?.id;
+            const toggle = callbacks.size && listen("after")(event, ({ owner, id, collapsed }) => {
+                if (current(owner)) callbacks.get(id)?.(collapsed);
+            });
+            const menu = menus.size && listen("after")(`equicord:${list}-section-context`, ({ owner, id, clientX, clientY }) => {
+                if (current(owner) && Number.isFinite(clientX) && Number.isFinite(clientY))
+                    menus.get(id)?.({ clientX, clientY });
+            });
+            const ready = listen("after")("READY", () => {
+                if (account !== stores.me()?.id) release();
+            });
+            const release = () => {
+                if (toggle) toggle();
+                if (menu) menu();
+                ready();
+                if (offListToggles[event] === release) offListToggles[event] = undefined;
+            };
+            offListToggles[event] = release;
+        }
+    };
+    const addListDecorator = (identifier, render, onlyIn) => {
+        if (typeof render !== "function") throw new TypeError("A list decorator needs a render function");
+        const key = decoratorId(identifier, onlyIn === "channels");
+        const res = JSON.parse(host.memberDecoratorOp("add", JSON.stringify({ identifier: key, onlyIn })));
+        if (res.error !== undefined) throw new Error(res.error);
+        if (memberDecorators.has(key)) forgetDecorator(key);
+        memberDecorators.set(key, { render, onlyIn });
+        const event = decoratorEvent(onlyIn);
+        if (!decoratorListeners.has(event)) decoratorListeners.set(event, listen("after")(event, answerDecorators));
+        const click = "equicord:member-decorator-click";
+        if (!decoratorListeners.has(click)) decoratorListeners.set(click, listen("after")(click, clickDecorator));
     };
     const addMemberListDecorator = (identifier, render, onlyIn) => {
-        if (typeof render !== "function") throw new TypeError("addMemberListDecorator expects a render function");
-        const key = String(identifier);
-        memberDecorators.set(key, { render, onlyIn });
-        if (!decoratorsListening) {
-            decoratorsListening = true;
-            listen("after")("equicord:member-decorators", answerDecorators);
-            listen("after")("equicord:member-decorator-click", clickDecorator);
-        }
-        const res = JSON.parse(host.memberDecoratorOp("add", JSON.stringify({ identifier: key, onlyIn })));
-        if (res.error === undefined) return;
-        memberDecorators.delete(key);
-        throw new Error(res.error);
+        if (onlyIn === "channels") throw new TypeError("Use addChannelListDecorator for channel rows");
+        addListDecorator(identifier, render, onlyIn);
     };
-    const removeMemberListDecorator = identifier => {
-        if (memberDecorators.delete(String(identifier))) host.memberDecoratorOp("remove", JSON.stringify({ identifier: String(identifier) }));
+    const addChannelListDecorator = (identifier, render) => addListDecorator(identifier, render, "channels");
+    const removeListDecorator = (identifier, channel) => {
+        const key = decoratorId(identifier, channel);
+        if (!memberDecorators.delete(key)) return;
+        forgetDecorator(key);
+        host.memberDecoratorOp("remove", JSON.stringify({ identifier: key }));
+        for (const [event, unsubscribe] of decoratorListeners) {
+            if (memberDecorators.size && (event === "equicord:member-decorator-click"
+                || [...memberDecorators.values()].some(item => decoratorEvent(item.onlyIn) === event))) continue;
+            unsubscribe();
+            decoratorListeners.delete(event);
+        }
     };
 
     const request = method => options => new Promise((resolve, reject) => {
@@ -205,9 +347,57 @@
         if (pairs.length) path += (path.includes("?") ? "&" : "?") + pairs.join("&");
         const upload = file && { field: file.field, filename: file.filename, contentType: file.contentType, data: file.bytes.toBase64() };
         const id = host.requestId();
+        host.request(id, JSON.stringify({ method, path, body, headers }));
         requests.set(id, { resolve, reject });
-        host.request(id, JSON.stringify({ method, path, body, headers, file: upload }));
     });
+
+    const userSettingRequest = payload => new Promise((resolve, reject) => {
+        const id = host.requestId();
+        host.request(id, JSON.stringify(payload), true);
+        requests.set(id, { resolve, reject });
+    });
+
+    const voiceAudioDeviceRequest = operation => new Promise(resolve => {
+        const id = host.requestId();
+        host.voiceAudioDeviceRequest(id, JSON.stringify(operation));
+        requests.set(id, { resolve, audioDeviceOp: operation.op });
+    });
+
+    const writeUserSetting = (group, name, value, expected) =>
+        userSettingRequest({ group, name, value: value ?? null, expected });
+
+    const _b64Table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const bytesToBase64 = bytes => {
+        let out = "";
+        for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            const n = (b0 << 16) | (b1 << 8) | b2;
+            out += _b64Table[(n >> 18) & 63] + _b64Table[(n >> 12) & 63]
+                + (i + 1 < bytes.length ? _b64Table[(n >> 6) & 63] : "=")
+                + (i + 2 < bytes.length ? _b64Table[n & 63] : "=");
+        }
+        return out;
+    };
+    const base64ToBytes = str => {
+        const clean = String(str).replace(/[^A-Za-z0-9+/=_-]/g, "");
+        const out = [];
+        let buf = 0, bits = 0;
+        for (let i = 0; i < clean.length; i++) {
+            const c = clean[i];
+            if (c === "=") break;
+            const idx = c === "-" ? 62 : c === "_" ? 63 : _b64Table.indexOf(c);
+            if (idx < 0) continue;
+            buf = (buf << 6) | idx;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.push((buf >> bits) & 255);
+            }
+        }
+        return new Uint8Array(out);
+    };
 
     const loopbackHttpHost = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#]|$)/i;
     const isAllowedFetchUrl = url => {
@@ -240,7 +430,6 @@
             }
         }
         const id = host.requestId();
-        requests.set(id, { resolve, reject, url });
         host.fetch(id, JSON.stringify({
             method: String(method).toUpperCase(),
             path: url,
@@ -248,6 +437,7 @@
             body: payloadBody,
             ...(bodyBase64 !== null ? { bodyBase64 } : {}),
         }));
+        requests.set(id, { resolve, reject, url });
     });
 
     const schedule = repeat => (fn, delay, ...args) => {
@@ -650,6 +840,7 @@
 
     const native = {};
     for (const name of host.natives()) {
+        if (name === "finishComposerSubmit") continue;
         native[name] = (...args) => {
             const result = JSON.parse(host.callNative(name, JSON.stringify(args)));
             if ("error" in result) throw new Error(result.error);
@@ -664,6 +855,29 @@
         return parsed === null ? undefined : parsed;
     };
 
+    const userSettingsListeners = new Set();
+    const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
+    let userSettingsLoad = {};
+    const loadUserSettings = () => {
+        if (userSettingsProto()) return Promise.resolve();
+        const account = stores.me()?.id;
+        if (userSettingsLoad.account !== account) userSettingsLoad = { account };
+        const load = userSettingsLoad;
+        if (Date.now() - load.failedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
+        return load.pending ??= new Promise((resolve, reject) => {
+            const id = host.requestId();
+            requests.set(id, { resolve, reject, valueOnly: true });
+            host.userSettingsOp("loadProto", String(id));
+        })
+            .then(loaded => {
+                if (!loaded) return;
+                for (const handler of userSettingsListeners) {
+                    try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
+                }
+            })
+            .catch(error => { load.failedAt = Date.now(); throw error; })
+            .finally(() => { load.pending = undefined; });
+    };
     const stores = Object.freeze({
         me: () => queryStore("me"),
         premiumType: () => queryStore("premiumType"),
@@ -673,10 +887,15 @@
         guild: id => queryStore("guild", String(id)),
         guilds: () => queryStore("guilds") ?? [],
         guildSettings: () => queryStore("guildSettings") ?? [],
+        guildNotificationSettings: guildId => queryStore("guildNotificationSettings", String(guildId)),
+        isChannelMuted: (guildId, channelId) => queryStore("isChannelMuted", String(guildId), String(channelId)),
         channel: id => queryStore("channel", String(id)),
+        dmChannelId: userId => queryStore("dmChannelId", String(userId)),
+        threadMember: id => queryStore("threadMember", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
-        cachedDmSummaries: () => queryStore("cachedDmSummaries") ?? [],
         cachedUnreadMessages: () => queryStore("cachedUnreadMessages") ?? {},
+        cachedDmSummaries: () => queryStore("cachedDmSummaries") ?? [],
+        channelReadState: id => queryStore("channelReadState", String(id)),
         unreadChannels: batch => queryStore("unreadChannels", batch === undefined ? "" : JSON.stringify(batch)) ?? [],
         activeChannelId: () => queryStore("activeChannelId") ?? null,
         windowFocused: () => queryStore("windowFocused") ?? true,
@@ -719,6 +938,81 @@
         profile: (userId, guildId) => queryStore("profile", String(userId), guildId ? String(guildId) : ""),
         profilePronouns: () => queryStore("profilePronouns") ?? {},
     });
+
+    // Discord channel types that carry voice: DM, GUILD_VOICE, GROUP_DM, GUILD_STAGE_VOICE.
+    const VOICE_CHANNEL_TYPES = new Set([1, 2, 3, 13]);
+    const voiceConnection = () => {
+        const me = stores.me()?.id;
+        const state = me === undefined ? undefined : stores.voiceState(String(me));
+        if (state?.channel_id == null) return null;
+        const self = native.selfVoiceState?.();
+        return {
+            channelId: String(state.channel_id),
+            guildId: state.guild_id == null ? null : String(state.guild_id),
+            selfMute: self ? self.mute : Boolean(state.self_mute),
+            selfDeaf: self ? self.deaf : Boolean(state.self_deaf),
+        };
+    };
+    // Go Live keys are guild:<guild>:<channel>:<owner> or call:<channel>:<owner>.
+    const STREAM_ID = /^[\w-]{1,32}$/;
+    const parseStreamKey = key => {
+        if (typeof key !== "string") return null;
+        const [kind, ...ids] = key.split(":");
+        if (ids.length !== (kind === "guild" ? 3 : kind === "call" ? 2 : -1) || !ids.every(id => STREAM_ID.test(id))) return null;
+        const [channelId, ownerId] = ids.slice(-2);
+        return Object.freeze({ streamKey: key, kind, guildId: kind === "guild" ? ids[0] : null, channelId, ownerId });
+    };
+    const streamKey = ({ guildId = null, channelId, ownerId } = {}) => {
+        const key = guildId == null ? `call:${channelId}:${ownerId}` : `guild:${guildId}:${channelId}:${ownerId}`;
+        if (!parseStreamKey(key)) throw new TypeError("Expected channel, owner and optional server IDs");
+        return key;
+    };
+    const activeStreams = () => (queryStore("streams") ?? []).map(stream => Object.freeze(stream));
+    const onStreamChange = handler => {
+        if (typeof handler !== "function") throw new TypeError("expected a function");
+        let known = new Map(activeStreams().map(stream => [stream.streamKey, JSON.stringify(stream)]));
+        const sync = deleted => {
+            const changes = [];
+            const next = new Map();
+            for (const stream of activeStreams()) {
+                const json = JSON.stringify(stream);
+                const before = known.get(stream.streamKey);
+                next.set(stream.streamKey, json);
+                if (before !== json) changes.push({ type: before === undefined ? "create" : "update", streamKey: stream.streamKey, stream });
+            }
+            for (const key of known.keys()) {
+                if (next.has(key)) continue;
+                const ended = deleted?.stream_key === key;
+                changes.push({
+                    type: "delete", streamKey: key, stream: null,
+                    reason: ended && typeof deleted.reason === "string" ? deleted.reason : null,
+                    unavailable: ended && deleted.unavailable === true,
+                });
+            }
+            known = next;
+            for (const change of changes) guard("voice.onStreamChange", () => handler(Object.freeze(change)));
+        };
+        const offs = ["STREAM_CREATE", "STREAM_UPDATE", "VOICE_STATE_UPDATE"].map(event => listen("after")(event, () => sync()));
+        offs.push(listen("after")("STREAM_DELETE", data => sync(data)));
+        return () => offs.forEach(off => off());
+    };
+    // The native side rechecks the ring and the signed in account before the card's own action runs.
+    const incomingCallAction = (action, channelId) => {
+        channelId = String(channelId);
+        if (!/^\d{17,20}$/.test(channelId)) throw new TypeError("Expected a call channel ID");
+        return Boolean(action?.(channelId));
+    };
+    // Gateway op 4 is queued on the live session and fails when there is none.
+    const sendVoiceState = frame => {
+        try {
+            const { error } = JSON.parse(host.sendGateway(4, JSON.stringify(frame)));
+            if (error === undefined) return true;
+            host.log("warn", `equicord.voice: voice state update refused: ${error}`);
+        } catch (error) {
+            host.log("warn", `equicord.voice: voice state update failed: ${error}`);
+        }
+        return false;
+    };
 
     const generateId = () => host.generateId();
 
@@ -845,9 +1139,9 @@
         const bytes = async () => {
             let out;
             for (let offset = 0; !out || offset < out.length;) {
-                const { size, chunk } = await readUpload(id, offset);
+                const { size: currentSize, chunk } = await readUpload(id, offset);
+                if (currentSize !== size || (!chunk.length && offset < size)) throw new Error("The selected file changed or is no longer available.");
                 out ??= new Uint8Array(size);
-                if (!chunk.length) return out.slice(0, offset);
                 out.set(chunk.subarray(0, out.length - offset), offset);
                 offset += chunk.length;
             }
@@ -859,14 +1153,28 @@
         });
         return Object.freeze({ id: option, filename, size, mimeType, isImage: mimeType.startsWith("image/"), isVideo: false, item: Object.freeze({ file, platform: 1 }) });
     };
-    const uploadsOf = (channelId, draftType) => draftType === DraftType.SlashCommand ? [...commandUploads.get(String(channelId))?.values() ?? []] : [];
+    const clearCommandUploads = channelId => {
+        const entry = commandUploads.get(channelId);
+        if (!entry) return;
+        commandUploads.delete(channelId);
+        for (const id of entry.ids) host.releaseUpload(id);
+    };
+    const uploadsOf = (channelId, draftType) => {
+        if (draftType !== DraftType.SlashCommand) return [];
+        const key = String(channelId);
+        const entry = commandUploads.get(key);
+        if (!entry) return [];
+        if (entry.account === stores.me()?.id) return entry.files.slice();
+        clearCommandUploads(key);
+        return [];
+    };
     const uploads = Object.freeze({
         getUpload: (channelId, uploadId, draftType) => uploadsOf(channelId, draftType).find(upload => upload.id === uploadId),
         getUploads: uploadsOf,
         getFirstUpload: (channelId, draftType) => uploadsOf(channelId, draftType)[0] ?? null,
         getUploadCount: (channelId, draftType) => uploadsOf(channelId, draftType).length,
         clearAll: (channelId, draftType) => {
-            if (draftType === DraftType.SlashCommand) commandUploads.delete(String(channelId));
+            if (draftType === DraftType.SlashCommand) clearCommandUploads(String(channelId));
         },
     });
 
@@ -888,6 +1196,7 @@
     };
 
     const runCommand = (command, message, text, native) => {
+        clearCommandUploads(String(message.channelId));
         // `usage` marks a command that reads its own text.
         if (typeof command.usage === "string") {
             return command.execute({
@@ -916,7 +1225,13 @@
                 text = text.slice(name.length).trimStart();
             }
             if (native?.some(({ upload }) => upload)) {
-                commandUploads.set(message.channelId, new Map(native.filter(({ upload }) => upload).map(({ name, upload }) => [name, cloudUpload(name, upload)])));
+                const attached = native.filter(({ upload }) => upload);
+                commandUploads.set(String(message.channelId), {
+                    command,
+                    account: stores.me()?.id,
+                    files: attached.map(({ name, upload }) => cloudUpload(name, upload)),
+                    ids: attached.map(({ upload }) => upload.id),
+                });
             }
             args = native && target === command
                 ? native.map(({ name, value }) => {
@@ -945,7 +1260,11 @@
             return false;
         };
         const native = JSON.parse(host.takeCommandArgs(message.content) ?? "null");
-        const run = () => runCommand(command, message, (match[2] ?? "").trim(), native);
+        const account = native?.some(({ upload }) => upload) ? stores.me()?.id : null;
+        const run = () => {
+            if (registeredCommands.get(command.name) !== command || (account !== null && account !== stores.me()?.id)) return;
+            return runCommand(command, message, (match[2] ?? "").trim(), native);
+        };
         if (command.inputType === ApplicationCommandInputType.BUILT_IN && !command.predicate) {
             setTimeout(async () => {
                 try {
@@ -1001,7 +1320,11 @@
     let commandSends = null;
     const unregisterCommand = name => {
         const key = String(name).toLowerCase();
+        const command = registeredCommands.get(key);
         if (!registeredCommands.delete(key)) return false;
+        for (const [channel, entry] of commandUploads) {
+            if (entry.command === command) clearCommandUploads(channel);
+        }
         host.unregisterCommand(key);
         if (!registeredCommands.size) commandSends();
         return true;
@@ -1282,30 +1605,17 @@
         });
     }
 
-    // Phoenix leaves the user settings proto out of READY, so it is fetched once over REST.
-    const userSettingsListeners = new Set();
-    const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
-    let userSettingsLoad = {};
-    const loadUserSettings = () => {
-        if (userSettingsProto()) return Promise.resolve();
-        const account = stores.me()?.id;
-        if (userSettingsLoad.account !== account) userSettingsLoad = { account };
-        const load = userSettingsLoad;
-        if (Date.now() - load.failedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
-        return load.pending ??= new Promise((resolve, reject) => {
-            const id = host.requestId();
-            requests.set(id, { resolve, reject, valueOnly: true });
-            host.userSettingsOp("loadProto", String(id));
-        })
-            .then(loaded => {
-                if (!loaded) return;
-                for (const handler of userSettingsListeners) {
-                    try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
-                }
-            })
-            .catch(error => { load.failedAt = Date.now(); throw error; })
-            .finally(() => { load.pending = undefined; });
-    };
+    const stageAttachment = (channelId, name, bytes, voice) => new Promise((resolve, reject) => {
+        if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected attachment bytes");
+        const id = host.requestId();
+        requests.set(id, { resolve, reject, file: "save" });
+        try {
+            host.stageAttachment(id, String(channelId), bytes, name, voice === undefined ? undefined : JSON.stringify(voice));
+        } catch (error) {
+            requests.delete(id);
+            reject(error);
+        }
+    });
 
     const equicord = Object.freeze({
         name: manifest.name,
@@ -1333,6 +1643,24 @@
         SurfaceClasses,
         stores,
         commands,
+        keyboard: Object.freeze({
+            available: () => JSON.parse(host.extensionOp("shortcutsAvailable", "{}")) === true,
+            register(options, action) {
+                if (typeof action !== "function") throw new TypeError("Expected a shortcut action");
+                const { id } = options;
+                if (typeof id !== "string" || !id.trim()) throw new TypeError("Expected a shortcut id");
+                const payload = JSON.stringify({ ...options, id, toJSON: undefined });
+                const result = JSON.parse(host.extensionOp("registerShortcut", payload));
+                if (!result?.ok) throw new Error(result?.error ?? "Native shortcuts unavailable");
+                const entry = { action };
+                shortcuts.set(id, entry);
+                return () => {
+                    if (shortcuts.get(id) !== entry) return;
+                    shortcuts.delete(id);
+                    host.extensionOp("unregisterShortcut", JSON.stringify({ id }));
+                };
+            },
+        }),
         gateway: Object.freeze({
             before: listen("before"),
             on: listen("after"),
@@ -1362,16 +1690,186 @@
             }),
         }),
         native: Object.freeze(native),
+        media: Object.freeze({
+            ...(native.canObserveAudioPlayback && {
+                onAudioReady: listen("after").bind(null, "equicord:audio-playback-ready"),
+            }),
+            ...(native.canObserveVideoPlayback && {
+                onVideoReady: listen("after").bind(null, "equicord:video-playback-ready"),
+            }),
+            ...(native.canObserveVoiceMessagePlayback && {
+                onVoiceMessageReady: listen("after").bind(null, "equicord:voice-message-ready"),
+            }),
+        }),
+        voice: Object.freeze({
+            connection: voiceConnection,
+            ...(typeof host.voiceAudioDeviceRequest === "function" && {
+                audioDevices: () => voiceAudioDeviceRequest({ op: "list" }),
+                audioDeviceState: () => voiceAudioDeviceRequest({ op: "state" }),
+                selectAudioDevice: (kind, id) => voiceAudioDeviceRequest({ op: "select", kind, id }),
+                videoDeviceState: () => voiceAudioDeviceRequest({ op: "videoState" }),
+                videoDevices: () => voiceAudioDeviceRequest({ op: "videoList" }),
+                selectVideoDevice: id => voiceAudioDeviceRequest({ op: "selectVideo", id }),
+            }),
+            join(channelId, options = {}) {
+                channelId = String(channelId);
+                if (!/^[\w-]+$/.test(channelId)) throw new TypeError("Expected a voice channel ID");
+                const channel = stores.channel(channelId);
+                if (channel && !VOICE_CHANNEL_TYPES.has(channel.type)) return false;
+                const guildId = channel ? channel.guild_id ?? null : options.guildId;
+                if (guildId === undefined) return false;
+                const current = voiceConnection();
+                if (current?.channelId === channelId) return true;
+                return sendVoiceState({
+                    guild_id: guildId === null ? null : String(guildId),
+                    channel_id: channelId,
+                    self_mute: options.selfMute ?? current?.selfMute ?? Boolean(native.selfVoiceState?.()?.mute),
+                    self_deaf: options.selfDeaf ?? current?.selfDeaf ?? Boolean(native.selfVoiceState?.()?.deaf),
+                    ...(options.selfVideo !== undefined && { self_video: Boolean(options.selfVideo) }),
+                });
+            },
+            leave() {
+                const current = voiceConnection();
+                return current !== null && sendVoiceState({
+                    guild_id: current.guildId, channel_id: null, self_mute: current.selfMute, self_deaf: current.selfDeaf,
+                });
+            },
+            onChange: handler => listen("after")("VOICE_STATE_UPDATE", state => {
+                const me = stores.me()?.id;
+                if (me === undefined || String(state?.user_id) !== String(me)) return;
+                handler(state.channel_id == null ? null : {
+                    channelId: String(state.channel_id),
+                    guildId: state.guild_id == null ? null : String(state.guild_id),
+                    selfMute: Boolean(state.self_mute),
+                    selfDeaf: Boolean(state.self_deaf),
+                });
+            }),
+            streams: activeStreams,
+            stream(key) {
+                if (!parseStreamKey(key)) throw new TypeError("Expected a stream key");
+                const stream = queryStore("stream", key);
+                return stream ? Object.freeze(stream) : null;
+            },
+            streamOf: userId => activeStreams().find(stream => stream.ownerId === String(userId)) ?? null,
+            parseStreamKey,
+            streamKey,
+            onStreamChange,
+            incomingCalls: () => Object.freeze([...(native.incomingCalls?.() ?? [])]),
+            acceptIncomingCall: channelId => incomingCallAction(native.acceptIncomingCall, channelId),
+            dismissIncomingCall: channelId => incomingCallAction(native.dismissIncomingCall, channelId),
+        }),
         composer: Object.freeze({
             getDraft: channelId => native.getDraft?.(String(channelId)) ?? "",
-            getDrafts: () => native.getDrafts?.() ?? [],
             getChannelId: () => native.getComposerChannelId?.(),
-            insertText: (text, channelId) => channelId === undefined
-                ? native.insertText?.(String(text))
-                : native.insertText?.(String(text), String(channelId)),
-            setDraft: text => native.setDraft?.(String(text)),
+            getDrafts: () => native.getDrafts?.() ?? [],
+            getSelection: channelId => native.getComposerSelection?.(String(channelId)) ?? null,
+            setSelection: (channelId, start, end = start) => native.setComposerSelection?.(String(channelId), start, end) ?? false,
+            getReply: channelId => native.getComposerReply?.(String(channelId)) ?? null,
+            getState: channelId => native.getComposerState?.(String(channelId)) ?? null,
+            onChange: listen("after").bind(null, "equicord:composer-change"),
+            onBeforeSubmit(handler) {
+                if (!native.canInterceptComposerSubmit?.()) throw new Error("Native composer submission is unavailable");
+                return listen("before")(submit, handler);
+            },
+            async addAttachment(channelId, filename, bytes, options) {
+                if (typeof filename !== "string") throw new TypeError("Expected an attachment filename");
+                const voice = options?.voice;
+                if (voice !== undefined && (typeof voice !== "object" || voice === null)) throw new TypeError("Expected voice message metadata");
+                return stageAttachment(channelId, filename, bytes, voice && { durationSeconds: voice.durationSeconds, waveform: voice.waveform });
+            },
+            /** Stage Ogg Opus bytes as a voice message. Duration and waveform come from analyzeVoiceMessage unless given. */
+            async addVoiceMessage(channelId, bytes, options = {}) {
+                if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected Ogg Opus bytes");
+                let { durationSeconds, waveform } = options;
+                if (durationSeconds === undefined || waveform === undefined) {
+                    const analyze = equicord.audio?.analyzeVoiceMessage;
+                    if (!analyze) throw new Error("Voice message analysis is unavailable");
+                    const analysis = await analyze(bytes);
+                    durationSeconds ??= analysis.durationSeconds;
+                    waveform ??= analysis.waveform;
+                }
+                return stageAttachment(channelId, options.filename ?? "voice-message.ogg", bytes, { durationSeconds, waveform });
+            },
+            getOwnedAttachments: channelId => native.getComposerAttachments?.(String(channelId))?.filter(file => file.owned) ?? null,
+            async replaceAttachment(channelId, id, filename, bytes, options) {
+                // Only a file this plugin staged can be swapped, never one the user added.
+                const current = native.getComposerAttachments?.(String(channelId))?.find(file => file.id === String(id));
+                if (!current?.owned || !native.removeComposerAttachment?.(String(channelId), String(id))) return false;
+                return equicord.composer.addAttachment(channelId, filename, bytes, options);
+            },
+            clearOwnedAttachments: channelId => equicord.composer.clearAttachments(channelId, file => file.owned === true),
+            getAttachments: channelId => native.getComposerAttachments?.(String(channelId)) ?? null,
+            removeAttachment: (channelId, id) => native.removeComposerAttachment?.(String(channelId), String(id)) ?? false,
+            startVoiceRecording: channelId => native.startVoiceRecording?.(String(channelId)) ?? false,
+            stopVoiceRecording: channelId => native.stopVoiceRecording?.(String(channelId)) ?? false,
+            clearAttachments(channelId, filter) {
+                // Removes each file through the scoped native, so the host's ownership checks apply per file.
+                if (filter !== undefined && typeof filter !== "function") throw new TypeError("Expected an attachment filter");
+                const staged = native.getComposerAttachments?.(String(channelId));
+                if (!Array.isArray(staged)) return 0;
+                let removed = 0;
+                for (const file of staged) {
+                    if (filter && !filter(file)) continue;
+                    if (native.removeComposerAttachment?.(String(channelId), String(file.id))) removed++;
+                }
+                return removed;
+            },
+            beginReply: (channelId, messageId, mention = true) => native.beginMessageReply?.(String(channelId), String(messageId), mention) ?? false,
+            clearReply: (channelId, messageId) => native.clearComposerReply?.(String(channelId), String(messageId)) ?? false,
+            jumpToMessage: (channelId, messageId, sidebarMount) => native.jumpToComposerMessage?.(
+                String(channelId), String(messageId), sidebarMount == null ? null : String(sidebarMount),
+            ) ?? false,
+            jumpToMessageAsync(channelId, messageId, sidebarMount) {
+                if (typeof host.jumpToMessageAsync !== "function") return Promise.resolve(false);
+                return new Promise((resolve) => {
+                    const id = host.requestId();
+                    host.jumpToMessageAsync(id, String(channelId), String(messageId), String(sidebarMount ?? ""));
+                    requests.set(id, { resolve, paneJump: true });
+                });
+            },
+            jumpToReply: (channelId, messageId) => native.jumpToComposerReply?.(String(channelId), String(messageId)) ?? false,
+            setReplyMention: (channelId, messageId, mention) => native.setComposerReplyMention?.(String(channelId), String(messageId), mention) ?? false,
+            focus: channelId => native.focusComposer?.(String(channelId)) ?? false,
+            beginEdit: (channelId, messageId) => native.beginMessageEdit?.(String(channelId), String(messageId)) ?? false,
+            cancelEdit: (channelId, messageId) => native.cancelMessageEdit?.(String(channelId), String(messageId)) ?? false,
+            insertText: (text, channelId) => channelId === undefined ? native.insertText?.(String(text)) : native.insertText?.(String(text), String(channelId)),
+            setDraft: (text, channelId) => channelId === undefined ? native.setDraft?.(String(text)) : native.setDraft?.(String(text), String(channelId)),
         }),
         messages: Object.freeze({
+            async searchChannel(channelId, { guildId, query, offset = 0, limit = 25 } = {}) {
+                const isId = value => typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value)
+                    && BigInt(value) <= 18446744073709551615n;
+                if (!isId(channelId) || (guildId != null && !isId(guildId))) {
+                    throw new TypeError("Invalid message search channel or guild ID.");
+                }
+                if (!Number.isInteger(offset) || offset < 0 || offset > 5000
+                    || !Number.isInteger(limit) || limit < 1 || limit > 25) {
+                    throw new RangeError("Invalid message search page.");
+                }
+                const url = guildId ? `/guilds/${guildId}/messages/search` : `/channels/${channelId}/messages/search`;
+                const { status, body } = await request("GET")({
+                    url, query: { ...query, channel_id: guildId ? channelId : undefined, offset, limit }
+                });
+                if (status === 202) return { status: "indexing" };
+                if (!Array.isArray(body?.messages) || !body.messages.every(Array.isArray)) {
+                    throw new Error("Invalid message search response.");
+                }
+                const hits = new Map();
+                for (const group of body.messages) {
+                    for (const message of group) {
+                        if (message?.channel_id === channelId
+                            && (message.hit === true || (group.length === 1 && message.hit === undefined))
+                            && isId(message.id) && !hits.has(message.id)) {
+                            hits.set(message.id, message);
+                        }
+                    }
+                }
+                const total = body.total_results;
+                return {
+                    status: "ready", hits: [...hits.values()],
+                    total: Number.isSafeInteger(total) && total >= 0 ? total : hits.size
+                };
+            },
             onBeforeSend: handler => listen("before")("equicord:send", message => {
                 const { channelId, content } = message;
                 messageEmojis(message);
@@ -1387,6 +1885,11 @@
                 const result = handler(message.channelId, message.messageId, message);
                 return result instanceof Promise ? result.then(res => res?.cancel ? false : message) : result?.cancel ? false : message;
             }),
+            onReplyPreviewHover: listen("after").bind(null, "equicord:reply-preview-hover"),
+            onForwardPreviewHover: listen("after").bind(null, "equicord:forward-preview-hover"),
+            onInlineLinkHover: listen("after").bind(null, "equicord:inline-link-hover"),
+            onSelection: listen("after").bind(null, "equicord:message-selection"),
+            onSpoilerReveal: listen("after").bind(null, "equicord:spoiler-reveal"),
             onClick: handler => listen("before")("equicord:message-click", payload => {
                 const { channelId, messageId, event } = payload;
                 const message = { id: messageId, channel_id: channelId, ...stores.message(channelId, messageId) };
@@ -1414,12 +1917,42 @@
             decode: bytes => imageJob("decode", [bytes]),
             decodeVideo: (bytes, width, height) => imageJob("video", [bytes], width, height),
             thumbnail: (bytes, maxSide) => imageJob("thumbnail", [bytes], maxSide),
-            async text(width, text, { font = "sans-serif", fontData, italic = false, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
+            async toGif(bytes, width, height) {
+                if (!(bytes instanceof Uint8Array) || !bytes.byteLength)
+                    throw new TypeError("Expected encoded image bytes.");
+                if (![width, height].every(side => Number.isInteger(side) && side >= 1 && side <= 4096))
+                    throw new RangeError("Image dimensions must be between 1 and 4096 pixels.");
+                return imageJob("toGif", [bytes], width, height);
+            },
+            async text(width, text, { font = "sans-serif", size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
                 if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
-                return (await imageJob("text", [{ text, font, fontData, italic, size, padding, color, background }], width))[0];
+                if (typeof font !== "string") {
+                    if (!Array.isArray(font)) font = [font];
+                    if (!font.length || font.length > 2) throw new RangeError("Expected one or two fonts.");
+                    let remaining = 4 << 20;
+                    for (const file of font) {
+                        if (!(file instanceof Uint8Array) || !file.length || file.length > remaining)
+                            throw new RangeError("Invalid font data or size.");
+                        remaining -= file.length;
+                    }
+                }
+                return (await imageJob("text", [{ text, font, size, padding, color, background }], width))[0];
             },
             async canvas(width, height, layers = []) {
+                if (layers.some(layer => layer.rotate !== undefined && !Number.isFinite(layer.rotate)))
+                    throw new TypeError("Expected a finite rotation in degrees.");
                 return (await imageJob("canvas", layers, width, height))[0];
+            },
+            async paint(width, height, strokes) {
+                if (!Array.isArray(strokes) || strokes.length > 120) throw new RangeError("Expected up to 120 strokes.");
+                let remaining = 8192;
+                for (const stroke of strokes) {
+                    const points = stroke?.points;
+                    if (!Array.isArray(points) || !points.length || points.length > 2048 || points.length > remaining)
+                        throw new RangeError("Invalid stroke point count.");
+                    remaining -= points.length;
+                }
+                return (await imageJob("paint", strokes, width, height))[0];
             },
             exportIcon: (path, color, format) => imageJob("icon", [path, color >>> 0, format]),
             encodePng: image => imageJob("png", [image]),
@@ -1447,13 +1980,7 @@
                     host.saveFile(id, String(defaultName), String(content));
                 });
             },
-            attachImage(channelId, bytes, name = "") {
-                return new Promise((resolve, reject) => {
-                    const id = host.requestId();
-                    requests.set(id, { resolve, reject, file: "save" });
-                    host.attachImage(id, String(channelId), bytes, String(name));
-                });
-            },
+            attachImage: (channelId, bytes) => stageAttachment(channelId, null, bytes),
             saveBytes(defaultName, bytes, options = {}) {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
@@ -1611,17 +2138,31 @@
                     notificationsListening = true;
                     listen("after")("equicord:notification-click", event => {
                         const click = notificationCallbacks.get(event?.id)?.onClick;
+                        if (event?.desktop) notificationCallbacks.delete(event.id);
                         if (click) guard("notification", () => click());
                     });
                     listen("after")("equicord:notification-close", event => {
                         const callbacks = notificationCallbacks.get(event?.id);
                         notificationCallbacks.delete(event?.id);
+                        if (event?.desktop) return;
                         if (event?.contextMenu && callbacks?.onContextMenu) guard("notification", () => callbacks.onContextMenu());
                         if (callbacks?.onClose) guard("notification", () => callbacks.onClose());
                     });
                 }
                 notificationCallbacks.set(id, { onClick, onClose, onContextMenu });
-                if (notificationCallbacks.size > 64) notificationCallbacks.delete(notificationCallbacks.keys().next().value);
+                // The queue preserves the displayed card and evicts the first waiting one.
+                // Toasts and desktop actions have their own lifetimes. Let queued close
+                // events run before reconciling any remaining callbacks with the host.
+                if (notificationCallbacks.size > nextNotificationSweep) {
+                    nextNotificationSweep = Infinity;
+                    setTimeout(() => {
+                        const active = new Set(JSON.parse(host.notificationOp("active", "{}")));
+                        for (const key of notificationCallbacks.keys()) {
+                            if (!active.has(key)) notificationCallbacks.delete(key);
+                        }
+                        nextNotificationSweep = notificationCallbacks.size + 64;
+                    }, 0);
+                }
             },
             openLog() {
                 host.notificationOp("openLog", "{}");
@@ -1648,9 +2189,35 @@
                 return JSON.parse(host.badgeOp("list", "{}"));
             },
         }),
+        dmList: Object.freeze({
+            setDmListOrder(order) {
+                setListOrder("setDmListOrder", "dm", order);
+            },
+            clearDmListOrder() {
+                host.memberDecoratorOp("clearDmListOrder", "{}");
+                offListToggles["equicord:dm-section-toggle"]?.();
+            },
+        }),
+        channelListDecorators: Object.freeze({
+            setChannelListOrder(order) {
+                setListOrder("setChannelListOrder", "channel", order);
+            },
+            clearChannelListOrder() {
+                host.memberDecoratorOp("clearChannelListOrder", "{}");
+                offListToggles["equicord:channel-section-toggle"]?.();
+            },
+            addChannelListDecorator,
+            removeChannelListDecorator: identifier => removeListDecorator(identifier, true),
+            refresh(channelId) {
+                host.memberDecoratorOp("refreshChannel", JSON.stringify({ channelId }));
+            },
+        }),
         memberListDecorators: Object.freeze({
             addMemberListDecorator,
-            removeMemberListDecorator,
+            removeMemberListDecorator: identifier => removeListDecorator(identifier, false),
+            refreshDm(channelId) {
+                host.memberDecoratorOp("refreshDm", JSON.stringify({ channelId }));
+            },
             refresh(userId) {
                 host.memberDecoratorOp("refresh", JSON.stringify({ userId }));
             },
@@ -1663,13 +2230,9 @@
                     const ch = stores.channel(ev.channelId);
                     if (ch && ch.guild_id) ev.guildId = ch.guild_id;
                 }
-                if (ev.channelId && ev.messageId && (!ev.userId || !ev.attachmentId)) {
+                if (ev.channelId && ev.messageId && !ev.userId) {
                     const msg = stores.message(ev.channelId, ev.messageId);
-                    if (!ev.userId && msg?.author?.id) ev.userId = msg.author.id;
-                    if (!ev.attachmentId && msg?.attachments?.length === 1 &&
-                        ["image-context", "attachment-context", "attachment-link-context"].includes(ev.navId ?? ev.target)) {
-                        ev.attachmentId = msg.attachments[0].id;
-                    }
+                    if (msg?.author?.id) ev.userId = msg.author.id;
                 }
                 return ev;
             };
@@ -1677,7 +2240,11 @@
                 const list = typeof items === "function" ? guard("ui-menu", items) : items;
                 return Array.isArray(list) ? list.filter(item => item && item.id != null) : [];
             };
-            const sendMenu = (slot, target, id, items) => {
+            const sendMenu = (slot, target, id, source, session = host.generateId()) => {
+                const key = `${slot}\0${target}\0${id}`;
+                const registration = extensionHandlers.get(key);
+                const previous = buttonMenus.get(key);
+                const items = menuItems(source);
                 const encodeItem = (item, root) => ({
                     id: String(item.id),
                     label: String(item.label ?? item.id),
@@ -1691,45 +2258,65 @@
                     ...(item.disabled ? { disabled: true } : {}),
                     ...(item.dontCloseOnAction || slot === "window_menu" && typeof item.popout === "function" ? { dontCloseOnAction: true } : {}),
                 });
-                const menu = menuItems(items).map(item => encodeItem(item, true));
-                return Boolean(JSON.parse(host.extensionOp("update", JSON.stringify({
+                const menu = items.map(item => encodeItem(item, true));
+                // A menu provider may replace its own button or open a different menu.
+                if (registration !== extensionHandlers.get(key) || previous !== buttonMenus.get(key)) return false;
+                const ok = Boolean(JSON.parse(host.extensionOp("update", JSON.stringify({
                     slot,
                     target,
                     id,
-                    patch: { menu: menu.length ? menu : null },
+                    patch: { menu: menu.length ? menu : null, menuSession: menu.length ? session : null },
                 }))).ok);
+                if (ok && menu.length) buttonMenus.set(key, { source, items, session });
+                else buttonMenus.delete(key);
+                return ok;
             };
             const clickMenu = payload => {
                 if (!payload || payload.owner !== manifest.name) return;
                 const target = String(payload.target ?? "");
-                const items = buttonMenus.get(`${payload.slot}\0${target}\0${payload.id}`);
-                if (!items) return;
-                const rows = menuItems(items);
+                const key = `${payload.slot}\0${target}\0${payload.id}`;
+                const menu = buttonMenus.get(key);
+                const { menuSession, ...click } = payload;
+                if (!menu || menuSession != null && menuSession !== menu.session) return;
+                if (payload.open === false) buttonMenus.delete(key);
+                if (payload.item == null) return;
+                const rows = menu.items;
                 const parent = payload.parent == null ? null : rows.find(item => String(item.id) === payload.parent);
                 const item = (payload.parent == null ? rows : menuItems(parent?.children)).find(item => String(item.id) === payload.item);
-                if (item?.disabled || parent?.disabled) return;
+                if (!item || item.disabled || parent?.disabled) return;
                 if (payload.slot === "window_menu" && typeof item?.popout === "function") {
                     const request = activePopout = {};
                     windowMenus.update(payload.id, { popoutItem: item.id, popout: null });
                     return guard(`ui-popout:${payload.id}`, async () => {
                         const popout = await item.popout();
-                        if (activePopout === request) windowMenus.update(payload.id, { popout });
+                        if (activePopout === request && menu === buttonMenus.get(key)) windowMenus.update(payload.id, { popout });
                     });
                 }
-                if (typeof item?.action === "function") guard(`ui-menu:${payload.slot}:${payload.id}`, () => item.action(enrichClick(payload)));
-                if (payload.open && typeof items === "function") sendMenu(payload.slot, target, payload.id, items);
+                if (typeof item.action === "function") guard(`ui-menu:${payload.slot}:${payload.id}`, () => item.action(enrichClick(click)));
+                if (payload.open && typeof menu.source === "function" && menu === buttonMenus.get(key)) {
+                    sendMenu(payload.slot, target, payload.id, menu.source, menu.session);
+                }
             };
             const clearExtensionHandler = key => {
-                const unsubscribe = extensionHandlers.get(key);
-                if (!unsubscribe) return;
-                unsubscribe();
+                buttonMenus.delete(key);
+                const handlers = extensionHandlers.get(key);
+                if (!handlers) return;
                 extensionHandlers.delete(key);
+                for (const unsubscribe of handlers) unsubscribe();
             };
             const makeSlot = slot => Object.freeze({
                 add(id, meta = {}, target = "") {
                     const itemId = String(id);
                     const tgt = String(target ?? "");
                     const key = `${slot}\0${tgt}\0${itemId}`;
+                    if (slot === "chat_button" && meta?.nativeAction === "record-voice-message") {
+                        if (!native.canRecordVoiceMessage?.()) throw new Error("Native voice recording is unavailable");
+                        if (meta.chat === "edit") throw new TypeError("Recording requires a chat composer");
+                        const { nativeAction, chat, disabled, priority } = meta;
+                        meta = { nativeAction, chat, disabled, priority };
+                    }
+                    const railBadge = slot === "server_list" && (meta?.position === "guild" || meta?.position === "folder");
+                    if (railBadge && typeof meta.onClick === "function") meta = { ...meta, clickable: true };
                     if (typeof meta?.onAuxClick === "function") meta = { ...meta, auxClick: true };
                     if (typeof meta?.onMouseDown === "function") meta = { ...meta, mouseDown: true };
                     if (typeof meta?.onMouseEnter === "function" || typeof meta?.onMouseLeave === "function") meta = { ...meta, hover: true };
@@ -1747,6 +2334,9 @@
                         unsubs.push(listen("after")("equicord:extension-click", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            // The active channel and guild on a global rail button are contextual.
+                            // Only a badge carries its rendered target.
+                            if (slot === "server_list" && (railBadge || payload.target != null) && payload.target !== tgt) return;
                             const eventTarget = payload.target || payload.messageId || payload.userId || payload.channelId || payload.guildId;
                             if (tgt && eventTarget && String(eventTarget) !== String(tgt)) return;
                             guard(`ui:${slot}:${itemId}`, () => handler(enrichClick(payload)));
@@ -1789,17 +2379,19 @@
                         unsubs.push(listen("after")("equicord:extension-action", payload => {
                             if (!payload) return;
                             if (payload.slot !== slot || payload.owner !== manifest.name || payload.id !== itemId) return;
+                            if (slot === "expression_picker" || slot === "gif_picker") {
+                                if (payload.target != null && payload.target !== tgt) return;
+                                if (tgt && payload.channelId !== tgt) return;
+                            }
                             const eventTarget = payload.target || payload.messageId || payload.userId || payload.channelId || payload.guildId;
                             if (tgt && eventTarget && String(eventTarget) !== String(tgt)) return;
                             guard(`ui-act:${slot}:${itemId}`, () => handler(enrichClick(payload)));
                         }));
                     }
-                    if (unsubs.length > 0) {
-                        extensionHandlers.set(key, () => {
-                            for (const fn of unsubs) fn();
-                        });
-                    }
+                    // Even an empty listener list identifies a distinct registration.
+                    extensionHandlers.set(key, unsubs);
                     return () => {
+                        if (extensionHandlers.get(key) !== unsubs) return;
                         clearExtensionHandler(key);
                         host.extensionOp("unregister", JSON.stringify({ slot, target: tgt, id: itemId }));
                     };
@@ -1833,7 +2425,6 @@
                 openMenu(id, items, target = "") {
                     const itemId = String(id);
                     const tgt = String(target ?? "");
-                    buttonMenus.set(`${slot}\0${tgt}\0${itemId}`, items);
                     if (!menusListening) {
                         menusListening = true;
                         listen("after")("equicord:extension-menu", clickMenu);
@@ -1873,7 +2464,7 @@
                         channel: stores.channel(channelId),
                     };
                     const send = (value, pending = false) => {
-                        const serialized = guard(`messageAccessory:${id}`, () => JSON.stringify(toUiNode(value)));
+                        const serialized = guard(`messageAccessory:${id}`, () => JSON.stringify(toUiNode(value, headerAccessories.has(id))));
                         host.extensionOp("messageAccessoryResult", JSON.stringify({
                             channelId, messageId, request, id, pending,
                             node: serialized ? JSON.parse(serialized) : null,
@@ -1891,6 +2482,7 @@
             }
             function forgetAccessoryFactory(id) {
                 if (!accessoryFactories.delete(id)) return;
+                headerAccessories.delete(id);
                 clearExtensionHandler(`message_accessory\0\0${id}`);
                 if (!accessoryFactories.size) {
                     stopRenderingAccessories?.();
@@ -1915,6 +2507,8 @@
                     const splicePosition = Number.isNaN(position) || position === -Infinity ? 0 : position;
                     accessorySlot.add(key, { messageAccessoryFactory: true, position: splicePosition, onAction });
                     accessoryFactories.set(key, render);
+                    if (position === "header") headerAccessories.add(key);
+                    else headerAccessories.delete(key);
                     if (!stopRenderingAccessories) {
                         const stopRender = listen("after")("equicord:render-message-accessories", renderAccessories);
                         const stopRetired = listen("after")("equicord:message-accessory-retired", retireAccessoryFactory);
@@ -1930,6 +2524,19 @@
                     forgetAccessoryFactory(key);
                 },
             });
+            const codeBlockSlot = makeSlot("code_block_tokens");
+            const inlineTextSlot = makeSlot("inline_text_style");
+            const tableSlot = makeSlot("markdown_table");
+            const bodySlot = makeSlot("markdown_body");
+            const syntaxSlot = makeSlot("markdown_syntax");
+            const linkSlot = makeSlot("message_link_tooltip");
+            const shortcutSlot = makeSlot("spoiler_shortcut");
+            const mentionSlot = makeSlot("user_mention");
+            const addAvatarTo = slot => ({ id, userId, avatar, guildId, defaultIndex }) => {
+                if (typeof id !== "string" || !id.trim() || typeof userId !== "string") throw new TypeError("A mention avatar needs an id and userId");
+                return slot.add(id.trim(), { avatar, guildId, defaultIndex }, userId);
+            };
+            const roleIconSlot = makeSlot("role_mention_icons");
             const decorationSlot = makeSlot("message_decoration");
             function renderDecorations({ channelId, messageId, request, factories, compact }) {
                 let props;
@@ -2200,7 +2807,24 @@
                     return Boolean(JSON.parse(host.extensionOp("removeProfileSection", JSON.stringify({ id, isCollection: true }))).ok);
                 },
             });
-            const bindContextMenu = (key, target, itemId, parentHandler, childHandlers) => {
+            // A click can reach the worker after a second opening installed
+            // handlers for the same action ID. Compare the native IDs before
+            // enriching either side with metadata that may have since arrived.
+            const listMenuTarget = ({ navId, channelId, guildId, userId, folderId }) => {
+                switch (navId) {
+                    case "channel-context":
+                    case "channel-category-context":
+                    case "gdm-context":
+                    case "thread-context":
+                    case "user-context":
+                    case "guild-context":
+                    case "guild-header-popout":
+                    case "folder-context":
+                        return click => click.channelId === channelId && click.guildId === guildId
+                            && click.userId === userId && click.folderId === folderId;
+                }
+            };
+            const bindContextMenu = (key, target, itemId, parentHandler, childHandlers, matchesTarget) => {
                 const prev = contextMenuHandlers.get(key);
                 if (prev?.unsub) prev.unsub();
                 let unsub = null;
@@ -2208,6 +2832,7 @@
                     unsub = listen("after")("equicord:context-menu-click", payload => {
                         if (!payload || payload.owner !== manifest.name) return;
                         if (target && payload.target && payload.target !== target) return;
+                        if (matchesTarget && !matchesTarget(payload)) return;
                         if (payload.id === itemId && parentHandler) {
                             guard(`contextMenu:${itemId}`, () => parentHandler(enrichClick(payload)));
                             return;
@@ -2246,9 +2871,12 @@
                     folderId: data.folderId,
                     folderColor: data.folderColor,
                     activityId: data.activityId,
+                    gameId: data.gameId,
                     applicationId: data.applicationId,
                     roleId: data.roleId,
                     emojiId: data.emojiId,
+                    emojiName: data.emojiName,
+                    emojiAnimated: data.emojiAnimated,
                     soundId: data.soundId,
                     stickerId: data.stickerId,
                     attachmentId: data.attachmentId,
@@ -2273,7 +2901,7 @@
                     const parentHandler = typeof patch.onClick === "function" ? patch.onClick : entry.parentHandler;
                     if (parentHandler && patch.children?.length) answer.submenuClick = true;
                     answers[row.id] = answer;
-                    bindContextMenu(key, row.target, row.id, parentHandler, childHandlers);
+                    bindContextMenu(key, row.target, row.id, parentHandler, childHandlers, listMenuTarget(data));
                 }
                 return data;
             };
@@ -2290,12 +2918,16 @@
                     folderId: data.folderId,
                     folderColor: data.folderColor,
                     activityId: data.activityId,
+                    gameId: data.gameId,
                     applicationId: data.applicationId,
                     roleId: data.roleId,
                     emojiId: data.emojiId,
+                    emojiName: data.emojiName,
+                    emojiAnimated: data.emojiAnimated,
                     soundId: data.soundId,
                     stickerId: data.stickerId,
                     attachmentId: data.attachmentId,
+                    folderId: data.folderId,
                     channelId: data.channelId,
                     guildId: data.guildId,
                     userId: data.userId,
@@ -2316,7 +2948,10 @@
                     if (Array.isArray(child.children)) row.children = menuChildren(child.children, rowHandlers);
                     return row;
                 }));
-                patchRowHandlers.set(data.navId, rowHandlers);
+                const { channelId, userId } = data;
+                const member = data.navId === "user-context" && !data.guildId && userId && channelId
+                    ? { channelId, userId } : null;
+                patchRowHandlers.set(data.navId, { rowHandlers, member, matchesTarget: listMenuTarget(data) });
                 return data;
             };
             const listenForPatches = () => {
@@ -2325,8 +2960,21 @@
                 listen("before")("equicord:context-menu-patch", patchContextMenu);
                 listen("after")("equicord:context-menu-click", payload => {
                     if (payload?.owner !== manifest.name) return;
-                    const run = patchRowHandlers.get(payload.target)?.get(payload.id);
-                    if (run) guard(`contextMenu:${payload.id}`, () => run(enrichClick(payload)));
+                    const opening = patchRowHandlers.get(payload.target);
+                    const run = opening?.rowHandlers.get(payload.id);
+                    if (!run) return;
+                    // A group member's user action can report only their direct
+                    // channel. Verify the unique peer and current membership
+                    // before binding the click to the group that opened it.
+                    const member = opening.member;
+                    if (member && !payload.userId && payload.channelId && !payload.guildId
+                        && stores.dmChannelId(member.userId) === payload.channelId) {
+                        const group = stores.channel(member.channelId);
+                        if (group?.type === 3 && Array.isArray(group.recipient_ids) && group.recipient_ids.includes(member.userId))
+                            payload = { ...payload, ...member };
+                    }
+                    if (opening.matchesTarget && !opening.matchesTarget(payload)) return;
+                    guard(`contextMenu:${payload.id}`, () => run(enrichClick(payload)));
                 });
             };
             const findGroupChildrenByChildId = (id, children, matchSubstring = false) => {
@@ -2478,6 +3126,116 @@
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
+                codeBlocks: Object.freeze({
+                    addTokens({ id, messageId, channelId, code, language, tokens }) {
+                        if (typeof id !== "string" || !id.trim() || typeof messageId !== "string") throw new TypeError("Expected a code block id and source message");
+                        return codeBlockSlot.add(id.trim(), { channelId, code, language, tokens }, messageId);
+                    },
+                }),
+                inlineText: Object.freeze({
+                    addEmoji({ id, open, close, name, emojiId, animated = false }) {
+                        if (typeof id !== "string" || !id.trim()) throw new TypeError("Expected an inline emoji rule id");
+                        return syntaxSlot.add(id.trim(), { open, close, emoji: { name, id: emojiId, animated } });
+                    },
+                    addStyle({ id, messageId, channelId, text, color, background }) {
+                        if (typeof id !== "string" || !id.trim() || typeof messageId !== "string") throw new TypeError("Expected a style id and source message");
+                        return inlineTextSlot.add(id.trim(), { channelId, text, color, background }, messageId);
+                    },
+                }),
+                markdown: Object.freeze({
+                    addTable({ id, messageId, channelId, source, startLines }) {
+                        if (typeof id !== "string" || !id.trim() || typeof messageId !== "string") throw new TypeError("Expected a table id and source message");
+                        return tableSlot.add(id.trim(), { channelId, source, startLines }, messageId);
+                    },
+                    addBody({ id, messageId, channelId, source }) {
+                        if (typeof id !== "string" || !id.trim() || typeof messageId !== "string") throw new TypeError("Expected a body id and source message");
+                        return bodySlot.add(id.trim(), { channelId, source }, messageId);
+                    },
+                    addSyntax({ id, open, close, style }) {
+                        if (typeof id !== "string" || !id.trim()) throw new TypeError("Expected a syntax id");
+                        return syntaxSlot.add(id.trim(), { open, close, style });
+                    },
+                }),
+                messageLinks: Object.freeze({
+                    addTooltip({ id, messageId, channelId, targetChannelId, targetMessageId, tooltip, reply }) {
+                        if (typeof id !== "string" || !id.trim() || typeof messageId !== "string") throw new TypeError("Expected a tooltip id and source message");
+                        return linkSlot.add(id.trim(), { channelId, targetChannelId, targetMessageId, tooltip, reply }, messageId);
+                    },
+                }),
+                spoilers: Object.freeze({
+                    addRevealShortcut({ id, scope = "message", ctrlKey = false, shiftKey = false, altKey = false }) {
+                        if (typeof id !== "string" || !id.trim()) throw new TypeError("Expected a shortcut id");
+                        return shortcutSlot.add(id.trim(), { scope, ctrlKey, shiftKey, altKey });
+                    },
+                }),
+                roleMentions: Object.freeze({
+                    showIcons(id) {
+                        if (typeof id !== "string" || !id.trim()) throw new TypeError("Role mention icons need an id");
+                        return roleIconSlot.add(id.trim());
+                    },
+                }),
+                userMentions: Object.freeze({
+                    addAvatar: addAvatarTo(makeSlot("user_mention_avatar")),
+                    addInputAvatar: addAvatarTo(makeSlot("input_mention_avatar")),
+                    add({ id, userId, color, guildId }) {
+                        if (typeof id !== "string" || !id.trim() || typeof userId !== "string") throw new TypeError("A mention style needs an id and userId");
+                        return mentionSlot.add(id.trim(), { color, guildId }, userId);
+                    },
+                }),
+                profileDraft: (() => {
+                    const slot = makeSlot("profile_draft");
+                    const register = (id, { label, priority, onClick }, field) => {
+                        if (typeof id !== "string" || !id.trim() || typeof label !== "string" || !label.trim() || typeof onClick !== "function") {
+                            throw new TypeError("A profile draft action needs an ID, label and click handler");
+                        }
+                        id = id.trim();
+                        const entry = { instance: host.generateId(), onClick, field };
+                        const remove = slot.add(id, { label: label.trim(), priority, instance: entry.instance, field });
+                        profileDraftActions.set(id, entry);
+                        return () => {
+                            if (profileDraftActions.get(id) !== entry) return;
+                            profileDraftActions.delete(id);
+                            remove();
+                        };
+                    };
+                    return Object.freeze({
+                        add: (id, action) => register(id, action),
+                        addStage(id, action) {
+                            const field = action.field;
+                            if (field !== "displayName" && field !== "pronouns" && field !== "bio") {
+                                throw new TypeError("Expected a displayName, pronouns or bio field");
+                            }
+                            return register(id, action, field);
+                        },
+                    });
+                })(),
+                profileTheme: (() => {
+                    const slot = makeSlot("profile_theme");
+                    const registrations = new Map();
+                    return Object.freeze({
+                        add(id, { label, priority, onClick }) {
+                            if (typeof id !== "string" || !id.trim() || typeof label !== "string" || !label.trim() || typeof onClick !== "function") {
+                                throw new TypeError("A profile theme action needs an ID, label and click handler");
+                            }
+                            id = id.trim();
+                            const instance = host.generateId();
+                            const remove = slot.add(id, {
+                                label: label.trim(), priority, instance,
+                                onClick(event) {
+                                    if (event.instance !== instance || !Array.isArray(event.themeColors) || event.themeColors.length !== 2
+                                        || !event.themeColors.every(color => Number.isInteger(color) && color >= 0 && color <= 0xffffff)) return;
+                                    onClick({ themeColors: Object.freeze(event.themeColors.slice()) });
+                                },
+                            });
+                            registrations.set(id, instance);
+                            return () => {
+                                if (registrations.get(id) !== instance) return;
+                                registrations.delete(id);
+                                remove();
+                            };
+                        },
+                    });
+                })(),
                 userArea: makeSlot("user_area"),
                 overlay: {
                     viewport: () => JSON.parse(host.overlay("")),
@@ -2631,7 +3389,7 @@
                                     return Boolean(upd.ok);
                                 },
                                 close() {
-                                    cleanup();
+                                    // Phoenix confirms the close asynchronously. A refused request leaves the modal active.
                                     const cl = JSON.parse(host.modalOp("closeCustom", JSON.stringify({ id })));
                                     return Boolean(cl.ok);
                                 },
@@ -2753,18 +3511,25 @@
                 if (res.error !== undefined) throw new Error(res.error);
             },
             register(id, css) {
-                const res = JSON.parse(host.styleOp("register", JSON.stringify({ id: String(id), css: String(css ?? "") })));
+                id = String(id).trim();
+                const res = JSON.parse(host.styleOp("register", JSON.stringify({ id, css: String(css ?? "") })));
                 if (res.error !== undefined) throw new Error(res.error);
-                return () => {
-                    host.styleOp("unregister", JSON.stringify({ id: String(id) }));
+                const dispose = () => {
+                    if (styleDisposers.get(id) !== dispose) return;
+                    styleDisposers.delete(id);
+                    host.styleOp("unregister", JSON.stringify({ id }));
                 };
+                if (res.ok) styleDisposers.set(id, dispose);
+                return dispose;
             },
             setEnabled(id, enabled) {
-                const res = JSON.parse(host.styleOp("setEnabled", JSON.stringify({ id: String(id), enabled: Boolean(enabled) })));
+                const res = JSON.parse(host.styleOp("setEnabled", JSON.stringify({ id: String(id).trim(), enabled: Boolean(enabled) })));
                 return Boolean(res.ok);
             },
             unregister(id) {
-                const res = JSON.parse(host.styleOp("unregister", JSON.stringify({ id: String(id) })));
+                id = String(id).trim();
+                styleDisposers.delete(id);
+                const res = JSON.parse(host.styleOp("unregister", JSON.stringify({ id })));
                 return Boolean(res.ok);
             },
             list() {
@@ -2785,6 +3550,9 @@
             nativeLabels(request) {
                 return JSON.parse(host.userSettingsOp("nativeLabels", JSON.stringify(request))) ?? {};
             },
+            getGuildFolders() {
+                return JSON.parse(host.userSettingsOp("getGuildFolders", "{}")).value;
+            },
             getProto() {
                 return JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
             },
@@ -2799,9 +3567,6 @@
             getSetting(group, name) {
                 if (!userSettingsProto()) void loadUserSettings().catch(() => { });
                 return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
-            },
-            updateSetting(group, name, value) {
-                return equicord.userSettings.updateGroup(group, { [name]: value });
             },
             async updateGroup(group, fields) {
                 const account = stores.me()?.id;
@@ -2826,6 +3591,143 @@
                     throw e;
                 }
             },
+            async updateSetting(group, name, value) {
+                if (!userSettingsProto()) await loadUserSettings();
+                group = String(group);
+                name = String(name);
+                if (typeof value !== "function") {
+                    await writeUserSetting(group, name, value);
+                    return;
+                }
+                const snapshot = JSON.parse(host.userSettingsOp("getSettingForUpdate", JSON.stringify({ group, name })));
+                if (snapshot?.error !== undefined) throw new Error(snapshot.error);
+                await writeUserSetting(group, name, value(snapshot?.value ?? undefined), snapshot?.expected);
+            },
+            // Each folder action reads the current rail and replaces its rows in one proto settings write.
+            folders: (() => {
+                const fail = message => { throw new Error(message); };
+                const unsigned = (value, what) => {
+                    const text = String(value);
+                    if (!/^[1-9][0-9]{0,19}$/.test(text) || BigInt(text) > 18446744073709551615n) fail(`Invalid ${what}`);
+                    return text;
+                };
+                const folderKey = value => {
+                    const text = String(value);
+                    if (!/^-?[1-9][0-9]{0,18}$/.test(text)) fail("Invalid folder id");
+                    return text;
+                };
+                const title = value => {
+                    if (typeof value !== "string") fail("Expected a folder name");
+                    const name = value.trim();
+                    if ([...name].length > 32) fail("A folder name is at most 32 characters");
+                    return name;
+                };
+                const colour = value => {
+                    if (value === null || value === undefined) return undefined;
+                    if (!Number.isInteger(value) || value < 0 || value > 0xffffff) fail("A folder color is a number from 0 to 16777215");
+                    return value;
+                };
+                const rail = () => {
+                    const snapshot = JSON.parse(host.userSettingsOp("getGuildFoldersForUpdate", "{}"));
+                    if (snapshot?.error !== undefined) fail(snapshot.error);
+                    const rows = snapshot?.value;
+                    if (!Array.isArray(rows)) fail("Server list settings have not arrived yet");
+                    return { rows: rows.map(row => ({ ...row, guildIds: [...row.guildIds] })), expected: snapshot.expected };
+                };
+                const encode = rows => rows.map(row => {
+                    if (row.folderId === undefined) return { guildIds: row.guildIds };
+                    const out = { id: { value: row.folderId }, guildIds: row.guildIds };
+                    if (row.name) out.name = { value: row.name };
+                    if (row.color !== undefined) out.color = { value: String(row.color) };
+                    return out;
+                });
+                const write = (rows, expected) => writeUserSetting("guildFolders", "folders", encode(rows), expected);
+                const find = (rows, id) => {
+                    const at = rows.findIndex(row => row.folderId === folderKey(id));
+                    if (at < 0) fail("Unknown folder");
+                    return at;
+                };
+                // A server lives in exactly one rail entry. Emptied entries, folders included, leave the rail in prune.
+                const detach = (rows, guildId) => {
+                    const row = rows.find(entry => entry.guildIds.includes(guildId));
+                    if (!row) fail("Unknown server");
+                    row.guildIds = row.guildIds.filter(id => id !== guildId);
+                };
+                const prune = rows => rows.filter(row => row.guildIds.length > 0);
+                const freshId = rows => {
+                    for (;;) {
+                        const id = String(1 + Math.floor(Math.random() * 0x7fffffff));
+                        if (!rows.some(row => row.folderId === id)) return id;
+                    }
+                };
+                return Object.freeze({
+                    async load() {
+                        await userSettingRequest({ loadGuildFolders: true });
+                    },
+                    /** Group servers already in the rail into a new folder placed where the first of them was. Resolves to the folder id. */
+                    async create(guildIds, { name = "", color } = {}) {
+                        if (!Array.isArray(guildIds) || guildIds.length === 0) fail("A folder needs at least one server");
+                        const members = [...new Set(guildIds.map(id => unsigned(id, "server id")))];
+                        const { rows, expected } = rail();
+                        const label = title(name);
+                        const rgb = colour(color);
+                        const first = rows.findIndex(row => row.guildIds.some(id => members.includes(id)));
+                        for (const id of members) detach(rows, id);
+                        const folderId = freshId(rows);
+                        const entry = { folderId, guildIds: members };
+                        if (label) entry.name = label;
+                        if (rgb !== undefined) entry.color = rgb;
+                        rows.splice(first, 0, entry);
+                        await write(prune(rows), expected);
+                        return folderId;
+                    },
+                    async rename(folderId, name) {
+                        const { rows, expected } = rail();
+                        const at = find(rows, folderId);
+                        const label = title(name);
+                        if (label) rows[at].name = label; else delete rows[at].name;
+                        await write(rows, expected);
+                    },
+                    /** A null color clears it. */
+                    async setColor(folderId, color) {
+                        const { rows, expected } = rail();
+                        const at = find(rows, folderId);
+                        const rgb = colour(color);
+                        if (rgb === undefined) delete rows[at].color; else rows[at].color = rgb;
+                        await write(rows, expected);
+                    },
+                    /** Move one rail entry, a folder by its id, to a zero-based position among the entries. */
+                    async reorder(folderId, index) {
+                        if (!Number.isInteger(index) || index < 0) fail("Expected a rail position");
+                        const { rows, expected } = rail();
+                        const [entry] = rows.splice(find(rows, folderId), 1);
+                        rows.splice(Math.min(index, rows.length), 0, entry);
+                        await write(rows, expected);
+                    },
+                    /** Move a server into a folder, or out of any folder when folderId is null. Position is within the folder. */
+                    async moveGuild(guildId, folderId, index) {
+                        const id = unsigned(guildId, "server id");
+                        const { rows, expected } = rail();
+                        const target = folderId === null ? null : rows[find(rows, folderId)];
+                        const owner = rows.findIndex(row => row.guildIds.includes(id));
+                        if (owner < 0) fail("Unknown server");
+                        if (target === null && rows[owner].folderId === undefined) return;
+                        if (index !== undefined && !(Number.isInteger(index) && index >= 0)) fail("Expected a folder position");
+                        const position = index === undefined ? Infinity : index;
+                        detach(rows, id);
+                        if (target) target.guildIds.splice(Math.min(position, target.guildIds.length), 0, id);
+                        else rows.splice(owner + 1, 0, { guildIds: [id] });
+                        await write(prune(rows), expected);
+                    },
+                    /** Ungroup: the folder's servers stay in the rail, standalone, in the folder's place. */
+                    async remove(folderId) {
+                        const { rows, expected } = rail();
+                        const at = find(rows, folderId);
+                        rows.splice(at, 1, ...rows[at].guildIds.map(id => ({ guildIds: [id] })));
+                        await write(rows, expected);
+                    },
+                });
+            })(),
             onChange(handler) {
                 const off1 = listen("after")("USER_SETTINGS_UPDATE", data => handler(data, "USER_SETTINGS_UPDATE"));
                 const off2 = listen("after")("USER_SETTINGS_PROTO_UPDATE", data => handler(data, "USER_SETTINGS_PROTO_UPDATE"));
@@ -2840,11 +3742,9 @@
             let nextId = 1;
             let nextRequest = 1;
             let processing = null;
-            const createAudioPlayer = (audio, options = {}, preview) => {
-                const original = {
-                    audio: String(audio), volume: number(options?.volume, 100, 0, 100),
-                    speed: number(options?.speed, 1, 0.0625, 16), explicitSpeed: Number.isFinite(options?.speed),
-                };
+            const makePlayer = (audio, options, voiceBytes) => {
+                const preview = voiceBytes !== undefined;
+                const original = { audio: String(audio), volume: number(options?.volume, 100, 0, 100), speed: number(options?.speed, 1, 0.0625, 16) };
                 const p = {
                     id: 0,
                     original,
@@ -2858,15 +3758,24 @@
                 };
                 const forget = error => {
                     audioPlayers.delete(p.id);
+                    // Reads already sent to the worker can outlive this
+                    // source, even when the player object is reused.
+                    for (const [id, request] of audioRequests) {
+                        if (request.player !== p.id) continue;
+                        audioRequests.delete(id);
+                        request.reject(error);
+                    }
                     p.id = 0;
                     p.ready = false;
                     for (const { reject } of p.waiting.splice(0)) reject(error);
                 };
                 const ensure = () => {
                     if (p.id) return;
+                    if (preview && !voiceBytes) throw new Error("the voice preview was released");
                     p.id = nextId++;
                     audioPlayers.set(p.id, {
                         processed: data => { p.current = data; },
+                        expired: () => forget(new Error("audio cancelled on account change")),
                         loaded: () => {
                             p.ready = true;
                             for (const { ask } of p.waiting.splice(0)) ask();
@@ -2883,8 +3792,16 @@
                             else log.warn(`could not play ${original.audio.slice(0, 100)}: ${message}`);
                         },
                     });
-                    if (preview && original.audio === "blob:preview") host.audioOp("preview", p.id, preview);
-                    else send(options?.analyze ? "analyze" : "load", p.id, original);
+                    if (!preview) return send(options?.waveform ? "waveform" : options?.analyze ? "analyze" : "load", p.id, original);
+                    try {
+                        const error = host.prepareVoicePreview(p.id, voiceBytes);
+                        if (error) throw new Error(error);
+                    } catch (error) {
+                        forget(error);
+                        throw error;
+                    } finally {
+                        voiceBytes = undefined;
+                    }
                 };
                 const destroy = () => {
                     if (!p.id) return;
@@ -2896,9 +3813,8 @@
                     return new Promise((resolve, reject) => {
                         const ask = () => {
                             const request = nextRequest++;
-                            audioRequests.set(request, state => resolve(state[key]));
-                            if (key === "samples") send("samples", p.id, { request, count: options?.sampleCount });
-                            else send("state", p.id, request);
+                            audioRequests.set(request, { player: p.id, answer: state => resolve(state[key]), reject });
+                            send(key === "waveform" ? "getWaveform" : "state", p.id, request);
                         };
                         if (p.ready) ask();
                         else p.waiting.push({ ask, reject });
@@ -2931,6 +3847,7 @@
                     get duration() { return read("duration"); },
                     get time() { return read("time"); },
                     get samples() { return read("samples"); },
+                    get waveform() { return options?.waveform ? read("waveform") : null; },
                     set time(value) { player.seek(value); },
                     get paused() { return read("paused"); },
                     set paused(value) { value ? player.pause() : player.play(); },
@@ -2960,10 +3877,48 @@
                     delete() { destroy(); },
                 });
                 if (p.preload || p.persistent) ensure();
+                if (preview) return Object.freeze({
+                    get duration() { return player.duration; },
+                    get waveform() { return player.waveform; },
+                    get time() { return player.time; },
+                    get paused() { return player.paused; },
+                    play: player.play,
+                    pause: player.pause,
+                    seek: player.seek,
+                    stop: () => player.stop(),
+                    delete: player.delete,
+                });
                 return player;
             };
+            const createAudioPlayer = (audio, options = {}) => makePlayer(audio, options);
             return Object.freeze({
                 AudioType,
+                ...(native.canPreviewVoiceMessage && host.prepareVoicePreview && {
+                    createVoicePreview(bytes, options) {
+                        if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected Ogg Opus bytes");
+                        if (!bytes.length || bytes.length > 32 << 20) throw new RangeError("Select a recording up to 32 MiB");
+                        return makePlayer("", {
+                            persistent: true,
+                            waveform: true,
+                            onEnded: options?.onEnded,
+                            onError: options?.onError,
+                        }, bytes);
+                    },
+                }),
+                ...(native.canAnalyzeVoiceMessage && host.analyzeVoiceMessage && {
+                    analyzeVoiceMessage: bytes => new Promise((resolve, reject) => {
+                        if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected Ogg Opus bytes");
+                        if (bytes.length > 32 << 20) throw new RangeError("Voice message exceeds 32 MiB");
+                        const id = host.requestId();
+                        requests.set(id, { resolve, reject, file: "voice" });
+                        try {
+                            host.analyzeVoiceMessage(id, bytes);
+                        } catch (error) {
+                            requests.delete(id);
+                            reject(error);
+                        }
+                    }),
+                }),
                 createAudioPlayer,
                 playAudio(audio, options = {}) {
                     const player = createAudioPlayer(audio, options);
@@ -3324,6 +4279,7 @@
             }
             if (typeof plugin.audioProcessor === "function") equicord.audio.addAudioProcessor(manifest.name, plugin.audioProcessor.bind(plugin));
             for (const badge of plugin.userProfileBadges ?? []) guard("userProfileBadges", () => addProfileBadge(badge));
+            if (plugin.renderChannelListDecorator) addChannelListDecorator(manifest.name, plugin.renderChannelListDecorator.bind(plugin));
             if (plugin.renderMemberListDecorator) addMemberListDecorator(manifest.name, plugin.renderMemberListDecorator.bind(plugin));
             if (plugin.renderVoiceUserDecorator) addMemberListDecorator(manifest.name + ":voice", plugin.renderVoiceUserDecorator.bind(plugin), "voice");
             const result = plugin.start?.();
@@ -3345,6 +4301,11 @@
             }
             for (const id of timers.keys()) host.clearTimer(id);
             timers.clear();
+            requests.clear();
+            submitCallbacks.clear();
+            shortcuts.clear();
+            profileDraftActions.clear();
+            commandUploads.clear();
             registeredCommands.clear();
             localWsCallbacks.clear();
             contextMenuHandlers.clear();
@@ -3357,7 +4318,9 @@
             headerBarFactories.clear();
             headerBarRendering = false;
             extensionHandlers.clear();
+            styleDisposers.clear();
             accessoryFactories.clear();
+            headerAccessories.clear();
             stopRenderingAccessories = undefined;
             decorationFactories.clear();
             stopRenderingDecorations = undefined;
@@ -3369,6 +4332,7 @@
             modalConfirmHandlers.clear();
             noticeCallbacks.clear();
             notificationCallbacks.clear();
+            nextNotificationSweep = 64;
             notificationsListening = false;
             settingWatchers.clear();
             liveSettings.clear();
@@ -3382,15 +4346,93 @@
             badgesListening = false;
             memberDecorators.clear();
             decorationAnswers.clear();
-            decoratorsListening = false;
+            decoratorListeners.clear();
+            offListToggles = {};
+        },
+        shortcut(id) {
+            const entry = shortcuts.get(id);
+            if (entry) guard("shortcut " + id, entry.action);
+        },
+        profileDraft(instance, data) {
+            for (const entry of profileDraftActions.values()) {
+                if (entry.instance !== instance) continue;
+                // Exceptions may include private profile text. Keep diagnostics generic.
+                const failed = () => log.error("Profile draft action failed");
+                try {
+                    const value = entry.onClick(Object.freeze(JSON.parse(data)));
+                    if (value instanceof Promise) value.catch(failed);
+                    if (entry.field && typeof value === "string" && value.length <= 1024) return JSON.stringify(value);
+                } catch {
+                    failed();
+                }
+                break;
+            }
+            return "";
+        },
+        handleSubmit(id, ticket) {
+            const run = submitCallbacks.get(id);
+            if (!run) return;
+            submitCallbacks.delete(id);
+            cancel(id);
+            let settled = false;
+            const finish = value => {
+                if (settled) return;
+                settled = true;
+                cancel(timeout);
+                host.callNative("finishComposerSubmit", JSON.stringify([ticket, value === true]));
+            };
+            const timeout = schedule(false)(() => finish(false), 10000);
+            Promise.resolve().then(() => run()).then(finish, error => {
+                finish(false);
+                log.error(submit, error);
+            });
         },
         async before(event, json) {
             let value = JSON.parse(json);
             let changed = false;
+            if (event === submit) {
+                const entries = handlers.before.get(event);
+                if (!entries?.size) return false;
+                const revision = submitRevision;
+                if (value.edit) Object.freeze(value.edit);
+                if (value.reply) Object.freeze(value.reply);
+                if (value.stickerIds) Object.freeze(value.stickerIds);
+                if (value.attachments) {
+                    for (const file of value.attachments) Object.freeze(file);
+                    Object.freeze(value.attachments);
+                }
+                for (const { handler } of [...entries]) {
+                    if (revision !== submitRevision) return false;
+                    // A failed or asynchronous decision must leave the draft intact.
+                    const result = handler(Object.freeze(value));
+                    if (result instanceof Promise) {
+                        result.catch(error => log.error(event, error));
+                        return false;
+                    }
+                    if (result === undefined) continue;
+                    const content = result?.content;
+                    const handled = result?.handled;
+                    if (typeof handled === "function") {
+                        if (content !== undefined || revision !== submitRevision || submitCallbacks.size >= 16 ||
+                            value.reply !== null || value.edit?.messageId !== null || value.attachments?.length !== 0 ||
+                            value.stickerIds?.length !== 0 || value.pendingAttachments !== false ||
+                            !value.content.trim() || value.content.trimStart().startsWith("/")) return false;
+                        // A changed or expired native draft never receives the second call.
+                        const id = schedule(false)(() => submitCallbacks.delete(id), 1000);
+                        submitCallbacks.set(id, handled);
+                        return JSON.stringify({ channelId: value.channelId, handled: id });
+                    }
+                    if (typeof content !== "string") return false;
+                    value = { ...value, content };
+                    changed = true;
+                }
+                return changed ? JSON.stringify({ channelId: value.channelId, content: value.content }) : undefined;
+            }
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.before.get("equicord:out:*") ?? [])
                 : (event.startsWith("equicord:") ? [] : handlers.before.get("*") ?? []);
             for (const entry of [...handlers.before.get(event) ?? [], ...wildcard]) {
+                if (event === "equicord:keydown" && !handlers.before.get(event)?.has(entry)) continue;
                 let result = guard(event, () => entry.handler(value, event));
                 if (result instanceof Promise && (event === "equicord:send" || event === "equicord:edit")) {
                     result = await result.catch(error => log.error(event, error));
@@ -3407,11 +4449,24 @@
             return changed ? JSON.stringify(value) : undefined;
         },
         after(event, json) {
+            if (playbackReady(event)) {
+                const [sequence, player] = JSON.parse(json);
+                const active = handlers.after.get(event);
+                for (const entry of [...active ?? []]) {
+                    if (active.has(entry) && entry.since <= sequence) guard(event, () => entry.handler({ ...player }, event));
+                }
+                return;
+            }
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.after.get("equicord:out:*") ?? [])
                 : (event.startsWith("equicord:") ? [] : handlers.after.get("*") ?? []);
-            const listed = [...handlers.after.get(event) ?? [], ...wildcard];
-            for (const { handler } of listed) guard(event, () => handler(JSON.parse(json), event));
+            const active = handlers.after.get(event);
+            const keyEvent = event === "equicord:keydown" || event === "equicord:keyup" || event === "equicord:modifiers";
+            for (const entry of [...active ?? [], ...wildcard]) {
+                if (keyEvent && !active?.has(entry)) continue;
+                const { handler } = entry;
+                guard(event, () => handler(JSON.parse(json), event));
+            }
         },
         timer(id) {
             const timer = timers.get(id);
@@ -3427,10 +4482,19 @@
             else request?.resolve(result);
         },
         settled(id, json) {
-            const { resolve, reject, url, file, valueOnly } = requests.get(id) ?? {};
+            const { resolve, reject, url, file, cloud, valueOnly, paneJump, audioDeviceOp } = requests.get(id) ?? {};
             requests.delete(id);
+            // An empty transport reply retires a request from the previous account.
             if (!resolve) return;
+            if (json === "") {
+                if (paneJump || audioDeviceOp === "select" || audioDeviceOp === "selectVideo") resolve(false);
+                else if (audioDeviceOp) resolve(null);
+                return;
+            }
             const parsed = JSON.parse(json);
+            if (paneJump) return resolve(parsed.value === true);
+            if (audioDeviceOp === "select" || audioDeviceOp === "selectVideo") return resolve(parsed.value === true);
+            if (audioDeviceOp) return resolve(parsed.value ?? null);
             const { error, status, headers, text } = parsed;
             if (valueOnly) return error === undefined ? resolve(parsed.value ?? undefined) : reject(new Error(error));
             if (file) {
@@ -3439,6 +4503,7 @@
                 if (file === "pickFiles" || file === "pickAudio") {
                     return resolve(parsed.cancelled ? null : parsed.files.map(item => pickedFile(item, file === "pickAudio")));
                 }
+                if (file === "voice") return resolve(Object.freeze(parsed.value));
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
                 return resolve(Boolean(parsed.saved));
             }
@@ -3527,10 +4592,11 @@
         },
         audioEvent(id, kind, json) {
             const data = JSON.parse(json);
-            if (kind !== "state") return audioPlayers.get(id)?.[kind]?.(data);
-            const answer = audioRequests.get(id);
+            if (kind !== "state" && kind !== "expiredRequest") return audioPlayers.get(id)?.[kind]?.(data);
+            const request = audioRequests.get(id);
             audioRequests.delete(id);
-            answer?.(data);
+            if (kind === "state") request?.answer(data);
+            else request?.reject(new Error("audio cancelled on account change"));
         },
         localWsEvent(id, kind, json) {
             const cb = localWsCallbacks.get(id);

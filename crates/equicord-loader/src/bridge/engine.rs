@@ -21,17 +21,17 @@ use crate::plugin_api::audio_player;
 use crate::plugin_api::images::{Job, Output};
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
+use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::Image;
 use plugin_settings::{leak, settings};
-use twox_hash::XxHash64;
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
-static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| XxHash64::oneshot(0, PRELUDE.as_bytes()));
+static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a_64(FNV1A_64_OFFSET, PRELUDE.as_bytes()));
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run. Each one is
 // interrupted at its next check, so this only has to outlast a long queue.
 const FLUSH_LIMIT: Duration = TASK_LIMIT;
-const MEMORY_LIMIT: usize = 320 << 20;
+const MEMORY_LIMIT: usize = 256 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
@@ -64,14 +64,14 @@ struct Loaded {
 pub struct Engine {
     // Declared before the runtime so the persistent values drop first.
     loaded: Vec<Loaded>,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     guard: Rc<Guard>,
     runtime: Runtime,
     prelude_bytecode: Option<PreludeBytecode>,
 }
 
 fn meta_hash(code: &str) -> u64 {
-    XxHash64::oneshot(*PRELUDE_HASH, code.as_bytes())
+    fnv1a_64(*PRELUDE_HASH, code.as_bytes())
 }
 
 fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickjs::Result<Object<'js>> {
@@ -180,10 +180,33 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
     let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "request",
-        Function::new(ctx.clone(), move |id: u32, json: String| {
-            host::request(&state, &owner, id, &json);
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |id: u32, json: String, user_setting: rquickjs::function::Opt<bool>| {
+                host::request(&state, &owner, id, &json, user_setting.0.unwrap_or_default());
+            },
+        )?,
     )?;
+    let (owner, state) = (name.to_owned(), shared.clone());
+    host.set(
+        "jumpToMessageAsync",
+        Function::new(
+            ctx.clone(),
+            move |id: u32, channel: String, message: String, mount: String| {
+                host::jump_to_message(&state, &owner, id, &channel, &message, &mount);
+            },
+        )?,
+    )?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let (owner, state) = (name.to_owned(), shared.clone());
+        host.set(
+            "voiceAudioDeviceRequest",
+            Function::new(ctx.clone(), move |id: u32, operation: String| {
+                host::voice_audio_device_request(&state, &owner, id, &operation);
+            })?,
+        )?;
+    }
     let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "fetch",
@@ -197,21 +220,25 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         "pickFile",
         Function::new(ctx.clone(), move |id: u32| host::pick_file(&owner, id))?,
     )?;
-    let owner = name.to_owned();
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "pickFiles",
-        Function::new(
-            ctx.clone(),
-            move |id: u32, accept: String, multiple: bool, audio: bool, drop_id: u32| {
-                host::pick_files(&owner, id, &accept, multiple, audio, drop_id);
-            },
-        )?,
+        Function::new(ctx.clone(), move |id: u32, accept: String, multiple: bool| {
+            host::pick_files(host::FileRequest::new(&state, &owner, id), &accept, multiple);
+        })?,
     )?;
     let owner = name.to_owned();
     host.set(
         "readUpload",
         Function::new(ctx.clone(), move |id: u32, upload: u32, offset: f64| {
             host::read_upload(&owner, id, upload, offset);
+        })?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "releaseUpload",
+        Function::new(ctx.clone(), move |id: u32| {
+            crate::plugin_api::commands::release_upload(&owner, id)
         })?,
     )?;
     let owner = name.to_owned();
@@ -228,17 +255,43 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             host::save_file(&owner, id, default_name, content);
         })?,
     )?;
-    let owner = name.to_owned();
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
-        "attachImage",
+        "analyzeVoiceMessage",
+        Function::new(ctx.clone(), move |id: u32, bytes: rquickjs::TypedArray<'js, u8>| {
+            // SAFETY: the bounded request copies the borrowed input before returning to JS.
+            host::analyze_voice_message(host::FileRequest::new(&state, &owner, id), unsafe { bytes.as_bytes() });
+        })?,
+    )?;
+    #[cfg(windows)]
+    {
+        let (owner, state) = (name.to_owned(), shared.clone());
+        host.set(
+            "prepareVoicePreview",
+            Function::new(ctx.clone(), move |id: u32, bytes: rquickjs::TypedArray<'js, u8>| {
+                // SAFETY: the bounded preview copies the borrowed bytes before returning to JS.
+                host::prepare_voice_preview(&state, &owner, id, unsafe { bytes.as_bytes() })
+            })?,
+        )?;
+    }
+    let (owner, state) = (name.to_owned(), shared.clone());
+    host.set(
+        "stageAttachment",
         Function::new(
             ctx.clone(),
-            move |id: u32, channel: String, bytes: rquickjs::TypedArray<'js, u8>, name: String| {
-                // SAFETY: copy the typed array before returning to JS.
-                let bytes = unsafe { bytes.as_bytes() }
-                    .filter(|b| b.len() <= host::ATTACHMENT_LIMIT)
-                    .map(<[u8]>::to_vec);
-                host::attach_image(&owner, id, &channel, bytes, name);
+            move |id: u32,
+                  channel: String,
+                  bytes: rquickjs::TypedArray<'js, u8>,
+                  name: Option<String>,
+                  voice: Option<String>| {
+                // SAFETY: the shared host copies the borrowed bytes before returning to JS.
+                host::stage_attachment(
+                    host::FileRequest::new(&state, &owner, id),
+                    &channel,
+                    unsafe { bytes.as_bytes() },
+                    name,
+                    voice.as_deref(),
+                );
             },
         )?,
     )?;
@@ -258,27 +311,17 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             },
         )?,
     )?;
-    let owner = name.to_owned();
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "image",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, id: u32, op: String, args: rquickjs::Array<'js>, width: u32, height: u32| {
+                let request = host::FileRequest::new(&state, &owner, id);
                 let (slot, job) = Job::read(&ctx, &op, args, width, height)?;
-                let plugin = owner.clone();
-                std::thread::Builder::new()
-                    .name("equicord-image".into())
-                    .spawn(move || {
-                        let result = job.run().map_err(|err| err.to_string());
-                        super::send(Task::Image {
-                            plugin,
-                            id,
-                            result,
-                            slot,
-                        });
-                    })
-                    .map_err(|err| rquickjs::Exception::throw_message(&ctx, &err.to_string()))?;
-                Ok::<_, rquickjs::Error>(())
+                request
+                    .image(slot, job)
+                    .map_err(|err| rquickjs::Exception::throw_message(&ctx, &err.to_string()))
             },
         )?,
     )?;
@@ -325,16 +368,20 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             host::dispatch_local(&event, &data)
         })?,
     )?;
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "sendBotMessage",
-        Function::new(ctx.clone(), |channel_id: String, message: String| {
-            host::send_bot_message(&channel_id, &message)
+        Function::new(ctx.clone(), move |channel_id: String, message: String| {
+            host::send_bot_message(&state, &owner, &channel_id, &message)
         })?,
     )?;
     host.set("generateId", Function::new(ctx.clone(), host::generate_id)?)?;
+    let owner = name.to_owned();
     host.set(
         "takeCommandArgs",
-        Function::new(ctx.clone(), |content: String| host::take_command_args(&content))?,
+        Function::new(ctx.clone(), move |content: String| {
+            host::take_command_args(&owner, &content)
+        })?,
     )?;
     host.set("listCommands", Function::new(ctx.clone(), host::list_commands)?)?;
     host.set(
@@ -343,10 +390,11 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             host::data_store_op(store.as_deref(), &op, &payload)
         })?,
     )?;
+    let owner = name.to_owned();
     host.set(
         "notificationOp",
-        Function::new(ctx.clone(), |op: String, payload: String| {
-            host::notification_op(&op, &payload)
+        Function::new(ctx.clone(), move |op: String, payload: String| {
+            host::notification_op(&owner, &op, &payload)
         })?,
     )?;
     let owner = name.to_owned();
@@ -394,9 +442,12 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         Function::new(ctx.clone(), |op: String, payload: String| host::sync_op(&op, &payload))?,
     )?;
     host.set("gatewayOpName", Function::new(ctx.clone(), host::gateway_op_name)?)?;
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "sendGateway",
-        Function::new(ctx.clone(), |op: u8, d_json: String| host::send_gateway(op, &d_json))?,
+        Function::new(ctx.clone(), move |op: u8, d_json: String| {
+            host::send_gateway(&state, &owner, op, &d_json)
+        })?,
     )?;
     host.set(
         "updateMessage",
@@ -412,11 +463,11 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         "overlay",
         Function::new(ctx.clone(), move |frame: String| host::overlay(&owner, &frame))?,
     )?;
-    let owner = name.to_owned();
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "extensionOp",
         Function::new(ctx.clone(), move |op: String, payload: String| {
-            host::extension_op(&owner, &op, &payload)
+            host::extension_op(&state, &owner, &op, &payload)
         })?,
     )?;
     let owner = name.to_owned();
@@ -466,9 +517,9 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         let owner = name.to_owned();
         host.set(
             "modalPreview",
-            Function::new(ctx.clone(), move |id: u64, data: TypedArray<'js, u8>| {
+            Function::new(ctx.clone(), move |id: u64, png: TypedArray<'js, u8>| {
                 // SAFETY: set_preview copies the buffer without re-entering QuickJS.
-                let bytes = unsafe { data.as_bytes() }?;
+                let bytes = unsafe { png.as_bytes() }?;
                 crate::components::plugin_modal::set_preview(id, &owner, bytes)
             })?,
         )?;
@@ -481,11 +532,11 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         })?,
     )?;
     host.set("natives", Function::new(ctx.clone(), host::natives)?)?;
-    let owner = name.to_owned();
+    let (owner, state) = (name.to_owned(), shared.clone());
     host.set(
         "callNative",
         Function::new(ctx.clone(), move |name: String, args: String| {
-            host::call_native(&owner, &name, &args)
+            host::call_native(&state, &owner, &name, &args)
         })?,
     )?;
     Ok(host)
@@ -655,12 +706,6 @@ impl Engine {
             return Err("it never called definePlugin".to_owned());
         }
         Ok(LiveContext { bridge, context })
-    }
-
-    fn running_index(&self, name: &str) -> Option<usize> {
-        self.loaded
-            .iter()
-            .position(|loaded| loaded.running && loaded.plugin.name == name)
     }
 
     fn ensure_live(&mut self, index: usize) -> bool {
@@ -905,11 +950,9 @@ impl Engine {
 
     fn stop(&mut self, index: usize) {
         self.loaded[index].running = false;
-        self.shared
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.loaded[index].plugin.name);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        super::shortcuts::remove(self.loaded[index].plugin.name, None);
+        host::begin_stop(&self.shared, self.loaded[index].plugin.name);
         if self.loaded[index].live.is_some() {
             self.call(index, TASK_LIMIT, |_, bridge| {
                 bridge.get::<_, Function>("stop")?.call::<_, ()>(())
@@ -999,12 +1042,28 @@ impl Engine {
             .collect()
     }
 
-    fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
-        let mut data = data;
-        let mut changed = false;
-        for index in self.listeners("before", event) {
+    fn before(
+        &mut self,
+        event: &str,
+        data: String,
+        deadline: Instant,
+        ticket: Option<&super::SubmitTicket>,
+    ) -> Verdict {
+        let mut payload = super::BeforePayload::new(data);
+        let submitting = event == super::COMPOSER_SUBMIT;
+        let listeners = self.listeners("before", event);
+        if submitting && listeners.is_empty() {
+            return Verdict::Drop;
+        }
+        for index in listeners {
+            if submitting && !super::submit_active(ticket) {
+                return Verdict::Drop;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if submitting {
+                    return Verdict::Drop;
+                }
                 break;
             }
             let shared = Arc::clone(&self.shared);
@@ -1025,7 +1084,9 @@ impl Engine {
                     *shared.message_replies.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
                     receiver
                 });
-                let value: JsValue = bridge.get::<_, Function>("before")?.call((event, data.as_str()))?;
+                let value: JsValue = bridge
+                    .get::<_, Function>("before")?
+                    .call((event, payload.data.as_str()))?;
                 let value = match value.as_promise() {
                     Some(promise) => loop {
                         match promise.finish::<JsValue>() {
@@ -1047,11 +1108,14 @@ impl Engine {
                                     return Ok(Verdict::Pass);
                                 }
                                 if let Ok(mut reply) = reply
-                                    && let Some(Task::Settled { id, json, .. }) = reply.0.take()
+                                    && let Some((id, json)) = reply.take(owner)
                                 {
                                     bridge
                                         .get::<_, Function>("settled")?
                                         .call::<_, ()>((id, json.as_str()))?;
+                                    if json.is_empty() {
+                                        return Ok(Verdict::Drop);
+                                    }
                                     continue;
                                 }
                                 let Some((at, id)) = timer else {
@@ -1081,13 +1145,20 @@ impl Engine {
             match result {
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
-                    data = next;
-                    changed = true;
+                    match payload.replace(submitting, next, self.loaded[index].plugin.name) {
+                        Some(super::BeforeChange::Continue) => {}
+                        Some(super::BeforeChange::Handled(data)) => return Verdict::Replace(data),
+                        None => return Verdict::Drop,
+                    }
                 }
+                None if submitting => return Verdict::Drop,
                 Some(Verdict::Pass) | None => {}
             }
         }
-        if changed { Verdict::Replace(data) } else { Verdict::Pass }
+        if submitting && (Instant::now() >= deadline || !super::submit_active(ticket)) {
+            return Verdict::Drop;
+        }
+        payload.finish()
     }
 
     #[cfg(any(
@@ -1109,7 +1180,10 @@ impl Engine {
             if limit.is_zero() {
                 break;
             }
-            if let Some(index) = self.running_index(&owner)
+            if let Some(index) = self
+                .loaded
+                .iter()
+                .position(|loaded| loaded.running && loaded.plugin.name == owner)
                 && let Some(updated) = self.call(index, limit, |_, bridge| {
                     bridge.get::<_, Function>("surfaceEvent")?.call::<_, u8>((
                         provider,
@@ -1170,21 +1244,103 @@ impl Engine {
             Task::Before {
                 event,
                 data,
+                account,
                 deadline,
                 reply,
+                ticket,
             } => {
                 if Instant::now() < deadline {
-                    let verdict = self.before(&event, data, deadline);
+                    let verdict = if account.is_some_and(|id| id != crate::api::state::account_generation()) {
+                        Verdict::Pass
+                    } else {
+                        self.before(&event, data, deadline, ticket.as_ref())
+                    };
                     let _ = reply.try_send(verdict);
+                }
+            }
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(test, feature = "quickjs")))]
+            Task::HandleSubmit {
+                owner,
+                callback,
+                ticket,
+                scope,
+                deadline,
+            } => {
+                if Instant::now() < deadline
+                    && super::submit_active(Some(&scope))
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && entry.plugin.name == owner)
+                {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("handleSubmit")?
+                            .call::<_, ()>((callback, ticket.to_string()))
+                    });
+                }
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Task::Shortcut(action) => {
+                if let Some((owner, id)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && std::ptr::eq(entry.plugin, owner))
+                {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge.get::<_, Function>("shortcut")?.call::<_, ()>((id.as_str(),))
+                    });
+                }
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Task::ProfileDraft(action) => {
+                if let Some((owner, instance, data)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && entry.plugin.name == owner)
+                    && let Some(raw) = self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("profileDraft")?
+                            .call::<_, String>((instance.as_str(), data.as_str()))
+                    })
+                {
+                    action.finish(&raw);
+                }
+            }
+            Task::EditPaste(action) => {
+                if let Some((owner, event, data)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && std::ptr::eq(entry.plugin, owner))
+                {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge
+                            .get::<_, Function>("after")?
+                            .call::<_, ()>((event, data.as_str()))
+                    });
                 }
             }
             Task::LocalActivity { id, activity } => {
                 crate::plugin_api::local_activity::update(id, activity, |data| {
-                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
+                    self.before(
+                        "equicord:local-activity",
+                        data,
+                        Instant::now() + super::BEFORE_LIMIT,
+                        None,
+                    )
                 });
             }
-            Task::After { event, data } => {
+            Task::After { event, data, account } => {
+                let Some(data) = super::after_payload(&event, data, account) else {
+                    return;
+                };
                 for index in self.listeners("after", &event) {
+                    if account.is_some_and(|generation| generation != crate::api::state::account_generation()) {
+                        break;
+                    }
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge
                             .get::<_, Function>("after")?
@@ -1193,6 +1349,10 @@ impl Engine {
                 }
             }
             Task::Alive => {}
+            #[cfg(test)]
+            Task::MirrorBarrier(reply) => {
+                let _ = reply.send(());
+            }
             #[cfg(any(
                 all(any(windows, target_os = "linux"), target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")
@@ -1330,19 +1490,21 @@ impl Engine {
                     None => log(&format!("plugins: unloaded {name}")),
                 }
             }
-            Task::Image {
-                plugin,
-                id,
-                result,
-                slot,
-            } => {
+            Task::Image { request, result, slot } => {
                 drop(slot);
-                if let Some(index) = self.running_index(&plugin) {
+                let Some((plugin, id, scope)) = request.image_target() else {
+                    return;
+                };
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.running && loaded.plugin.name == plugin)
+                {
                     self.call(index, TASK_LIMIT, |ctx, bridge| {
                         let done = bridge.get::<_, Function>("imageDone")?;
-                        match result {
-                            Err(err) => done.call::<_, ()>((id, err)),
-                            Ok(Output::Bytes(bytes)) => done.call((id, (), TypedArray::new(ctx.clone(), bytes)?)),
+                        let (error, value) = match result {
+                            Err(err) => (Some(err), rquickjs::Value::new_undefined(ctx.clone())),
+                            Ok(Output::Bytes(bytes)) => (None, TypedArray::new(ctx.clone(), bytes)?.into_value()),
                             Ok(Output::Frames(frames)) => {
                                 let items = rquickjs::Array::new(ctx.clone())?;
                                 for (i, frame) in frames.into_iter().enumerate() {
@@ -1355,15 +1517,36 @@ impl Engine {
                                     item.set("data", TypedArray::new(ctx.clone(), image.into_raw())?)?;
                                     items.set(i, item)?;
                                 }
-                                done.call((id, (), items))
+                                (None, items.into_value())
                             }
+                        };
+                        if !scope.active() {
+                            drop(value);
+                            return bridge.get::<_, Function>("settled")?.call::<_, ()>((id, ""));
                         }
+                        done.call::<_, ()>((id, error, value))
+                    });
+                }
+            }
+            Task::NetworkReply(reply) => {
+                // Settings may request files while a plugin is disabled.
+                let file = reply.file;
+                if let Some((plugin, id, json)) = reply.deliver()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|l| (l.running || file) && l.plugin.name == plugin)
+                {
+                    self.call(index, TASK_LIMIT, |_, bridge| {
+                        bridge.get::<_, Function>("settled")?.call::<_, ()>((id, json.as_str()))
                     });
                 }
             }
             Task::UserSettingsLoaded(account, result) => host::finish_user_settings(&self.shared, account, result),
             Task::Settled { plugin, id, json } => {
-                let is_file = serde_json::from_str::<Value>(&json).is_ok_and(|v| v["file"] == true);
+                let is_file = serde_json::from_str::<Value>(&json)
+                    .ok()
+                    .is_some_and(|v| v["file"] == true);
                 let ready = |loaded: &Loaded| loaded.plugin.name == plugin && (loaded.running || is_file);
                 if let Some(index) = self.loaded.iter().position(ready) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
@@ -1449,7 +1632,11 @@ impl Engine {
                 let _ = reply.try_send(());
             }
             Task::LocalWsEvent { plugin, id, kind, data } => {
-                if let Some(index) = self.running_index(&plugin) {
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.plugin.name == plugin && loaded.running)
+                {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("localWsEvent")?.call::<_, ()>((
                             id as f64,
@@ -1459,8 +1646,19 @@ impl Engine {
                     });
                 }
             }
-            Task::AudioEvent { plugin, id, kind, data } => {
-                if let Some(index) = self.running_index(&plugin) {
+            Task::AudioEvent {
+                plugin,
+                id,
+                kind,
+                data,
+                scope,
+            } => {
+                if let Some((kind, data)) = super::audio_payload(&scope, kind, data)
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|loaded| loaded.plugin.name == plugin && loaded.running)
+                {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge
                             .get::<_, Function>("audioEvent")?
@@ -1477,9 +1675,7 @@ impl Engine {
     fn run_audio(&mut self) {
         let waiting = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).len();
         for _ in 0..waiting {
-            let Some((owner, id, op, explicit_speed)) =
-                self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-            else {
+            let Some((owner, id, op, scope)) = host::next_audio(&self.shared) else {
                 break;
             };
             if !self
@@ -1494,24 +1690,21 @@ impl Engine {
                     return sound;
                 }
                 let deadline = Instant::now() + super::before_limit(audio_player::PROCESS);
-                let mut data = sound.describe();
-                if explicit_speed {
-                    data["explicitSpeed"] = true.into();
-                }
-                let verdict = self.before(audio_player::PROCESS, data.to_string(), deadline);
+                let verdict = self.before(audio_player::PROCESS, sound.describe().to_string(), deadline, None);
                 let after = sound.clone().after(Some(verdict));
                 if after != sound {
-                    super::audio_event(&owner, id, "processed", after.describe());
+                    super::audio_event(&owner, id, "processed", after.describe(), &scope);
                 }
                 after
             };
             let op = match op {
                 audio_player::Op::Load(sound) => audio_player::Op::Load(processed(sound)),
                 audio_player::Op::Analyze(sound) => audio_player::Op::Analyze(processed(sound)),
+                audio_player::Op::Waveform(sound) => audio_player::Op::Waveform(processed(sound)),
                 audio_player::Op::Set(sound) => audio_player::Op::Set(processed(sound)),
                 op => op,
             };
-            audio_player::run(&owner, id, op);
+            audio_player::run(&owner, id, op, scope);
         }
         if !self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             super::send_priority(Task::Alive);
@@ -1524,7 +1717,11 @@ impl Engine {
             .into_iter()
             .collect();
         for ((_, id), name) in pending {
-            if let Some(index) = self.running_index(&name) {
+            if let Some(index) = self
+                .loaded
+                .iter()
+                .position(|loaded| loaded.plugin.name == name && loaded.running)
+            {
                 self.call(index, TASK_LIMIT, |_, bridge| {
                     bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
                 });
@@ -1570,7 +1767,11 @@ impl Engine {
             };
             for ((_, id), name) in due {
                 self.drain_high(high);
-                if let Some(index) = self.running_index(&name) {
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.plugin.name == name && loaded.running)
+                {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
                     });

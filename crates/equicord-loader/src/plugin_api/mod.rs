@@ -41,6 +41,8 @@ pub(crate) use {sret_entry, sret_target};
 pub mod audio_player;
 pub mod badges;
 pub mod button_menu;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod call_controls;
 pub mod chat_buttons;
 pub(crate) mod collapsible_menu;
 pub mod commands;
@@ -80,3 +82,9 @@ pub mod typing_tweaks;
 pub mod user_area;
 pub(crate) mod user_avatars;
 pub mod user_settings;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod video_playback;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod voice_playback;
+#[cfg(windows)]
+pub(crate) mod window_pin;

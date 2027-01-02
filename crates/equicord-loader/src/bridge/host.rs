@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,45 +7,79 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{Task, b64_decode, b64_encode};
-use crate::api::{gateway, rest, settings_model};
-use crate::plugin_api::{audio_player, message_accessories, settings as settings_api};
+use crate::api::{RequestScope, gateway, rest, settings_model};
+use crate::plugin_api::{audio_player, commands, images, message_accessories, settings as settings_api};
 use crate::{home, log, plugins};
 
-static UPLOAD_CHUNKS: Mutex<BTreeMap<(String, u32), Vec<u8>>> = Mutex::new(BTreeMap::new());
-const UPLOAD_CHUNK: u64 = 4 << 20;
 const MOST_AUDIO_OPS: usize = 4096;
 
-pub(super) struct MessageReply(pub Option<Task>);
+pub struct NetworkReply {
+    pub(super) file: bool,
+    scope: RequestScope,
+    plugin: String,
+    id: u32,
+    json: String,
+}
+
+impl NetworkReply {
+    // The response may have been queued before unload or an account switch.
+    // An empty payload retires the old JS promise without running callbacks.
+    pub(super) fn deliver(self) -> Option<(String, u32, String)> {
+        if !self.scope.owner_alive() {
+            return None;
+        }
+        let json = if self.scope.active() { self.json } else { String::new() };
+        Some((self.plugin, self.id, json))
+    }
+}
+
+pub(super) struct MessageReply(Option<NetworkReply>);
+
+impl MessageReply {
+    pub(super) fn take(&mut self, owner: &str) -> Option<(u32, String)> {
+        if self.0.as_ref()?.plugin != owner {
+            return None;
+        }
+        let (_, id, json) = self.0.take()?.deliver()?;
+        Some((id, json))
+    }
+}
 
 impl Drop for MessageReply {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            super::send(task);
+        if let Some(reply) = self.0.take() {
+            super::send(Task::NetworkReply(reply));
         }
     }
 }
 
-type SettingsWaiters = HashMap<Option<String>, Vec<(String, u32)>>;
+#[derive(Default)]
+struct RequestOwner {
+    lease: Arc<()>,
+    stop: Option<RequestScope>,
+}
+
+type AudioRequest = (String, u32, audio_player::Op, RequestScope);
 
 #[derive(Default)]
 pub(super) struct Shared {
+    user_settings_waiters: Mutex<SettingsWaiters>,
     pub message_replies: Mutex<Option<std::sync::mpsc::Sender<MessageReply>>>,
     pub owner: gateway::Owner,
     next_timer: AtomicU32,
     next_request: AtomicU32,
+    request_owners: Mutex<HashMap<String, RequestOwner>>,
     pub timers: Mutex<BTreeMap<(Instant, u32), String>>,
     #[allow(clippy::type_complexity)]
     pub subscriptions: Mutex<HashMap<(String, String), (u64, Vec<String>)>>,
     pub settings: Mutex<HashMap<String, Value>>,
-    user_settings_waiters: Mutex<SettingsWaiters>,
-    pub audio: Mutex<VecDeque<(String, u32, audio_player::Op, bool)>>,
+    pub audio: Mutex<VecDeque<AudioRequest>>,
     pub running: Mutex<HashSet<String>>,
     pub scripted: Mutex<HashSet<String>>,
 }
 
 #[cfg(not(feature = "quickjs"))]
 pub(super) const METHODS: &[&str] = &[
-    "host.attachImage",
     "host.audioNames",
     "host.audioOp",
     "host.audioType",
@@ -64,6 +97,9 @@ pub(super) const METHODS: &[&str] = &[
     "host.generateId",
     "host.getSetting",
     "host.getUser",
+    "host.jumpToMessageAsync",
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    "host.voiceAudioDeviceRequest",
     "host.iconNames",
     "host.image",
     "host.listCommands",
@@ -82,12 +118,17 @@ pub(super) const METHODS: &[&str] = &[
     "host.readStorage",
     "host.readUpload",
     "host.registerCommand",
+    "host.releaseUpload",
     "host.removeSurfaceProvider",
     "host.request",
     "host.requestId",
     "host.requestSurfaceRefresh",
     "host.restartTimer",
     "host.saveBytes",
+    "host.analyzeVoiceMessage",
+    #[cfg(windows)]
+    "host.prepareVoicePreview",
+    "host.stageAttachment",
     "host.saveFile",
     "host.sendBotMessage",
     "host.sendGateway",
@@ -117,6 +158,9 @@ pub(super) const METHODS: &[&str] = &[
 #[cfg(not(feature = "quickjs"))]
 const SENSITIVE: &[&str] = &[
     "host.request",
+    "host.jumpToMessageAsync",
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    "host.voiceAudioDeviceRequest",
     "host.fetch",
     "host.cloudRequest",
     "host.sendGateway",
@@ -124,7 +168,10 @@ const SENSITIVE: &[&str] = &[
     "host.pickFiles",
     "host.saveFile",
     "host.saveBytes",
-    "host.attachImage",
+    "host.analyzeVoiceMessage",
+    #[cfg(windows)]
+    "host.prepareVoicePreview",
+    "host.stageAttachment",
     "host.readUpload",
     "host.takeUploadChunk",
     "host.localSocketOp",
@@ -278,6 +325,9 @@ pub(super) fn define_settings(shared: &Shared, owner: &str, json: &str) {
 }
 
 pub(super) fn subscribe(shared: &Shared, owner: &str, kind: &str, event: &str) {
+    if kind == "after" && event == crate::patches::edit_attachments::paste::EVENT {
+        return crate::patches::edit_attachments::paste::listen(owner, true);
+    }
     let mut subscriptions = shared.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
     let entry = subscriptions
         .entry((kind.to_owned(), event.to_owned()))
@@ -291,14 +341,45 @@ pub(super) fn subscribe(shared: &Shared, owner: &str, kind: &str, event: &str) {
             };
             (id, Vec::new())
         });
+    let submit = kind == "before" && event == super::COMPOSER_SUBMIT;
+    let selection = kind == "after" && event == gateway::MESSAGE_SELECTION;
+    let draft = kind == "after" && crate::plugin_api::composer::events::invalidate(event);
+    if submit || selection || draft {
+        if submit {
+            super::SUBMIT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        // The gateway sees only the first and last observer. Additional
+        // handlers must not receive a selection queued before they joined.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if selection && !entry.1.is_empty() {
+            crate::plugin_api::message_decorations::press::invalidate();
+        }
+        if entry.1.iter().any(|name| name == owner) {
+            return;
+        }
+    }
     entry.1.push(owner.to_owned());
 }
 
 pub(super) fn unsubscribe(shared: &Shared, name: &str, kind: &str, event: &str) {
+    if kind == "after" && event == crate::patches::edit_attachments::paste::EVENT {
+        return crate::patches::edit_attachments::paste::listen(name, false);
+    }
     let key = (kind.to_owned(), event.to_owned());
     let mut subscriptions = shared.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((id, names)) = subscriptions.get_mut(&key) {
+        let count = names.len();
         names.retain(|other| other != name);
+        if count != names.len() && kind == "after" {
+            crate::plugin_api::composer::events::invalidate(event);
+        }
+        if count != names.len() && kind == "before" && event == super::COMPOSER_SUBMIT {
+            super::SUBMIT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if count != names.len() && !names.is_empty() && kind == "after" && event == gateway::MESSAGE_SELECTION {
+            crate::plugin_api::message_decorations::press::invalidate();
+        }
         if names.is_empty() {
             gateway::remove(*id);
             subscriptions.remove(&key);
@@ -369,15 +450,38 @@ pub(super) fn request_id(shared: &Shared) -> u32 {
         .map_or(1, |n| n.wrapping_add(1).max(1))
 }
 
+// Only the explicit stop callback can restore presence after owner disposal.
+// Keep its account even if teardown spans a switch. release_owner drops the entry.
+pub(super) fn begin_stop(shared: &Shared, owner: &str) {
+    let account = RequestScope::account();
+    shared.running.lock().unwrap_or_else(|e| e.into_inner()).remove(owner);
+    let mut owners = shared.request_owners.lock().unwrap_or_else(|e| e.into_inner());
+    owners.entry(owner.to_owned()).or_default().stop = Some(account);
+}
+
+fn request_scope(shared: &Shared, owner: &str, presence: bool) -> RequestScope {
+    let mut owners = shared.request_owners.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = owners.entry(owner.to_owned()).or_default();
+    if presence && let Some(stop) = &entry.stop {
+        return stop.clone();
+    }
+    RequestScope::plugin(&entry.lease)
+}
+
 fn settle(
     shared: &Shared,
     plugin: String,
+    scope: RequestScope,
     id: u32,
     include_bytes: bool,
 ) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
     let replies = shared.message_replies.lock().unwrap_or_else(|e| e.into_inner()).clone();
     move |result| {
+        if !scope.owner_alive() {
+            return;
+        }
         let json = match result {
+            _ if !scope.active() => Value::Null,
             Ok(mut response) => {
                 let effective_url = response.headers.remove("x-equicord-effective-url");
                 let mut payload = json!({
@@ -395,36 +499,101 @@ fn settle(
             }
             Err(error) => json!({ "error": error }),
         };
-        let task = Task::Settled {
+        let reply = NetworkReply {
+            file: false,
             plugin,
             id,
+            scope,
             json: json.to_string(),
         };
         if let Some(replies) = replies {
-            let _ = replies.send(MessageReply(Some(task)));
+            let _ = replies.send(MessageReply(Some(reply)));
         } else {
-            super::send(task);
+            super::send(Task::NetworkReply(reply));
         }
     }
 }
 
-pub(super) fn request(shared: &Shared, owner: &str, id: u32, json: &str) {
-    rest::send(json, settle(shared, owner.to_owned(), id, false));
+pub(super) fn request(shared: &Shared, owner: &str, id: u32, json: &str, user_setting: bool) {
+    let scope = request_scope(shared, owner, false);
+    let done = settle(shared, owner.to_owned(), scope.clone(), id, false);
+    if !user_setting {
+        return rest::send_scoped(json, scope, done);
+    }
+    let payload: Value = serde_json::from_str(json).unwrap_or_default();
+    if payload["loadGuildFolders"] == true {
+        return crate::plugin_api::user_settings::load_guild_folders(scope, done);
+    }
+    let update = crate::plugin_api::user_settings::begin_update(
+        &scope,
+        payload["group"].as_str().unwrap_or_default(),
+        payload["name"].as_str().unwrap_or_default(),
+        &payload["value"],
+        payload.get("expected"),
+    );
+    let update = match update {
+        Ok(update) => update,
+        Err(error) if error == crate::plugin_api::user_settings::FOLDER_SETTINGS_STALE => {
+            return crate::plugin_api::user_settings::refresh_folder_settings(scope, done);
+        }
+        Err(error) => return done(Err(error)),
+    };
+    let request = json!({
+        "method": "PATCH",
+        "path": crate::plugin_api::user_settings::PROTO_ROUTE,
+        "body": update.request_body(),
+    });
+    rest::send_scoped(&request.to_string(), scope.clone(), move |result| {
+        update.finish_request(scope, result, done);
+    });
+}
+
+fn scoped_value_reply(owner: &str, id: u32, scope: RequestScope) -> impl FnOnce(Value) + Send + 'static {
+    let plugin = owner.to_string();
+    move |value| {
+        if scope.owner_alive() {
+            super::send(Task::NetworkReply(NetworkReply {
+                file: false,
+                scope,
+                plugin,
+                id,
+                json: json!({"value": value}).to_string(),
+            }));
+        }
+    }
+}
+
+pub(super) fn jump_to_message(shared: &Shared, owner: &str, id: u32, channel: &str, message: &str, mount: &str) {
+    let scope = request_scope(shared, owner, false);
+    let done = scoped_value_reply(owner, id, scope.clone());
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::plugin_api::composer::request_message_jump(channel, message, mount, scope, move |dispatched| {
+        done(Value::Bool(dispatched))
+    });
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (channel, message, mount);
+        done(Value::Bool(false));
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn voice_audio_device_request(shared: &Shared, owner: &str, id: u32, operation: &str) {
+    let scope = request_scope(shared, owner, false);
+    let done = scoped_value_reply(owner, id, scope.clone());
+    let operation = serde_json::from_str(operation).unwrap_or_default();
+    crate::patches::vc_panel_settings::audio::request(scope, operation, done);
 }
 
 pub(super) fn fetch(shared: &Shared, owner: &str, id: u32, json: &str) {
+    let scope = request_scope(shared, owner, false);
     let request: Value = serde_json::from_str(json).unwrap_or_default();
-    if let Some(b64) = request["bodyBase64"].as_str() {
-        rest::external_raw(&request, b64_decode(b64), settle(shared, owner.to_owned(), id, true));
-    } else if let Some(body) = request["body"].as_str() {
-        rest::external_raw(
-            &request,
-            body.as_bytes().to_vec(),
-            settle(shared, owner.to_owned(), id, true),
-        );
-    } else {
-        rest::external(&request, settle(shared, owner.to_owned(), id, true));
-    }
+    let body = request["bodyBase64"]
+        .as_str()
+        .map(b64_decode)
+        .or_else(|| request["body"].as_str().map(|body| body.as_bytes().to_vec()));
+    let done = settle(shared, owner.to_owned(), scope.clone(), id, true);
+    rest::fetch_scoped(&request, body, scope, done);
 }
 
 pub(super) fn get_user(id: &str) -> Option<String> {
@@ -462,119 +631,168 @@ pub(super) fn pick_file(owner: &str, id: u32) {
     });
 }
 
-pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool, drop_id: u32) {
-    let plugin = owner.to_owned();
+#[derive(Clone)]
+pub struct FileRequest {
+    scope: RequestScope,
+    plugin: String,
+    id: u32,
+}
+
+impl FileRequest {
+    pub(super) fn new(shared: &Shared, owner: &str, id: u32) -> Self {
+        Self {
+            scope: request_scope(shared, owner, false),
+            plugin: owner.to_owned(),
+            id,
+        }
+    }
+
+    fn finish(self, payload: Value) {
+        // Recheck at worker delivery as well. The account can change even
+        // after a picker, waveform or native staging operation finished.
+        if self.scope.owner_alive() {
+            let json = if self.scope.active() {
+                payload.to_string()
+            } else {
+                String::new()
+            };
+            super::send(Task::NetworkReply(NetworkReply {
+                file: true,
+                scope: self.scope,
+                plugin: self.plugin,
+                id: self.id,
+                json,
+            }));
+        }
+    }
+
+    fn fail(self, error: impl AsRef<str>) {
+        self.finish(json!({"file":true,"error":error.as_ref()}));
+    }
+
+    pub(super) fn image(self, slot: images::Slot, job: images::Job) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("equicord-image".into())
+            .spawn(move || {
+                if !self.scope.active() {
+                    self.finish(Value::Null);
+                    return;
+                }
+                let result = job.run_while(|| self.scope.active()).map_err(|err| err.to_string());
+                if !self.scope.active() {
+                    drop(result);
+                    self.finish(Value::Null);
+                    return;
+                }
+                super::send(Task::Image {
+                    request: self,
+                    result,
+                    slot,
+                });
+            })?;
+        Ok(())
+    }
+
+    // Check again before copying pixels into either JS engine. A stale account
+    // only needs the empty settlement that releases the original promise.
+    pub(super) fn image_target(self) -> Option<(String, u32, RequestScope)> {
+        if !self.scope.active() {
+            self.finish(Value::Null);
+            return None;
+        }
+        Some((self.plugin, self.id, self.scope))
+    }
+}
+
+fn read_picked_files(paths: &[PathBuf], scope: &RequestScope, mut remaining: usize) -> std::io::Result<Vec<Value>> {
+    use std::io::{Error, Read};
+
+    let mut files = Vec::new();
+    for path in paths {
+        if !scope.active() {
+            return Err(Error::other("file request retired"));
+        }
+        let file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        if size > remaining as u64 {
+            return Err(Error::other("file is too large"));
+        }
+        // A chosen file can grow after the dialog closes. Bound the actual
+        // read and charge its real length to the shared selection budget.
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| Error::other("file is too large"))?;
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        files.push(json!({"name":name.unwrap_or_default(),"bytesBase64":b64_encode(&bytes)}));
+    }
+    Ok(files)
+}
+
+pub(super) fn pick_files(request: FileRequest, accept: &str, multiple: bool) {
     let extensions: Vec<String> = accept
         .split(',')
         .filter_map(|entry| entry.trim().strip_prefix('.'))
         .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
         .map(str::to_ascii_lowercase)
         .collect();
-    std::thread::spawn(move || {
-        let paths = if drop_id == 0 {
-            crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple)
-        } else {
-            crate::components::plugin_modal::take_voice_drop(&plugin, drop_id)
-                .filter(|path| {
-                    path.is_file()
-                        && path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
-                })
-                .into_iter()
-                .collect()
-        };
-        let mut remaining = 32 << 20;
-        let payload = if paths.is_empty() {
-            json!({ "file": true, "cancelled": true })
-        } else {
-            paths
-                .iter()
-                .map(|path| {
-                    let input = std::fs::File::open(path)?;
-                    if input.metadata()?.len() > remaining {
-                        return Err(std::io::Error::other("file is too large"));
-                    }
-                    let mut bytes = Vec::new();
-                    let size = input.take(remaining + 1).read_to_end(&mut bytes)?;
-                    remaining = remaining
-                        .checked_sub(size as u64)
-                        .ok_or_else(|| std::io::Error::other("file is too large"))?;
-                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-                    let mut file = json!({ "name": name.unwrap_or_default(), "bytesBase64": b64_encode(&bytes) });
-                    if audio
-                        && !multiple
-                        && let Some(meta) = plugins::voice_messages::metadata(&bytes)
-                    {
-                        file["audio"] = meta;
-                    }
-                    Ok(file)
-                })
-                .collect::<std::io::Result<Vec<Value>>>()
-                .map_or_else(
-                    |err| json!({ "file": true, "error": err.to_string() }),
-                    |files| json!({ "file": true, "files": files }),
-                )
-        };
-        super::send(Task::Settled {
-            plugin,
-            id,
-            json: payload.to_string(),
-        });
-    });
+    let worker = request.clone();
+    if std::thread::Builder::new()
+        .name("file-picker".into())
+        .spawn(move || {
+            if !worker.scope.active() {
+                return worker.finish(Value::Null);
+            }
+            let paths = crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple);
+            if paths.is_empty() {
+                return worker.finish(json!({"file":true,"cancelled":true}));
+            }
+            match read_picked_files(&paths, &worker.scope, audio_player::voice::FILE_LIMIT) {
+                Ok(files) => worker.finish(json!({"file":true,"files":files})),
+                Err(err) => worker.fail(err.to_string()),
+            }
+        })
+        .is_err()
+    {
+        request.fail("The file picker could not start.");
+    }
 }
 
 pub(super) fn read_upload(owner: &str, id: u32, upload: u32, offset: f64) {
     let plugin = owner.to_owned();
-    let path = crate::plugin_api::commands::UPLOADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(at, owner, _)| *at == u64::from(upload) && *owner == plugin)
-        .map(|(_, _, path)| path.clone());
-    std::thread::spawn(move || {
-        let chunk = path.map(|path| {
-            std::fs::File::open(path).and_then(|mut file| {
-                let size = file.metadata()?.len();
-                file.seek(SeekFrom::Start(offset as u64))?;
-                let mut chunk = Vec::new();
-                file.take(UPLOAD_CHUNK).read_to_end(&mut chunk)?;
-                Ok((size, chunk))
-            })
-        });
-        let payload = match chunk {
-            None => json!({ "file": true, "error": "the upload is gone" }),
-            Some(Ok((size, chunk))) => {
-                UPLOAD_CHUNKS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((plugin.clone(), id), chunk);
-                json!({ "file": true, "size": size })
-            }
-            Some(Err(err)) => json!({ "file": true, "error": err.to_string() }),
+    let settle = move |result: Result<u64, &'static str>| {
+        let payload = match result {
+            Ok(size) => json!({ "file": true, "size": size }),
+            Err(err) => json!({ "file": true, "error": err }),
         };
         super::send(Task::Settled {
             plugin,
             id,
             json: payload.to_string(),
+        })
+    };
+    let read = match commands::UploadRead::reserve(owner, upload, offset) {
+        Ok(read) => read,
+        Err(err) => {
+            settle(Err(err));
+            return;
+        }
+    };
+    if std::thread::Builder::new()
+        .spawn(move || read.deliver(id, settle))
+        .is_err()
+    {
+        super::send(Task::Settled {
+            plugin: owner.to_owned(),
+            id,
+            json: json!({ "file": true, "error": "the file worker could not start" }).to_string(),
         });
-    });
+    }
 }
 
 pub(super) fn take_upload_chunk(owner: &str, id: u32) -> Vec<u8> {
-    UPLOAD_CHUNKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(owner.to_owned(), id))
-        .unwrap_or_default()
-}
-
-pub(super) fn clear_upload_chunks(owner: &str) {
-    UPLOAD_CHUNKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(name, _), _| name != owner);
+    commands::take_chunk(owner, id)
 }
 
 pub(super) fn save_file(owner: &str, id: u32, default_name: String, content: String) {
@@ -595,25 +813,71 @@ pub(super) fn save_file(owner: &str, id: u32, default_name: String, content: Str
     });
 }
 
-pub(super) const ATTACHMENT_LIMIT: usize = 25 << 20;
+pub(super) fn analyze_voice_message(request: FileRequest, bytes: Option<&[u8]>) {
+    let worker = request.clone();
+    if let Err(error) = audio_player::voice::analyze(
+        &request.plugin,
+        request.id,
+        request.scope.clone(),
+        bytes.unwrap_or_default(),
+        move |result| match result {
+            Ok(value) => worker.finish(json!({"file":true,"value":value})),
+            Err(error) => worker.fail(error),
+        },
+    ) {
+        request.fail(error);
+    }
+}
 
-pub(super) fn attach_image(owner: &str, id: u32, channel: &str, bytes: Option<Vec<u8>>, name: String) {
-    let plugin = owner.to_owned();
-    let channel = channel.parse().unwrap_or_default();
-    std::thread::spawn(move || {
-        let result = bytes
-            .ok_or_else(|| "Image exceeds 25 MiB".to_string())
-            .and_then(|bytes| crate::plugin_api::composer::attach_image(channel, &bytes, &name));
-        let payload = match result {
-            Ok(()) => json!({"file":true,"saved":true}),
-            Err(error) => json!({"file":true,"error":error}),
-        };
-        super::send(Task::Settled {
-            plugin,
-            id,
-            json: payload.to_string(),
-        });
-    });
+pub(super) fn stage_attachment(
+    request: FileRequest,
+    channel: &str,
+    bytes: Option<&[u8]>,
+    name: Option<String>,
+    voice: Option<&str>,
+) {
+    use crate::plugin_api::composer;
+    use crate::plugin_api::composer::ledger::Voice;
+
+    let Some(bytes) = bytes else {
+        return request.fail("Attachment exceeds 25 MiB");
+    };
+    let voice = match (voice, name.as_deref()) {
+        (None, _) => None,
+        (Some(meta), Some(name)) => match Voice::parse(meta, name) {
+            Ok(voice) => Some(voice),
+            Err(error) => return request.fail(error),
+        },
+        (Some(_), None) => return request.fail("A voice message needs a filename."),
+    };
+    // Reserve the exact mounted editor, then recheck the caller. Decoding
+    // and reserving a large file may already have spanned an account change.
+    let target = match composer::attachment_target(&request.plugin, channel, bytes.len(), request.scope.clone()) {
+        Ok(target) => target,
+        Err(error) => return request.fail(error),
+    };
+    if !request.scope.active() {
+        return request.finish(Value::Null);
+    }
+    let worker = request.clone();
+    let owner = request.plugin.clone();
+    let bytes = bytes.to_vec();
+    if std::thread::Builder::new()
+        .name("composer-attachment".into())
+        .spawn(move || {
+            let result = match name {
+                Some(name) => composer::attach_file(target, &owner, &name, bytes, voice),
+                None => composer::attach_image(target, &owner, bytes),
+            };
+            match result {
+                Ok(()) => worker.finish(json!({"file":true,"saved":true})),
+                Err(error) => worker.fail(error),
+            }
+        })
+        .is_err()
+    {
+        request.fail("Could not start attachment staging.");
+    }
 }
 
 pub(super) fn save_bytes(owner: &str, id: u32, default_name: String, bytes: Vec<u8>, open_text: bool, reveal: bool) {
@@ -702,17 +966,18 @@ pub(super) fn dispatch_local(event: &str, data: &str) -> Option<String> {
     crate::api::gateway::dispatch_local(event, data).err()
 }
 
-pub(super) fn send_bot_message(channel_id: &str, message: &str) -> String {
+pub(super) fn send_bot_message(shared: &Shared, owner: &str, channel_id: &str, message: &str) -> String {
     let message = serde_json::from_str(message).unwrap_or_default();
-    crate::plugin_api::commands::send_bot_message(channel_id, &message).to_string()
+    crate::plugin_api::commands::send_bot_message_scoped(channel_id, &message, || request_scope(shared, owner, false))
+        .to_string()
 }
 
 pub(super) fn generate_id() -> String {
     crate::plugin_api::commands::generate_id()
 }
 
-pub(super) fn take_command_args(content: &str) -> Option<String> {
-    crate::plugin_api::commands::take_native_args(content)
+pub(super) fn take_command_args(owner: &str, content: &str) -> Option<String> {
+    commands::take_native_args(owner, content)
 }
 
 pub(super) fn list_commands() -> String {
@@ -728,10 +993,11 @@ pub(super) fn data_store_op(store: Option<&str>, op: &str, payload: &str) -> Str
     .to_string()
 }
 
-pub(super) fn notification_op(op: &str, payload: &str) -> String {
+pub(super) fn notification_op(owner: &str, op: &str, payload: &str) -> String {
     let payload: Value = serde_json::from_str(payload).unwrap_or_default();
     match op {
-        "show" => json!(crate::plugin_api::notifications::show_rich(&payload)).to_string(),
+        "show" => json!(crate::plugin_api::notifications::show_for(owner, &payload)).to_string(),
+        "active" => json!(crate::plugin_api::notifications::active_ids(owner)).to_string(),
         "openLog" => {
             crate::components::settings::tabs::equicord::open_notification_log();
             Value::Null.to_string()
@@ -763,12 +1029,67 @@ pub(super) fn member_decorator_op(owner: &str, op: &str, payload: &str) -> Strin
             member_list_decorators::unregister(owner, payload["identifier"].as_str().unwrap_or_default());
         }
         "answer" => {
-            for row in payload.as_array().into_iter().flatten() {
-                member_list_decorators::answer(owner, row);
+            let accepted: Vec<_> = payload
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| member_list_decorators::answer(owner, row))
+                .collect();
+            return json!(accepted).to_string();
+        }
+        "setDmListOrder" | "setChannelListOrder" => {
+            let result = if op == "setDmListOrder" {
+                member_list_decorators::dm_order::set(owner, &payload)
+            } else {
+                member_list_decorators::channel_order::set(owner, &payload)
+            };
+            return match result {
+                Ok(()) => json!({ "ok": true }),
+                Err(error) => json!({ "error": error }),
+            }
+            .to_string();
+        }
+        "clearChannelListOrder" => member_list_decorators::channel_order::clear_owner(owner),
+        "clearDmListOrder" => member_list_decorators::dm_order::clear_owner(owner),
+        "channelLeadingIcon" => {
+            return payload["icon"]
+                .as_str()
+                .and_then(member_list_decorators::channel_icons::resolve)
+                .is_some()
+                .to_string();
+        }
+        "typingDotsAvailable" => return json!(member_list_decorators::typing_dots::ready()).to_string(),
+        "dmTypingDotsAvailable" => return json!(member_list_decorators::rows::dm_dots_ready()).to_string(),
+        "refreshDm" => {
+            if let Some(channel) = payload["channelId"]
+                .as_str()
+                .filter(|id| !id.starts_with(['+', '0']))
+                .and_then(|id| id.parse().ok())
+                .filter(|&id| crate::plugin_api::extensions::is_snowflake(id))
+            {
+                member_list_decorators::refresh_dm(channel);
             }
         }
+        "refreshChannel" if payload.get("channelId").is_none() => member_list_decorators::refresh_channels(None),
+        "refreshChannel" => {
+            if let Some(channel) = payload["channelId"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .filter(|id| *id != 0)
+            {
+                member_list_decorators::refresh_channels(Some(channel));
+            }
+        }
+        "refresh" if payload.is_object() && payload.get("userId").is_none() => member_list_decorators::refresh(None),
         "refresh" => {
-            member_list_decorators::refresh(payload["userId"].as_str().and_then(|id| id.parse().ok()));
+            if let Some(user) = payload["userId"]
+                .as_str()
+                .filter(|id| !id.starts_with(['+', '0']))
+                .and_then(|id| id.parse().ok())
+                .filter(|&id| crate::plugin_api::extensions::is_snowflake(id))
+            {
+                member_list_decorators::refresh(Some(user));
+            }
         }
         _ => {}
     }
@@ -874,9 +1195,9 @@ pub(super) fn plugin_info(shared: &Shared, name: Option<&str>) -> String {
     json!({
         "name": plugin.name,
         "description": plugin.description,
+"searchTerms":plugin.search_terms,
         "authors": plugin.authors.iter().map(|dev| json!({ "name": dev.name, "id": dev.id.to_string() })).collect::<Vec<_>>(),
         "tags": plugin.tags,
-        "searchTerms": plugin.search_terms,
         "required": plugin.required,
         "enabledByDefault": plugin.enabled_by_default,
         "requiresRestart": plugin.restart_needed,
@@ -919,9 +1240,10 @@ pub(super) fn gateway_op_name(code: f64) -> &'static str {
     }
 }
 
-pub(super) fn send_gateway(op: u8, d_json: &str) -> String {
+pub(super) fn send_gateway(shared: &Shared, owner: &str, op: u8, d_json: &str) -> String {
+    let scope = request_scope(shared, owner, op == 3);
     let d: Value = serde_json::from_str(d_json).unwrap_or(Value::Null);
-    match crate::api::gateway::enqueue_send(op, &d) {
+    match gateway::enqueue_scoped(op, &d, scope) {
         Ok(()) => json!({ "ok": true }),
         Err(error) => json!({ "error": error }),
     }
@@ -939,9 +1261,27 @@ pub(super) fn overlay(owner: &str, frame: &str) -> String {
     crate::plugin_api::overlay::update(owner, frame)
 }
 
-pub(super) fn extension_op(owner: &str, op: &str, payload: &str) -> String {
+pub(super) fn extension_op(shared: &Shared, owner: &str, op: &str, payload: &str) -> String {
     let payload: Value = serde_json::from_str(payload).unwrap_or_default();
     match op {
+        "playbackSubscription" => Value::from(super::playback::subscribe()),
+        "registerShortcut" if !shared.running.lock().unwrap_or_else(|e| e.into_inner()).contains(owner) => {
+            json!({ "error": "register shortcuts while the plugin is running" })
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        "shortcutsAvailable" => Value::Bool(super::shortcuts::available()),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        "registerShortcut" => match super::shortcuts::register(owner, &payload) {
+            Ok(()) => json!({ "ok": true }),
+            Err(error) => json!({ "error": error }),
+        },
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        "unregisterShortcut" => {
+            if let Some(id) = payload["id"].as_str() {
+                super::shortcuts::remove(owner, Some(id));
+            }
+            Value::Null
+        }
         "register" => {
             let slot = payload["slot"].as_str().unwrap_or_default();
             let target = payload["target"].as_str().unwrap_or_default();
@@ -965,11 +1305,12 @@ pub(super) fn extension_op(owner: &str, op: &str, payload: &str) -> String {
             let patch = payload["patch"].clone();
             json!({ "ok": crate::plugin_api::extensions::update(owner, slot, target, id, patch) })
         }
-        "list" => crate::plugin_api::extensions::list(
+        "list" => crate::plugin_api::extensions::list_for(
+            Some(owner),
             payload["slot"].as_str().filter(|s| !s.is_empty()),
             payload["target"].as_str().filter(|s| !s.is_empty()),
         ),
-        "counts" => crate::plugin_api::extensions::counts(),
+        "counts" => crate::plugin_api::extensions::counts_for(Some(owner)),
         "addNicknameIcon" => {
             let priority = match payload["priority"].as_str() {
                 Some("Infinity") => f64::INFINITY,
@@ -1083,13 +1424,13 @@ pub(super) fn notice_op(owner: &str, op: &str, payload: &str) -> String {
 pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) -> String {
     let payload: Value = serde_json::from_str(payload).unwrap_or_default();
     match op {
+        "colorTokens" => json!({"value":crate::components::theme_engine::color_tokens()}),
         "getQuickCss" => json!({ "value": crate::api::styles::get_quick_css() }),
         "setQuickCss" => match crate::api::styles::set_quick_css(payload["css"].as_str().unwrap_or_default()) {
             Ok(()) => json!({ "ok": true }),
             Err(error) => json!({ "error": error }),
         },
         "listThemes" => json!({ "value": crate::api::styles::list_themes() }),
-        "colorTokens" => json!({ "value": crate::components::theme_engine::color_tokens() }),
         "readTheme" => match crate::api::styles::read_theme(payload["name"].as_str().unwrap_or_default()) {
             Ok(css) => json!({ "value": css }),
             Err(error) => json!({ "error": error }),
@@ -1132,27 +1473,6 @@ pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) ->
     .to_string()
 }
 
-pub(super) fn finish_user_settings(shared: &Shared, account: Option<String>, result: Result<String, String>) {
-    let json = match crate::plugin_api::user_settings::fill_proto(account.as_deref(), result) {
-        Ok(loaded) => json!({ "value": loaded }),
-        Err(error) => json!({ "error": error }),
-    }
-    .to_string();
-    let waiters = shared
-        .user_settings_waiters
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&account)
-        .unwrap_or_default();
-    for (plugin, id) in waiters {
-        super::send(Task::Settled {
-            plugin,
-            id,
-            json: json.clone(),
-        });
-    }
-}
-
 pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: &str) -> String {
     let payload: Value = serde_json::from_str(payload).unwrap_or_default();
     match op {
@@ -1161,6 +1481,10 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
         }
         "getAll" => json!({ "value": crate::plugin_api::user_settings::get_all() }),
         "getProto" => json!({ "value": crate::plugin_api::user_settings::get_proto() }),
+        "getGuildFolders" => json!({ "value": crate::plugin_api::user_settings::guild_folders() }),
+        "getGuildFoldersForUpdate" => {
+            crate::plugin_api::user_settings::update_snapshot("guildFolders", "folders", true)
+        }
         "nativeLabels" => crate::plugin_api::localization::native_labels(&payload),
         "definitions" => json!({ "value": crate::plugin_api::user_settings::definitions() }),
         "getSetting" => json!({
@@ -1169,6 +1493,11 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
                 payload["name"].as_str().unwrap_or_default()
             )
         }),
+        "getSettingForUpdate" => crate::plugin_api::user_settings::update_snapshot(
+            payload["group"].as_str().unwrap_or_default(),
+            payload["name"].as_str().unwrap_or_default(),
+            false,
+        ),
         "updateGroup" => crate::plugin_api::user_settings::update_group(
             payload["group"].as_str().unwrap_or_default(),
             &payload["fields"],
@@ -1214,19 +1543,66 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
     .to_string()
 }
 
-pub(super) fn audio_op(shared: &Shared, owner: &str, op: &str, id: u32, value: &str) {
-    let mut explicit_speed = false;
-    let op = if op == "preview" {
-        (!value.is_empty() && value.len() <= (32usize << 20).div_ceil(3) * 4)
-            .then(|| audio_player::Op::Preview(value.to_owned()))
-    } else {
-        let data: Value = serde_json::from_str(value).unwrap_or_default();
-        explicit_speed = data["explicitSpeed"] == true;
-        audio_player::Op::read(op, &data)
+#[cfg(windows)]
+pub(super) fn prepare_voice_preview(
+    shared: &Shared,
+    owner: &str,
+    id: u32,
+    bytes: Option<&[u8]>,
+) -> Option<&'static str> {
+    let scope = request_scope(shared, owner, false);
+    let clip = match audio_player::voice::Preview::new(owner, id, scope.clone(), bytes.unwrap_or_default()) {
+        Ok(clip) => clip,
+        Err(error) => return Some(error),
     };
     let mut queue = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(op) = op.filter(|_| queue.len() < MOST_AUDIO_OPS) {
-        queue.push_back((owner.to_owned(), id, op, explicit_speed));
+    if queue.len() >= MOST_AUDIO_OPS {
+        return Some("The audio player is busy.");
+    }
+    queue.push_back((owner.to_owned(), id, audio_player::Op::Preview(clip), scope));
+    None
+}
+
+pub(super) fn audio_op(shared: &Shared, owner: &str, op: &str, id: u32, value: &str) {
+    let value = serde_json::from_str(value).unwrap_or_default();
+    let Some(op) = audio_player::Op::read(op, &value) else {
+        return;
+    };
+    let scope = request_scope(shared, owner, false);
+    let mut queue = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= MOST_AUDIO_OPS {
+        if op != audio_player::Op::Delete || !scope.active() {
+            return;
+        }
+        // JS has already rejected this player's pending reads on deletion.
+        // Preserve the order of all other players, including reused IDs.
+        let before = queue.len();
+        queue.retain(|(other, player, _, _)| other != owner || *player != id);
+        if queue.len() == before {
+            // An open preview can still hold its entire reservation while the
+            // queue is full of other players. Reserve one cleanup slot per clip.
+            #[cfg(windows)]
+            let reserved = before < MOST_AUDIO_OPS + audio_player::voice::MAX_JOBS
+                && audio_player::voice::Preview::reserved(owner, id);
+            #[cfg(not(windows))]
+            let reserved = false;
+            if !reserved {
+                return;
+            }
+        }
+    }
+    queue.push_back((owner.to_owned(), id, op, scope));
+}
+
+pub(super) fn next_audio(shared: &Shared) -> Option<AudioRequest> {
+    loop {
+        let (owner, id, op, scope) = shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
+        if scope.active() {
+            return Some((owner, id, op, scope));
+        }
+        if let Some((target, kind)) = op.cancelled(id) {
+            super::audio_event(&owner, target, kind, Value::Null, &scope);
+        }
     }
 }
 
@@ -1397,18 +1773,69 @@ pub(super) fn natives() -> Vec<&'static str> {
     plugins::natives::names()
 }
 
-pub(super) fn call_native(owner: &str, name: &str, args: &str) -> String {
-    if matches!(name, "voiceMessageReply" | "voiceRecording") && owner != "VoiceMessages" {
-        return json!({"error": "Only VoiceMessages can access the recorder or current reply"}).to_string();
-    }
+pub(super) fn call_native(shared: &Shared, owner: &str, name: &str, args: &str) -> String {
     if name == "restoreVoicePlayback" && owner != "VoiceMessagesInBackground" {
         return json!({"error": "Only VoiceMessagesInBackground can resume a voice message"}).to_string();
     }
     if name == "messageLoggerFiles" && owner != "MessageLogger" {
         return json!({"error": "Only MessageLogger can manage its archive"}).to_string();
     }
-    let args = serde_json::from_str(args).unwrap_or_default();
-    match plugins::natives::call(name, &args) {
+    let mut args: Value = serde_json::from_str(args).unwrap_or_default();
+    if name == "removeComposerAttachment" {
+        let Some(input) = args.as_array_mut().filter(|args| args.len() == 2) else {
+            return json!({"error": "expected a channel and staging key"}).to_string();
+        };
+        input.push(Value::String(owner.to_owned()));
+    }
+    // The tray marks which rows this plugin staged, so it needs the caller.
+    if name == "getComposerAttachments"
+        && let Some(input) = args.as_array_mut().filter(|args| args.len() == 1)
+    {
+        input.push(Value::String(owner.to_owned()));
+    }
+    // Only the bridge knows which plugin owns the control or queued picker.
+    if name == "finishComposerSubmit" {
+        let Some(input) = args.as_array_mut().filter(|args| args.len() == 2) else {
+            return json!({"error": "expected a submit ticket and acknowledgment"}).to_string();
+        };
+        input.push(Value::String(owner.to_owned()));
+    }
+    if name == "toggleQuickSwitcher"
+        && let Some(input) = args.as_array_mut()
+        && input.is_empty()
+    {
+        input.push(Value::Null);
+    }
+    if matches!(name, "collapseAllFolders" | "toggleFolder" | "setFolderExpanded") {
+        let expected = match name {
+            "collapseAllFolders" => 0,
+            "toggleFolder" => 1,
+            _ => 2,
+        };
+        let Some(input) = args.as_array_mut().filter(|args| args.len() == expected) else {
+            return json!({"error": "unexpected folder action arguments"}).to_string();
+        };
+        input.push(Value::String(owner.to_owned()));
+    }
+    if matches!(
+        name,
+        "toggleQuickSwitcher"
+            | "openGoLive"
+            | "openCaptureSourcePicker"
+            | "captureSourceSelection"
+            | "selectCaptureSource"
+            | "setVoicePanel"
+            | "controlVoiceMessage"
+            | "controlAudioPlayback"
+            | "controlVideo"
+            | "openUserSettings"
+    ) {
+        let Some(input) = args.as_array_mut().filter(|args| args.len() == 1) else {
+            return json!({"error": "expected one native action argument"}).to_string();
+        };
+        input.push(Value::String(owner.to_owned()));
+    }
+    match plugins::natives::call_scoped(name, &args, || request_scope(shared, owner, false)) {
         Ok(value) => json!({ "value": value }),
         Err(error) => json!({ "error": error }),
     }
@@ -1447,6 +1874,12 @@ pub(super) fn focus_target_json(target: crate::plugin_api::surface_classes::Focu
 }
 
 pub(super) fn release_owner(shared: &Shared, name: &str) {
+    shared
+        .request_owners
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name);
+    gateway::discard_stale_sends();
     crate::components::settings::set_tab(name, false);
     for surface in crate::plugin_api::surface_classes::release(name) {
         super::send(Task::RefreshSurface {
@@ -1480,7 +1913,6 @@ pub(super) fn release_owner(shared: &Shared, name: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(owner, ..)| owner != name);
     shared.settings.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
-    clear_upload_chunks(name);
     clear_registries(name);
 }
 
@@ -1493,17 +1925,36 @@ pub(super) fn clear_registries(name: &str) {
     crate::plugin_api::badges::clear_owner(name);
     crate::plugin_api::nickname_icons::clear_owner(name);
     crate::plugin_api::profile_sections::clear_owner(name);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        super::shortcuts::remove(name, None);
+        crate::patches::instant_screenshare::release_owner(name);
+        crate::patches::window_action::release_owner(name);
+        if name == "BetterFolders" {
+            crate::patches::better_folders::selection::cancel();
+        }
+        crate::patches::vc_panel_settings::release_owner(name);
+        crate::plugin_api::video_playback::release_owner(name);
+        crate::plugin_api::voice_playback::release_owner(name);
+    }
     crate::plugin_api::member_list_decorators::clear_owner(name);
     crate::plugin_api::extensions::clear_owner(name);
+    crate::plugin_api::context_menu::clear_owner(name);
     crate::plugin_api::overlay::update(name, "[]");
     crate::plugin_api::notices::clear_owner(name);
     crate::api::styles::clear_owner(name);
+    crate::plugin_api::composer::release_owner(name);
+    crate::patches::edit_attachments::paste::listen(name, false);
+    crate::plugin_api::notifications::release_owner(name);
     crate::plugin_api::audio_player::clear_owner(name);
     crate::api::local_net::clear_owner(name);
     crate::components::plugin_modal::clear_owner(name);
 }
 
 pub(super) fn drop_shared(shared: &Shared, names: impl IntoIterator<Item = &'static str>) {
+    shared.request_owners.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    gateway::discard_stale_sends();
+    super::SUBMIT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     for (id, _) in shared.subscriptions.lock().unwrap_or_else(|e| e.into_inner()).values() {
         gateway::remove(*id);
     }
@@ -1511,7 +1962,7 @@ pub(super) fn drop_shared(shared: &Shared, names: impl IntoIterator<Item = &'sta
     super::TOOLBOX.lock().unwrap_or_else(|error| error.into_inner()).clear();
     shared.settings.lock().unwrap_or_else(|e| e.into_inner()).clear();
     for name in names {
-        clear_upload_chunks(name);
+        crate::plugin_api::surface_classes::release(name);
         clear_registries(name);
     }
 }
@@ -1572,7 +2023,16 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         }
         "host.requestId" => json!(request_id(shared)),
         "host.request" => {
-            request(shared, owner, u32_arg(0), str_arg(1));
+            request(shared, owner, u32_arg(0), str_arg(1), bool_arg(2));
+            Value::Null
+        }
+        "host.jumpToMessageAsync" => {
+            jump_to_message(shared, owner, u32_arg(0), str_arg(1), str_arg(2), str_arg(3));
+            Value::Null
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        "host.voiceAudioDeviceRequest" => {
+            voice_audio_device_request(shared, owner, u32_arg(0), str_arg(1));
             Value::Null
         }
         "host.fetch" => {
@@ -1585,11 +2045,15 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.pickFiles" => {
-            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3), u32_arg(4));
+            pick_files(FileRequest::new(shared, owner, u32_arg(0)), str_arg(1), bool_arg(2));
             Value::Null
         }
         "host.readUpload" => {
             read_upload(owner, u32_arg(0), u32_arg(1), f64_arg(2));
+            Value::Null
+        }
+        "host.releaseUpload" => {
+            commands::release_upload(owner, u32_arg(0));
             Value::Null
         }
         "host.takeUploadChunk" => Value::String(b64_encode(&take_upload_chunk(owner, u32_arg(0)))),
@@ -1597,12 +2061,31 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             save_file(owner, u32_arg(0), str_arg(1).to_owned(), str_arg(2).to_owned());
             Value::Null
         }
-        "host.attachImage" => {
+        "host.analyzeVoiceMessage" => {
+            let request = FileRequest::new(shared, owner, u32_arg(0));
+            let encoded = str_arg(1);
+            let bytes = (encoded.len() <= audio_player::voice::FILE_LIMIT.div_ceil(3) * 4).then(|| b64_decode(encoded));
+            analyze_voice_message(request, bytes.as_deref());
+            Value::Null
+        }
+        #[cfg(windows)]
+        "host.prepareVoicePreview" => {
+            let encoded = str_arg(1);
+            let bytes = (encoded.len() <= audio_player::voice::FILE_LIMIT.div_ceil(3) * 4).then(|| b64_decode(encoded));
+            json!(prepare_voice_preview(shared, owner, u32_arg(0), bytes.as_deref()))
+        }
+        "host.stageAttachment" => {
+            let request = FileRequest::new(shared, owner, u32_arg(0));
             let encoded = str_arg(2);
-            let bytes = (encoded.len() <= ATTACHMENT_LIMIT.div_ceil(3) * 4)
-                .then(|| b64_decode(encoded))
-                .filter(|bytes| bytes.len() <= ATTACHMENT_LIMIT);
-            attach_image(owner, u32_arg(0), str_arg(1), bytes, str_arg(3).to_owned());
+            let bytes = (encoded.len() <= crate::plugin_api::composer::ATTACHMENT_LIMIT.div_ceil(3) * 4)
+                .then(|| b64_decode(encoded));
+            stage_attachment(
+                request,
+                str_arg(1),
+                bytes.as_deref(),
+                opt_str(3).map(str::to_owned),
+                opt_str(4),
+            );
             Value::Null
         }
         "host.saveBytes" => {
@@ -1618,30 +2101,16 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.image" => {
-            let id = u32_arg(0);
+            let request = FileRequest::new(shared, owner, u32_arg(0));
             let op = str_arg(1);
             let items = args.get(2).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let width = u32_arg(3);
             let height = u32_arg(4);
-            match crate::plugin_api::images::stardust::prepare(op, items, width, height) {
-                Ok((slot, job)) => {
-                    let plugin = owner.to_owned();
-                    if let Err(err) = std::thread::Builder::new()
-                        .name("equicord-image".into())
-                        .spawn(move || {
-                            let result = job.run().map_err(|err| err.to_string());
-                            super::send(Task::Image {
-                                plugin,
-                                id,
-                                result,
-                                slot,
-                            });
-                        })
-                    {
-                        return Ok(json!({ "error": err.to_string() }));
-                    }
-                    Value::Null
-                }
+            match images::stardust::prepare(op, items, width, height) {
+                Ok((slot, job)) => match request.image(slot, job) {
+                    Ok(()) => Value::Null,
+                    Err(err) => json!({ "error": err.to_string() }),
+                },
                 Err(error) => json!({ "error": error }),
             }
         }
@@ -1669,12 +2138,12 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.dispatchLocal" => dispatch_local(str_arg(0), str_arg(1)).map_or(Value::Null, Value::String),
-        "host.sendBotMessage" => Value::String(send_bot_message(str_arg(0), str_arg(1))),
+        "host.sendBotMessage" => Value::String(send_bot_message(shared, owner, str_arg(0), str_arg(1))),
         "host.generateId" => Value::String(generate_id()),
-        "host.takeCommandArgs" => take_command_args(str_arg(0)).map_or(Value::Null, Value::String),
+        "host.takeCommandArgs" => take_command_args(owner, str_arg(0)).map_or(Value::Null, Value::String),
         "host.listCommands" => Value::String(list_commands()),
         "host.dataStoreOp" => Value::String(data_store_op(opt_str(0), str_arg(1), str_arg(2))),
-        "host.notificationOp" => Value::String(notification_op(str_arg(0), str_arg(1))),
+        "host.notificationOp" => Value::String(notification_op(owner, str_arg(0), str_arg(1))),
         "host.memberDecoratorOp" => Value::String(member_decorator_op(owner, str_arg(0), str_arg(1))),
         "host.badgeOp" => Value::String(badge_op(owner, str_arg(0), str_arg(1))),
         "host.settingsTab" => Value::Bool(settings_tab(owner, str_arg(0))),
@@ -1687,10 +2156,10 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         }
         "host.syncOp" => Value::String(sync_op(str_arg(0), str_arg(1))),
         "host.gatewayOpName" => Value::String(gateway_op_name(f64_arg(0)).to_owned()),
-        "host.sendGateway" => Value::String(send_gateway(u32_arg(0) as u8, str_arg(1))),
+        "host.sendGateway" => Value::String(send_gateway(shared, owner, u32_arg(0) as u8, str_arg(1))),
         "host.updateMessage" => Value::Bool(update_message(str_arg(0), str_arg(1), str_arg(2))),
         "host.overlay" => Value::String(overlay(owner, str_arg(0))),
-        "host.extensionOp" => Value::String(extension_op(owner, str_arg(0), str_arg(1))),
+        "host.extensionOp" => Value::String(extension_op(shared, owner, str_arg(0), str_arg(1))),
         "host.noticeOp" => Value::String(notice_op(owner, str_arg(0), str_arg(1))),
         "host.styleOp" => Value::String(style_op(shared, owner, str_arg(0), str_arg(1))),
         "host.userSettingsOp" => Value::String(user_settings_op(shared, owner, str_arg(0), str_arg(1))),
@@ -1705,7 +2174,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.localSocketOp" => Value::String(local_socket_op(owner, str_arg(0), str_arg(1))),
         "host.modalOp" => Value::String(modal_op(owner, str_arg(0), str_arg(1))),
         "host.natives" => json!(natives()),
-        "host.callNative" => Value::String(call_native(owner, str_arg(0), str_arg(1))),
+        "host.callNative" => Value::String(call_native(shared, owner, str_arg(0), str_arg(1))),
         _ => return Err(format!("unknown host method: {method}")),
     })
 }
@@ -1732,4 +2201,328 @@ pub(super) fn public_fetch(request: &Value, allow: impl FnOnce(&str, &str) -> bo
     let mut response = crate::api::fetch::send(request, body, crate::api::fetch::Mode::Plugin)?;
     response.headers.remove("set-cookie");
     Ok(json!({"status": response.status, "headers": response.headers, "body": STANDARD.encode(response.bytes)}))
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use crate::api::state;
+    use crate::bridge::{TASKS, engine::Engine, parse};
+
+    #[test]
+    fn saturated_audio_queue_coalesces_only_the_deleted_owners_player() {
+        use audio_player::Op;
+        let _home = settings_model::tests::Home::new("audio-full");
+        let shared = Shared::default();
+        audio_op(&shared, "First", "play", 1, "null");
+        audio_op(&shared, "Second", "play", 1, "null");
+        audio_op(&shared, "First", "pause", 1, "null");
+        audio_op(&shared, "First", "pause", 2, "null");
+        for _ in 4..MOST_AUDIO_OPS {
+            audio_op(&shared, "Other", "stop", 3, "null");
+        }
+        audio_op(&shared, "First", "delete", 1, "null");
+        let queue = shared.audio.lock().unwrap();
+        assert_eq!(queue.len(), MOST_AUDIO_OPS - 1);
+        assert!(matches!(&queue[0], (owner, 1, Op::Play { .. }, _) if owner == "Second"));
+        assert!(matches!(&queue[1], (owner, 2, Op::Pause, _) if owner == "First"));
+        assert!(matches!(queue.back(), Some((owner, 1, Op::Delete, _)) if owner == "First"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_preview_cleanup_slots_only_cover_live_reservations() {
+        use audio_player::{Op, voice};
+        if !voice::available() {
+            return;
+        }
+        let _home = settings_model::tests::Home::new("voice-preview-full");
+        let shared = Shared::default();
+        let open = |id| {
+            assert_eq!(prepare_voice_preview(&shared, "Clip", id, Some(&[1])), None);
+            let (_, _, preview, _) = next_audio(&shared).unwrap();
+            preview
+        };
+        let first = open(1);
+        let second = open(2);
+        for _ in 0..MOST_AUDIO_OPS {
+            audio_op(&shared, "Other", "pause", 1, "null");
+        }
+        let len = || shared.audio.lock().unwrap().len();
+        audio_op(&shared, "Unrelated", "delete", 1, "null");
+        audio_op(&shared, "Clip", "delete", 3, "null");
+        assert_eq!(len(), MOST_AUDIO_OPS);
+        for id in [1, 2, 2] {
+            audio_op(&shared, "Clip", "delete", id, "null");
+        }
+        assert_eq!(len(), MOST_AUDIO_OPS + 2);
+        let mut queue = shared.audio.lock().unwrap();
+        assert!(matches!(queue.pop_back(), Some((owner, 2, Op::Delete, _)) if owner == "Clip"));
+        assert!(matches!(queue.pop_back(), Some((owner, 1, Op::Delete, _)) if owner == "Clip"));
+        drop(queue);
+        state::reset();
+        audio_op(&shared, "Clip", "delete", 1, "null");
+        assert_eq!(len(), MOST_AUDIO_OPS);
+        drop((first, second));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_preview_waits_for_a_user_action_and_releases_its_private_player() {
+        use audio_player::{Op, take_ops, voice};
+        if !voice::available() {
+            return;
+        }
+        let home = settings_model::tests::Home::new("voice-preview-bridge");
+        state::reset();
+        plugins::natives::register("canPreviewVoiceMessage", |_| Ok(json!(true)));
+        let source = parse(
+            r#"
+            // @name PreviewWorker
+            // @enabled true
+            let clip;
+            const save = (key, value) => equicord.storage.set(key, value);
+            equicord.definePlugin({
+                start() {
+                    const audio = equicord.audio;
+                    audio.addAudioProcessor("spy", () => save("leaked", true));
+                    try { audio.createVoicePreview("wrong"); } catch (e) { save("type", e instanceof TypeError); }
+                    try { audio.createVoicePreview(new Uint8Array(0)); } catch (e) { save("empty", e instanceof RangeError); }
+                    clip = audio.createVoicePreview(new Uint8Array([1,2,3]), { onEnded: () => save("ended", true) });
+                    save("private", !("audio" in clip) && !("samples" in clip) && !("volume" in clip));
+                    clip.waveform.then(value => save("waveform", value));
+                },
+                gateway: {
+                    CLICK() { clip.seek(1); clip.play(); clip.pause(); },
+                    CLOSE() {
+                        clip.delete();
+                        clip.delete();
+                        try { clip.play(); } catch (_) { save("disposed", clip.time === null); }
+                    },
+                }
+            });
+            "#,
+            false,
+        )
+        .unwrap();
+        take_ops();
+        let mut engine = Engine::new().unwrap();
+        engine.load(source);
+        engine.handle(Task::Wake);
+        let ops = take_ops();
+        assert!(
+            matches!(ops.as_slice(), [(owner, 1, Op::Preview(_))] if owner == "PreviewWorker"),
+            "{ops:?}"
+        );
+        assert_eq!(ops[0].2.cancelled(1), Some((1, "expired")));
+        let event = |kind, data: &str| Task::AudioEvent {
+            plugin: "PreviewWorker".into(),
+            id: 1,
+            kind,
+            data: data.into(),
+            scope: RequestScope::account(),
+        };
+        let action = |name: &str| Task::After {
+            event: name.into(),
+            data: "{}".into(),
+            account: None,
+        };
+        let commands = || take_ops().into_iter().map(|(_, _, op)| op).collect::<Vec<_>>();
+        engine.handle(event("loaded", "null"));
+        assert_eq!(commands(), [Op::GetWaveform { request: 1 }]);
+        engine.handle(event("state", r#"{"waveform":"AP8="}"#));
+        assert!(commands().is_empty());
+        engine.handle(action("CLICK"));
+        assert_eq!(commands(), [Op::Seek(1.0), Op::Play { looping: false }, Op::Pause]);
+        engine.handle(event("ended", "null"));
+        assert_eq!(commands(), [Op::Stop]);
+        engine.handle(action("CLOSE"));
+        assert_eq!(commands(), [Op::Delete]);
+        engine.handle(event("ended", "null"));
+        assert!(commands().is_empty());
+        drop(engine);
+        take_ops();
+        let storage: Value = serde_json::from_str(&read_storage("PreviewWorker").unwrap()).unwrap();
+        assert_eq!(
+            storage,
+            json!({"type":true,"empty":true,"private":true,"waveform":"AP8=","ended":true,"disposed":true})
+        );
+        assert!(!home.join("cache/audio").exists());
+        plugins::unregister("PreviewWorker");
+    }
+
+    #[test]
+    fn picked_files_share_one_limit_and_stop_before_reading_for_an_expired_account() {
+        let home = settings_model::tests::Home::new("file-budget");
+        std::fs::create_dir_all(&*home).unwrap();
+        let paths = [home.join("a.txt"), home.join("b.txt")];
+        std::fs::write(&paths[0], b"ab").unwrap();
+        std::fs::write(&paths[1], b"c").unwrap();
+        let scope = RequestScope::account();
+        let files = read_picked_files(&paths, &scope, 3).unwrap();
+        assert_eq!(
+            files,
+            [
+                json!({"name":"a.txt","bytesBase64":"YWI="}),
+                json!({"name":"b.txt","bytesBase64":"Yw=="})
+            ]
+        );
+        assert!(read_picked_files(&paths, &scope, 2).is_err());
+        state::reset();
+        assert!(read_picked_files(&paths, &scope, 3).is_err());
+    }
+
+    #[test]
+    fn queued_image_pixels_and_errors_belong_to_one_account_and_worker() {
+        let _home = settings_model::tests::Home::new("image-callback");
+        state::reset();
+        let source = parse(
+            r#"
+            // @name ImageWorker
+            // @enabled true
+            equicord.definePlugin({ gateway: {
+                DRAW({ tag }) {
+                    const save = key => equicord.storage.set(tag + key, true);
+                    equicord.images.canvas(1, 1).then(() => save("pixels"), () => save("failed"));
+                    equicord.images.decode(new Uint8Array([1])).catch(() => save("error"));
+                }
+            }});
+            "#,
+            false,
+        )
+        .unwrap();
+        let mut engine = Engine::new().unwrap();
+        engine.load(source);
+        let draw = |engine: &mut Engine, tag: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let previous = TASKS.lock().unwrap().replace(tx);
+            engine.handle(Task::After {
+                event: "DRAW".to_owned(),
+                data: json!({"tag":tag}).to_string(),
+                account: None,
+            });
+            let pair = [(); 2].map(|()| rx.recv_timeout(Duration::from_secs(3)));
+            *TASKS.lock().unwrap() = previous;
+            pair.map(Result::unwrap)
+        };
+
+        let old = draw(&mut engine, "old");
+        state::reset();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let previous = TASKS.lock().unwrap().replace(tx);
+        for task in old {
+            engine.handle(task);
+        }
+        *TASKS.lock().unwrap() = previous;
+        let retired = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(retired.len(), 2);
+        for task in retired {
+            assert!(matches!(&task, Task::NetworkReply(reply) if reply.json.is_empty()));
+            engine.handle(task);
+        }
+        for task in draw(&mut engine, "new") {
+            engine.handle(task);
+        }
+        let unloaded = draw(&mut engine, "unloaded");
+        drop(engine);
+        for task in unloaded {
+            let Task::Image { request, .. } = task else { panic!() };
+            assert!(request.image_target().is_none());
+        }
+        let storage: Value = serde_json::from_str(&read_storage("ImageWorker").unwrap()).unwrap();
+        assert_eq!(storage, json!({"newpixels":true,"newerror":true}));
+        plugins::unregister("ImageWorker");
+    }
+
+    #[test]
+    fn queued_file_results_retire_on_account_change_and_worker_unload() {
+        let home = settings_model::tests::Home::new("file-callback");
+        state::reset();
+        let source = parse(
+            r#"
+            // @name FileWorker
+            // @enabled true
+            const settled = [];
+            equicord.definePlugin({ gateway: {
+                STAGE_FILES() {
+                    for (const key of ["active", "retired", "unloaded"]) {
+                        equicord.composer.addAttachment("0", "test.txt", new Uint8Array([1]))
+                            .catch(() => settled.push(key));
+                    }
+                },
+                CHECK_FILES() { equicord.storage.set("settled", settled); }
+            }});
+            "#,
+            false,
+        )
+        .unwrap();
+        let mut engine = Engine::new().unwrap();
+        engine.load(source);
+        let diagnostics = || {
+            std::fs::read_to_string(home.join("equicord.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("FileWorker:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(engine.active_count(), 1, "FileWorker did not start: {}", diagnostics());
+        let event = |name: &str| Task::After {
+            event: name.into(),
+            data: "{}".into(),
+            account: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let previous = TASKS.lock().unwrap().replace(tx);
+        engine.handle(event("STAGE_FILES"));
+        *TASKS.lock().unwrap() = previous;
+        // The invalid channel produces synchronous rejections without a
+        // worker, file picker, UI action or composer mutation.
+        let replies: Vec<_> = rx
+            .try_iter()
+            .filter_map(|task| match task {
+                Task::NetworkReply(reply) if reply.file && reply.plugin == "FileWorker" => Some(reply),
+                _ => None,
+            })
+            .collect();
+        let [active, retired, unloaded]: [_; 3] = replies.try_into().unwrap_or_else(|replies: Vec<NetworkReply>| {
+            panic!("expected 3 file replies, got {}: {}", replies.len(), diagnostics())
+        });
+        assert!(active.id < retired.id && retired.id < unloaded.id);
+        engine.handle(Task::NetworkReply(active));
+        let check = |engine: &mut Engine| {
+            engine.handle(event("CHECK_FILES"));
+            let saved = read_storage("FileWorker").and_then(|data| serde_json::from_str::<Value>(&data).ok());
+            assert_eq!(saved, Some(json!({"settled":["active"]})), "{}", diagnostics());
+        };
+        check(&mut engine);
+        state::reset();
+        engine.handle(Task::NetworkReply(retired));
+        check(&mut engine);
+        drop(engine);
+        assert!(unloaded.deliver().is_none());
+        plugins::unregister("FileWorker");
+    }
+}
+
+type SettingsWaiters = HashMap<Option<String>, Vec<(String, u32)>>;
+pub(super) fn finish_user_settings(shared: &Shared, account: Option<String>, result: Result<String, String>) {
+    let json = match crate::plugin_api::user_settings::fill_proto(account.as_deref(), result) {
+        Ok(loaded) => json!({ "value": loaded }),
+        Err(error) => json!({ "error": error }),
+    }
+    .to_string();
+    let waiters = shared
+        .user_settings_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account)
+        .unwrap_or_default();
+    for (plugin, id) in waiters {
+        super::send(Task::Settled {
+            plugin,
+            id,
+            json: json.clone(),
+        });
+    }
 }

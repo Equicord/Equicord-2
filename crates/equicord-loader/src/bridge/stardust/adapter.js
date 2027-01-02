@@ -10,8 +10,14 @@ const invoke = (name, ...args) => {
     return fn(...args);
 };
 const encodeImageArgs = (op, args) => {
-    if (op === "decode" || op === "video" || op === "thumbnail") return [toB64(args[0])];
-    if (op === "text") return [{ ...args[0], fontData: args[0].fontData && toB64(args[0].fontData) }];
+    if (op === "decode" || op === "toGif") {
+        if (args[0].byteLength > 5 * 1024 * 1024) throw new RangeError("Image exceeds the worker limit.");
+        return [toB64(args[0])];
+    }
+    if (op === "text") {
+        const { font } = args[0];
+        return [Array.isArray(font) ? { ...args[0], font: font.map(toB64) } : args[0]];
+    }
     if (op === "png") return [{ width: args[0].width, height: args[0].height, data: toB64(args[0].data) }];
     if (op === "gif") return args.map(f => ({ width: f.width, height: f.height, delay: f.delay, data: toB64(f.data) }));
     if (op === "canvas") {
@@ -30,7 +36,7 @@ for (const name of [
     "iconNames", "listCommands", "localSocketOp", "log", "memberDecoratorOp",
     "modalOp", "natives", "noticeOp", "notificationOp", "overlay", "pickFile",
     "pickFiles", "pluginInfo", "publishSurfaceProps", "readStorage", "readUpload",
-    "registerCommand", "removeSurfaceProvider", "request", "requestId",
+    "registerCommand", "releaseUpload", "removeSurfaceProvider", "request", "requestId",
     "requestSurfaceRefresh", "restartTimer", "saveFile", "sendBotMessage",
     "sendGateway", "setSetting", "setTimer", "settingsOp", "settingsTab",
     "soundpackMap", "soundpacks", "storeQuery", "styleOp", "subscribe",
@@ -40,9 +46,16 @@ for (const name of [
 ]) {
     hostApi[name] = (...args) => invoke(name, ...args);
 }
-hostApi.attachImage = (id, channel, bytes, name) => invoke("attachImage", id, channel, toB64(bytes), name);
-hostApi.saveBytes = (id, defaultName, bytes, openText, reveal) =>
-    invoke("saveBytes", id, defaultName, toB64(bytes), Boolean(openText), Boolean(reveal));
+if (typeof raw.analyzeVoiceMessage === "function") {
+    hostApi.analyzeVoiceMessage = (id, bytes) => invoke("analyzeVoiceMessage", id, toB64(bytes));
+}
+if (typeof raw.prepareVoicePreview === "function") {
+    hostApi.prepareVoicePreview = (id, bytes) => invoke("prepareVoicePreview", id, toB64(bytes));
+}
+hostApi.stageAttachment = (id, channel, bytes, name, voice) =>
+    invoke("stageAttachment", id, channel, toB64(bytes), name, voice);
+hostApi.saveBytes = (id, defaultName, bytes, openText) =>
+    invoke("saveBytes", id, defaultName, toB64(bytes), Boolean(openText));
 hostApi.takeUploadChunk = id => Uint8Array.fromBase64(invoke("takeUploadChunk", id) || "");
 hostApi.zip = (names, files, level) =>
     Uint8Array.fromBase64(invoke("zip", names, files.map(toB64), level));
@@ -57,6 +70,9 @@ stardustDefine({
     begin: () => bridge.start(),
     stop() { bridge.stop(); },
     before: (event, json) => bridge.before(event, json),
+    handleSubmit(id, ticket) { bridge.handleSubmit(id, ticket); },
+    shortcut(id) { bridge.shortcut(id); },
+    profileDraft: (instance, data) => bridge.profileDraft(instance, data),
     async startBefore(event, json) {
         const state = { done: false, value: null };
         pendingBefore = state;

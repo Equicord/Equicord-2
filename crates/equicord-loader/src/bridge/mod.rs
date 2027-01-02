@@ -4,8 +4,11 @@ mod engine;
 #[path = "stardust.rs"]
 mod engine;
 mod host;
+pub(crate) mod playback;
 #[cfg(feature = "quickjs")]
 mod prelude_bytecode;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod shortcuts;
 #[cfg(not(feature = "quickjs"))]
 pub(crate) use engine::fetch_public;
 
@@ -101,15 +104,31 @@ pub enum Task {
     },
     #[cfg(windows)]
     ToolboxRefresh,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Shortcut(shortcuts::Action),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    ProfileDraft(Box<crate::plugin_api::profile_sections::draft::Action>),
+    EditPaste(Box<crate::patches::edit_attachments::paste::Action>),
     Before {
         event: String,
         data: String,
+        account: Option<u64>,
         deadline: Instant,
         reply: SyncSender<Verdict>,
+        ticket: Option<SubmitTicket>,
+    },
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(test, feature = "quickjs")))]
+    HandleSubmit {
+        owner: String,
+        callback: u32,
+        ticket: usize,
+        scope: SubmitTicket,
+        deadline: Instant,
     },
     After {
         event: String,
         data: String,
+        account: Option<u64>,
     },
     LocalActivity {
         id: String,
@@ -117,6 +136,8 @@ pub enum Task {
     },
     // Carries nothing. The engine taking it shows the JS thread runs again.
     Alive,
+    #[cfg(all(test, feature = "quickjs"))]
+    MirrorBarrier(SyncSender<()>),
     RefreshSurface {
         owner: String,
         surface: String,
@@ -164,11 +185,11 @@ pub enum Task {
     },
     Setting(String),
     Image {
-        plugin: String,
-        id: u32,
+        request: host::FileRequest,
         result: Result<crate::plugin_api::images::Output, String>,
         slot: crate::plugin_api::images::Slot,
     },
+    NetworkReply(host::NetworkReply),
     UserSettingsLoaded(Option<String>, Result<String, String>),
     Settled {
         plugin: String,
@@ -211,6 +232,7 @@ pub enum Task {
         id: u32,
         kind: &'static str,
         data: String,
+        scope: crate::api::RequestScope,
     },
     // Internal wake sentinel pushed to TASKS to wake a sleeping engine when HIGH_TASKS receives work.
     Wake,
@@ -244,6 +266,128 @@ static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 fn send(task: Task) -> bool {
     let sender = TASKS.lock().ok().and_then(|tasks| tasks.clone());
     sender.is_some_and(|sender| sender.send(task).is_ok())
+}
+
+// Unsaved text belongs only to the clicked action. A gateway event would
+// expose it to every plugin listening to extension clicks.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn dispatch_profile_draft(action: crate::plugin_api::profile_sections::draft::Action) {
+    send(Task::ProfileDraft(Box::new(action)));
+}
+
+pub(crate) fn dispatch_edit_paste(action: crate::patches::edit_attachments::paste::Action) {
+    send(Task::EditPaste(Box::new(action)));
+}
+
+#[test]
+fn edit_paste_delivers_only_to_the_original_bundled_worker() {
+    use crate::patches::edit_attachments::paste;
+
+    let _home = settings_model::tests::Home::new("private-edit-paste");
+    settings_model::set("plugins.AddAttachments.enabled", true);
+    let subscriber = |name: &str, userplugin| {
+        let code = r#"
+            // @name Fixture
+            // @enabled true
+            equicord.definePlugin({
+                gateway: {
+                    "equicord:edit-paste"({ channelId, messageId, files }) {
+                        const { name, bytesBase64 } = files[0];
+                        equicord.storage.set("seen", [channelId, messageId, name, bytesBase64]);
+                    }
+                }
+            });
+        "#
+        .replace("Fixture", name);
+        parse(&code, userplugin).unwrap()
+    };
+    let mut engine = engine::Engine::new().unwrap();
+    engine.load(subscriber("PasteObserver", false));
+    assert!(paste::fixture().is_none());
+    engine.load(subscriber("AddAttachments", false));
+    let action = paste::fixture().unwrap();
+    engine.handle(Task::EditPaste(Box::new(action)));
+    let value: Value = serde_json::from_str(&host::read_storage("AddAttachments").unwrap()).unwrap();
+    assert_eq!(value["seen"], json!(["20", "30", "image.gif", "R0lGOA=="]));
+    assert!(host::read_storage("PasteObserver").is_none());
+    let queued = paste::fixture().unwrap();
+    drop(engine);
+    assert!(queued.target().is_none());
+    plugins::unregister("PasteObserver");
+    plugins::unregister("AddAttachments");
+
+    let mut replacement = engine::Engine::new().unwrap();
+    replacement.load(subscriber("AddAttachments", true));
+    assert!(paste::fixture().is_none());
+    drop(replacement);
+    plugins::unregister("AddAttachments");
+    crate::patches::edit_attachments::clear_account();
+}
+
+#[test]
+fn image_to_gif_transcodes_thirteen_320_pixel_frames_without_raw_worker_transit() {
+    use crate::plugin_api::images::{Job, Output};
+    use image::{Delay, Frame, Rgba, RgbaImage};
+
+    let _home = settings_model::tests::Home::new("image-transcode");
+    let frames = (0..13)
+        .map(|i| {
+            let image = RgbaImage::from_pixel(320, 320, Rgba([i, 0, 0, 255]));
+            Frame::from_parts(image, 0, 0, Delay::from_numer_denom_ms(40, 1))
+        })
+        .collect();
+    let Output::Bytes(source) = Job::Gif(frames).run().unwrap() else {
+        panic!()
+    };
+    // Thirteen input frames exceed Stardust's 5 MiB raw buffer budget.
+    #[cfg(not(feature = "quickjs"))]
+    assert!(Job::Decode(source.clone()).run().is_err());
+    let code = r#"
+        // @name GifWorker
+        // @enabled true
+        equicord.definePlugin({
+            async start() {
+                const bytes = new Uint8Array(SOURCE_BYTES);
+                try {
+                    const gif = await equicord.images.toGif(bytes, 160, 160);
+                    equicord.storage.set("header", [gif[0], gif[1], gif[2]]);
+                } catch (error) {
+                    equicord.storage.set("error", String(error));
+                }
+            }
+        });
+    "#
+    .replace("SOURCE_BYTES", &serde_json::to_string(&source).unwrap());
+    let mut engine = engine::Engine::new().unwrap();
+    let plugin = parse(&code, false).unwrap();
+    let (tx, rx) = channel();
+    let previous = TASKS.lock().unwrap().replace(tx);
+    engine.load(plugin);
+    let response = rx.recv_timeout(Duration::from_secs(10));
+    *TASKS.lock().unwrap() = previous;
+    let task = response.unwrap();
+    let Task::Image {
+        result: Ok(Output::Bytes(gif)),
+        ..
+    } = &task
+    else {
+        panic!("expected encoded GIF bytes")
+    };
+    let Output::Frames(frames) = Job::Decode(gif.clone()).run().unwrap() else {
+        panic!()
+    };
+    assert_eq!(frames.len(), 13);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.buffer().dimensions(), (160, 160));
+        assert_eq!(frame.buffer()[(0, 0)], Rgba([index as u8, 0, 0, 255]));
+        assert_eq!(frame.delay(), Delay::from_numer_denom_ms(40, 1));
+    }
+    engine.handle(task);
+    drop(engine);
+    let storage = host::read_storage("GifWorker").expect("GIF worker did not settle the image request");
+    let storage: Value = serde_json::from_str(&storage).unwrap();
+    assert_eq!(storage, json!({"header":b"GIF"}));
+    plugins::unregister("GifWorker");
 }
 
 #[cfg(windows)]
@@ -439,7 +583,7 @@ fn update_message(channel_id: &str, message_id: &str, patch: Value) -> bool {
     {
         fields.insert("id".to_owned(), Value::from(message_id));
         fields.insert("channel_id".to_owned(), Value::from(channel_id));
-        send_after("MESSAGE_UPDATE", &Value::Object(fields).to_string());
+        send_after("MESSAGE_UPDATE", Value::Object(fields).to_string());
     }
     true
 }
@@ -468,7 +612,70 @@ static AFTER_DROPPED: AtomicUsize = AtomicUsize::new(0);
 static DROPS_REPORTED: Mutex<Option<Instant>> = Mutex::new(None);
 const DROPS_REPORTED_EVERY: Duration = Duration::from_secs(10);
 
-fn send_after(event: &str, data: &str) -> bool {
+thread_local! {
+    static CLICK_ACCOUNT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+// The same click feeds native handlers and both JS queues. A nested click
+// or an account change in a handler must not relabel an older selection.
+pub(crate) fn message_click(account: u64, data: String) -> Option<Verdict> {
+    use crate::api::{gateway, state};
+
+    struct Scope(Option<u64>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CLICK_ACCOUNT.set(self.0);
+        }
+    }
+
+    let _scope = Scope(CLICK_ACCOUNT.replace(Some(account)));
+    if state::account_generation() != account {
+        return None;
+    }
+    if gateway::has_after(gateway::MESSAGE_CLICK) {
+        gateway::emit(gateway::MESSAGE_CLICK, &data);
+    }
+    if state::account_generation() != account {
+        return None;
+    }
+    gateway::local(gateway::MESSAGE_CLICK, data).filter(|_| state::account_generation() == account)
+}
+
+fn before_account(event: &str) -> Option<u64> {
+    (event == crate::api::gateway::MESSAGE_CLICK).then(|| {
+        CLICK_ACCOUNT
+            .get()
+            .unwrap_or_else(crate::api::state::account_generation)
+    })
+}
+
+fn after_account(event: &str) -> Option<u64> {
+    if let Some(account) = before_account(event) {
+        return Some(account);
+    }
+    // Dispatch::finish ingests READY and USER_UPDATE before queuing their
+    // observers. These frames therefore belong to the newly active account.
+    (!event.starts_with("equicord:")
+        || event.starts_with("equicord:out:")
+        || event.starts_with("equicord:sidebar-chat-")
+        || event.starts_with("equicord:channel-")
+        || event == "equicord:guild-hydrated"
+        || event == "equicord:spoiler-reveal"
+        || event.starts_with("equicord:render-message-")
+        || matches!(
+            event,
+            "equicord:reply-hover" | "equicord:mention-hover" | "equicord:message-link-hover"
+        )
+        || event.starts_with("equicord:extension-")
+        || event.starts_with("equicord:notification-"))
+    .then(crate::api::state::account_generation)
+}
+
+pub(crate) fn send_after(event: &str, data: impl Into<String>) -> bool {
+    queue_after(event, data, after_account(event))
+}
+
+fn queue_after(event: &str, data: impl Into<String>, account: Option<u64>) -> bool {
     if AFTER_QUEUED.load(Ordering::Relaxed) >= AFTER_QUEUE {
         AFTER_DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
@@ -476,7 +683,8 @@ fn send_after(event: &str, data: &str) -> bool {
     AFTER_QUEUED.fetch_add(1, Ordering::Relaxed);
     if send(Task::After {
         event: event.to_owned(),
-        data: data.to_owned(),
+        data: data.into(),
+        account,
     }) {
         return true;
     }
@@ -513,13 +721,34 @@ fn task_done() {
     }
 }
 
-pub fn audio_event(plugin: &str, id: u32, kind: &'static str, data: Value) {
+pub(crate) fn audio_event(plugin: &str, id: u32, kind: &'static str, data: Value, scope: &crate::api::RequestScope) {
+    if plugin.is_empty() || !scope.owner_alive() {
+        return;
+    }
     send_priority(Task::AudioEvent {
         plugin: plugin.to_owned(),
         id,
         kind,
         data: data.to_string(),
+        scope: scope.clone(),
     });
+}
+
+// A replacement plugin may have reused the same player and request IDs.
+// A surviving worker gets only a private cancellation on account change.
+fn audio_payload(scope: &crate::api::RequestScope, kind: &'static str, data: String) -> Option<(&'static str, String)> {
+    if !scope.owner_alive() {
+        return None;
+    }
+    if !scope.active() {
+        let expired = if matches!(kind, "state" | "expiredRequest") {
+            "expiredRequest"
+        } else {
+            "expired"
+        };
+        return Some((expired, "null".into()));
+    }
+    Some((kind, data))
 }
 
 pub fn dispatch_event(event: &str, data: Value) {
@@ -531,7 +760,142 @@ pub(crate) fn queue_local_activity(id: String, activity: Value) -> bool {
 }
 
 pub(crate) fn try_dispatch_event(event: &str, data: Value) -> bool {
-    send_after(event, &data.to_string())
+    let account = after_account(event);
+    queue_after(event, data.to_string(), account)
+}
+
+/// Keep the generation already validated by the native action through worker delivery.
+pub(crate) fn dispatch_account_event(event: &str, data: Value, generation: u64) {
+    try_dispatch_account_event(event, data, generation);
+}
+
+pub(crate) fn try_dispatch_account_event(event: &str, data: Value, generation: u64) -> bool {
+    queue_after(event, data.to_string(), Some(generation))
+}
+
+fn after_payload(event: &str, data: String, account: Option<u64>) -> Option<String> {
+    if account.is_some_and(|generation| generation != crate::api::state::account_generation()) {
+        return None;
+    }
+    let data = playback::delivery(event, data)?;
+    let data = crate::plugin_api::composer::events::delivery(event, data)?;
+    let data = crate::plugin_api::member_list_decorators::click_delivery(event, data)?;
+    let data = crate::plugin_api::server_list::badge_delivery(event, data)?;
+    let data = crate::plugin_api::extensions::picker_delivery(event, data)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let data = native_after_payload(event, data)?;
+    Some(data)
+}
+
+#[test]
+fn queued_message_notifications_keep_native_fields_and_drop_old_accounts() {
+    use crate::api::{settings_model::tests::LOCK, state};
+
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"1"}}"#);
+    let account = state::account_generation();
+    let click = json!({"event":{"selectedText":"a 🐎", "heldMs":27, "detail":2}});
+    let spoiler = json!({"spanIndex":513, "ctrlKey":true, "shiftKey":false, "altKey":true});
+    let render = json!({"request":"9", "factories":[["Owner","key"]], "renderedContent":"sample"});
+    let events = [
+        ("equicord:message-click", click),
+        ("equicord:spoiler-reveal", spoiler),
+        ("equicord:render-message-accessories", render),
+        (
+            "equicord:render-message-popover",
+            json!({"request":"10", "authorId":"323456789012345678"}),
+        ),
+        (
+            "equicord:render-message-decorations",
+            json!({"request":"11", "compact":true}),
+        ),
+    ];
+    for (event, data) in &events {
+        assert_eq!(after_account(event), Some(account));
+        let mut payload = data.clone();
+        payload["messageId"] = json!("123456789012345678");
+        payload["channelId"] = json!("223456789012345678");
+        let data = payload.to_string();
+        assert_eq!(after_payload(event, data.clone(), Some(account)), Some(data));
+    }
+    state::ingest("USER_UPDATE", r#"{"id":"2"}"#);
+    for (event, data) in events {
+        assert!(after_payload(event, data.to_string(), Some(account)).is_none());
+    }
+    assert!(message_click(account, "{}".to_owned()).is_none());
+    assert_eq!(
+        before_account(crate::api::gateway::MESSAGE_CLICK),
+        Some(state::account_generation())
+    );
+    state::reset();
+}
+
+#[test]
+fn queued_account_actions_expire_on_switch_without_altering_public_payloads() {
+    use crate::api::{settings_model::tests::LOCK, state};
+
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"1"}}"#);
+    let generation = state::account_generation();
+    let data = r#"{"owner":"Test","id":"entry"}"#;
+    let actions = [
+        "READY",
+        "MESSAGE_CREATE",
+        "equicord:out:PRESENCE_UPDATE",
+        "equicord:sidebar-chat-occupancy",
+        "equicord:sidebar-chat-closed",
+        "equicord:sidebar-chat-unavailable",
+        "equicord:channel-mounted",
+        "equicord:channel-unmounted",
+        "equicord:channel-hydrated",
+        "equicord:guild-hydrated",
+        "equicord:reply-hover",
+        "equicord:mention-hover",
+        "equicord:message-link-hover",
+        "equicord:extension-click",
+        "equicord:extension-action",
+        "equicord:extension-context",
+        "equicord:notification-click",
+        "equicord:notification-close",
+    ];
+    for event in actions {
+        assert_eq!(after_account(event), Some(generation));
+        assert_eq!(
+            after_payload(event, data.to_owned(), after_account(event)).as_deref(),
+            Some(data)
+        );
+    }
+    state::ingest("USER_UPDATE", r#"{"id":"2"}"#);
+    for event in actions {
+        assert!(after_payload(event, data.to_owned(), Some(generation)).is_none());
+        assert!(after_payload(event, data.to_owned(), after_account(event)).is_some());
+    }
+    assert_eq!(after_account("equicord:streamer-mode"), None);
+    assert_eq!(
+        after_payload("equicord:streamer-mode", data.to_owned(), None).as_deref(),
+        Some(data)
+    );
+    state::reset();
+}
+
+// Native message events can wait in the worker queue through a reload or
+// account change. Validate their private payload before calling any owner.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_after_payload(event: &str, data: String) -> Option<String> {
+    use crate::api::gateway;
+    use crate::components::gpui::surface_hooks;
+
+    let data = crate::patches::sidebar_chat::delivery(event, data)?;
+    let data = crate::plugin_api::member_list_decorators::section_delivery(event, data)?;
+    let data = crate::plugin_api::context_menu::attachment_delivery(event, data)?;
+    match event {
+        gateway::INLINE_LINK_HOVER => surface_hooks::link_hover_delivery(&data),
+        gateway::REPLY_PREVIEW_HOVER => surface_hooks::reply_hover_delivery(&data),
+        gateway::FORWARD_PREVIEW_HOVER => surface_hooks::forward_hover_delivery(&data),
+        _ => crate::plugin_api::message_decorations::selection::delivery(event, data),
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -540,7 +904,139 @@ pub(crate) fn dispatch_input_notification(event: &str) {
     send_priority(Task::After {
         event: event.into(),
         data: "{}".into(),
+        account: after_account(event),
     });
+}
+
+pub(crate) const COMPOSER_SUBMIT: &str = "equicord:composer-submit";
+static SUBMIT_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+// Each plugin owns a separate JS context. Pass the full native snapshot
+// through every context, even though a composer handler may return only text.
+struct BeforePayload {
+    data: String,
+    changed: bool,
+    submit_result: Option<String>,
+}
+
+enum BeforeChange {
+    Continue,
+    Handled(String),
+}
+
+impl BeforePayload {
+    fn new(data: String) -> Self {
+        Self {
+            data,
+            changed: false,
+            submit_result: None,
+        }
+    }
+
+    fn replace(&mut self, submitting: bool, next: String, owner: &str) -> Option<BeforeChange> {
+        if submitting {
+            let mut draft: Value = serde_json::from_str(&self.data).ok()?;
+            let mut replacement: Value = serde_json::from_str(&next).ok()?;
+            if replacement.as_object()?.len() != 2
+                || replacement["channelId"].as_str()? != draft["channelId"].as_str()?
+            {
+                return None;
+            }
+            // Only the worker knows which owner supplied the callback. End
+            // the chain here and wait for the UI to recheck the native draft.
+            if let Some(id) = replacement["handled"].as_u64()
+                && (1..=u64::from(u32::MAX)).contains(&id)
+            {
+                replacement["owner"] = json!(owner);
+                return Some(BeforeChange::Handled(replacement.to_string()));
+            }
+            replacement["content"].as_str()?;
+            draft["content"] = replacement["content"].take();
+            self.data = draft.to_string();
+            self.submit_result = Some(next);
+        } else {
+            self.data = next;
+        }
+        self.changed = true;
+        Some(BeforeChange::Continue)
+    }
+
+    fn finish(self) -> Verdict {
+        if self.changed {
+            Verdict::Replace(self.submit_result.unwrap_or(self.data))
+        } else {
+            Verdict::Pass
+        }
+    }
+}
+
+pub(crate) fn composer_submit_generation() -> usize {
+    SUBMIT_GENERATION.load(Ordering::Acquire)
+}
+
+// The UI owns the only strong reference. Closing the pane, entering edit
+// mode or superseding this draft invalidates delivery even before replay.
+pub(crate) struct SubmitScope {
+    pub(crate) generation: usize,
+    account: u64,
+}
+
+pub(crate) type SubmitTicket = std::sync::Weak<SubmitScope>;
+
+impl SubmitScope {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    pub(crate) fn capture(generation: usize) -> Self {
+        Self {
+            generation,
+            account: crate::api::state::account_generation(),
+        }
+    }
+
+    pub(crate) fn valid(&self, generation: usize) -> bool {
+        self.generation == generation && self.account == crate::api::state::account_generation()
+    }
+}
+
+fn submit_active(ticket: Option<&SubmitTicket>) -> bool {
+    ticket
+        .and_then(SubmitTicket::upgrade)
+        .is_some_and(|scope| scope.valid(composer_submit_generation()))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn handle_submit(
+    owner: String,
+    callback: u32,
+    ticket: usize,
+    scope: SubmitTicket,
+    deadline: Instant,
+) -> bool {
+    send_priority(Task::HandleSubmit {
+        owner,
+        callback,
+        ticket,
+        scope,
+        deadline,
+    })
+}
+
+// The submit action cannot block the UI thread or inherit the gateway's
+// pass-through timeout. The caller checks the editor and generation on replay.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn before_composer_submit(
+    data: String,
+    deadline: Instant,
+    reply: SyncSender<Verdict>,
+    ticket: SubmitTicket,
+) -> bool {
+    send_priority(Task::Before {
+        event: COMPOSER_SUBMIT.into(),
+        data,
+        account: None,
+        deadline,
+        reply,
+        ticket: Some(ticket),
+    })
 }
 
 fn ask(event: &str, data: &str) -> Verdict {
@@ -553,8 +1049,10 @@ fn ask(event: &str, data: &str) -> Verdict {
     if !send_priority(Task::Before {
         event: event.to_owned(),
         data: data.to_owned(),
+        account: before_account(event),
         deadline,
         reply,
+        ticket: None,
     }) {
         return Verdict::Pass;
     }

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::api::gateway;
 use crate::api::settings_model::tests::{Home, swap_store};
+use crate::plugin_api::user_settings;
 
 /// Wire-level result of passing a Gateway op-0 JSON frame through `api::gateway::inbound()`.
 #[derive(Debug)]
@@ -59,7 +60,9 @@ impl PhoenixMirror {
             let method = req["method"].as_str().unwrap_or("GET");
             http_sink.lock().unwrap().push(req.clone());
 
-            let text = if path.contains("sponsor.ajay.app/api/branding") {
+            let text = if path == user_settings::PROTO_ROUTE && method == "GET" {
+                user_settings::folder_settings_response().text
+            } else if path.contains("sponsor.ajay.app/api/branding") {
                 json!({
                     "titles": [{ "title": "Clean DeArrow Title", "votes": 10 }],
                     "thumbnails": [{ "timestamp": 12.0, "votes": 5 }]
@@ -171,15 +174,16 @@ impl PhoenixMirror {
         self.next_id.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
-    /// Barrier: waits until all queued `Task::After` and `Task::Settled` callbacks on the
-    /// worker thread have been processed.
+    // The mirror uses a single FIFO. A second pass picks up the mocked REST
+    // replies enqueued by handlers ahead of the first marker. Neither marker
+    // is a gateway frame or should put the live interceptor into stalled mode.
     fn sync(&self) {
-        // Sending a synchronous `Before` through the same FIFO channel guarantees every prior
-        // `After` and `Settled` task queued before this call has finished.
-        let _ = ask("EQUICORD_MIRROR_SYNC", "{}");
-        // Yield briefly for any async REST callbacks spawned by those handlers, then sync again.
-        std::thread::sleep(Duration::from_millis(20));
-        let _ = ask("EQUICORD_MIRROR_SYNC", "{}");
+        for _ in 0..2 {
+            let (reply, done) = sync_channel(1);
+            assert!(send(Task::MirrorBarrier(reply)), "mirror worker disconnected");
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("mirror worker did not drain");
+        }
     }
 
     /// Mirrors `patches/gateway.rs::detour`: wraps `event` + `data` in a wire-level Discord
@@ -459,6 +463,7 @@ impl Drop for PhoenixMirror {
 #[test]
 fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     let mut mirror = PhoenixMirror::start(|| {
+        crate::api::state::reset();
         // Enable EVERY bundled plugin at once, except destructive/transform-every-message
         // novelty transforms that intentionally scramble every word (TalkInReverse, WriteUpperCase,
         // Ingtoninator, PolishWording, Signature) so we can verify deterministic content assertions —
@@ -561,6 +566,25 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         ready.data()["guilds"][0]["presences"][0]["activities"][0]["state"],
         "Led Zeppelin"
     );
+    assert_eq!(
+        mirror
+            .http_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "GET" && request["path"] == user_settings::PROTO_ROUTE)
+            .count(),
+        1,
+    );
+    assert_eq!(
+        user_settings::guild_folders(),
+        json!([{"guildIds": ["10"]}, {"folderId": "-7", "guildIds": ["20"], "name": "Work"}])
+    );
+    assert_eq!(
+        user_settings::get_setting("guildFolders", "guildPositions"),
+        json!(["20", "10"])
+    );
+    assert_eq!(user_settings::get_setting("status", "status"), "online");
 
     // BetterSessions polled GET /auth/sessions on READY and notified the new session!
     let notifs = crate::plugin_api::notifications::log_entries();

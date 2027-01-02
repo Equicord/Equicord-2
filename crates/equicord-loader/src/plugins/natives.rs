@@ -5,7 +5,13 @@ use std::sync::{LazyLock, OnceLock, RwLock};
 
 use serde_json::Value;
 
-type Native = fn(&Value) -> Result<Value, String>;
+use crate::api::RequestScope;
+
+#[derive(Clone, Copy)]
+enum Native {
+    Immediate(fn(&Value) -> Result<Value, String>),
+    Scoped(fn(&Value, RequestScope) -> Result<Value, String>),
+}
 
 static NATIVES: RwLock<BTreeMap<&'static str, Native>> = RwLock::new(BTreeMap::new());
 pub(crate) static PHOENIX_BUILD: OnceLock<String> = OnceLock::new();
@@ -70,9 +76,15 @@ fn clean_cmd(program: &str) -> std::process::Command {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn register(name: &'static str, native: Native) {
+pub fn register(name: &'static str, native: fn(&Value) -> Result<Value, String>) {
     if let Ok(mut natives) = NATIVES.write() {
-        natives.insert(name, native);
+        natives.insert(name, Native::Immediate(native));
+    }
+}
+
+pub(crate) fn register_scoped(name: &'static str, native: fn(&Value, RequestScope) -> Result<Value, String>) {
+    if let Ok(mut natives) = NATIVES.write() {
+        natives.insert(name, Native::Scoped(native));
     }
 }
 
@@ -84,8 +96,18 @@ pub fn names() -> Vec<&'static str> {
 }
 
 pub fn call(name: &str, args: &Value) -> Result<Value, String> {
+    call_scoped(name, args, RequestScope::account)
+}
+
+// Resolve a plugin lease only for a native that queues work. Drop the
+// registry guard before obtaining it or invoking a reentrant callback.
+pub(crate) fn call_scoped(name: &str, args: &Value, scope: impl FnOnce() -> RequestScope) -> Result<Value, String> {
     let native = NATIVES.read().ok().and_then(|natives| natives.get(name).copied());
-    native.ok_or_else(|| format!("{name} is not available"))?(args)
+    match native {
+        Some(Native::Immediate(call)) => call(args),
+        Some(Native::Scoped(call)) => call(args, scope()),
+        None => Err(format!("{name} is not available")),
+    }
 }
 
 fn speak(args: &Value) -> Result<Value, String> {
@@ -703,7 +725,14 @@ pub(crate) fn list_time_zones(_: &Value) -> Result<Value, String> {
 }
 
 pub fn register_os() {
+    if crate::plugin_api::audio_player::voice::available() {
+        register("canAnalyzeVoiceMessage", |_| Ok(Value::Bool(true)));
+        #[cfg(windows)]
+        register("canPreviewVoiceMessage", |_| Ok(Value::Bool(true)));
+    }
     register("randomHex", random_hex);
+    #[cfg(windows)]
+    crate::plugin_api::window_pin::register();
     register("speak", speak);
     #[cfg(windows)]
     register("requestSpeechVoices", |_| {
@@ -747,11 +776,11 @@ try {
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
     register("messageLoggerFiles", super::message_logger::request);
+    register("downloadAttachments", super::download_all_attachments::download);
     register(
         "downloadAttachment",
         super::download_all_attachments::download_attachment,
     );
-    register("downloadAttachments", super::download_all_attachments::download);
     register("transcribeVoiceMessage", super::voice_message_transcriber::start);
     register("cancelVoiceTranscription", super::voice_message_transcriber::cancel);
     register("voiceModelCache", super::voice_message_transcriber::model_cache);

@@ -135,11 +135,9 @@ impl Loaded {
 
     fn shutdown(&mut self, shared: &Arc<Shared>) {
         self.running = false;
-        shared
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.plugin.name);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        super::shortcuts::remove(self.plugin.name, None);
+        host::begin_stop(shared, self.plugin.name);
         if let Some(cleanup) = self.cleanup.take() {
             let _ = cleanup.join();
         }
@@ -421,12 +419,29 @@ impl Engine {
         }
     }
 
-    fn before(&mut self, event: &str, mut data: String, deadline: Instant) -> Verdict {
-        let mut changed = false;
+    fn before(
+        &mut self,
+        event: &str,
+        data: String,
+        deadline: Instant,
+        ticket: Option<&super::SubmitTicket>,
+    ) -> Verdict {
+        let mut payload = super::BeforePayload::new(data);
         let async_allowed = matches!(event, "equicord:send" | "equicord:edit");
-        for index in self.listeners("before", event) {
+        let submitting = event == super::COMPOSER_SUBMIT;
+        let listeners = self.listeners("before", event);
+        if submitting && listeners.is_empty() {
+            return Verdict::Drop;
+        }
+        for index in listeners {
+            if submitting && !super::submit_active(ticket) {
+                return Verdict::Drop;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if submitting {
+                    return Verdict::Drop;
+                }
                 break;
             }
             let verdict = if async_allowed {
@@ -445,7 +460,7 @@ impl Engine {
                 let first = self.call_worker(
                     index,
                     "startBefore",
-                    &[Value::String(event.to_owned()), Value::String(data.clone())],
+                    &[Value::String(event.to_owned()), Value::String(payload.data.clone())],
                     left,
                 );
                 let verdict = match first {
@@ -466,9 +481,13 @@ impl Engine {
                             break Verdict::Pass;
                         }
                         if let Ok(mut reply) = reply
-                            && let Some(Task::Settled { id, json, .. }) = reply.0.take()
+                            && let Some((id, json)) = reply.take(owner)
                         {
+                            let expired = json.is_empty();
                             self.call_worker(index, "settled", &[json!(id), Value::String(json)], left);
+                            if expired {
+                                break Verdict::Drop;
+                            }
                         } else if let Some((at, id)) = timer {
                             self.shared
                                 .timers
@@ -501,21 +520,28 @@ impl Engine {
                 let value = self.call_worker(
                     index,
                     "before",
-                    &[Value::String(event.to_owned()), Value::String(data.clone())],
+                    &[Value::String(event.to_owned()), Value::String(payload.data.clone())],
                     left,
                 );
+                if submitting && value.is_none() {
+                    return Verdict::Drop;
+                }
                 Self::verdict_from(value)
             };
             match verdict {
                 Verdict::Drop => return Verdict::Drop,
-                Verdict::Replace(next) => {
-                    data = next;
-                    changed = true;
-                }
+                Verdict::Replace(next) => match payload.replace(submitting, next, self.loaded[index].plugin.name) {
+                    Some(super::BeforeChange::Continue) => {}
+                    Some(super::BeforeChange::Handled(data)) => return Verdict::Replace(data),
+                    None => return Verdict::Drop,
+                },
                 Verdict::Pass => {}
             }
         }
-        if changed { Verdict::Replace(data) } else { Verdict::Pass }
+        if submitting && (Instant::now() >= deadline || !super::submit_active(ticket)) {
+            return Verdict::Drop;
+        }
+        payload.finish()
     }
 
     #[cfg(any(
@@ -601,21 +627,94 @@ impl Engine {
             Task::Before {
                 event,
                 data,
+                account,
                 deadline,
                 reply,
+                ticket,
             } => {
                 if Instant::now() < deadline {
-                    let verdict = self.before(&event, data, deadline);
+                    let verdict = if account.is_some_and(|id| id != crate::api::state::account_generation()) {
+                        Verdict::Pass
+                    } else {
+                        self.before(&event, data, deadline, ticket.as_ref())
+                    };
                     let _ = reply.try_send(verdict);
                 }
             }
-            Task::LocalActivity { id, activity } => {
-                crate::plugin_api::local_activity::update(id, activity, |data| {
-                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
-                });
+            #[cfg(any(all(windows, target_arch = "x86_64"), all(test, feature = "quickjs")))]
+            Task::HandleSubmit {
+                owner,
+                callback,
+                ticket,
+                scope,
+                deadline,
+            } => {
+                if Instant::now() < deadline
+                    && super::submit_active(Some(&scope))
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && entry.plugin.name == owner)
+                {
+                    self.call_worker(
+                        index,
+                        "handleSubmit",
+                        &[json!(callback), json!(ticket.to_string())],
+                        TASK_LIMIT,
+                    );
+                }
             }
-            Task::After { event, data } => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Task::Shortcut(action) => {
+                if let Some((owner, id)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && std::ptr::eq(entry.plugin, owner))
+                {
+                    self.call_worker(index, "shortcut", &[Value::String(id)], TASK_LIMIT);
+                }
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Task::ProfileDraft(action) => {
+                if let Some((owner, instance, data)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && entry.plugin.name == owner)
+                    && let Some(Value::String(raw)) = self.call_worker(
+                        index,
+                        "profileDraft",
+                        &[Value::String(instance), Value::String(data)],
+                        TASK_LIMIT,
+                    )
+                {
+                    action.finish(&raw);
+                }
+            }
+            Task::EditPaste(action) => {
+                if let Some((owner, event, data)) = action.target()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|entry| entry.running && std::ptr::eq(entry.plugin, owner))
+                {
+                    self.call_worker(
+                        index,
+                        "after",
+                        &[Value::String(event.into()), Value::String(data)],
+                        TASK_LIMIT,
+                    );
+                }
+            }
+            Task::After { event, data, account } => {
+                let Some(data) = super::after_payload(&event, data, account) else {
+                    return;
+                };
                 for index in self.listeners("after", &event) {
+                    if account.is_some_and(|generation| generation != crate::api::state::account_generation()) {
+                        break;
+                    }
                     self.call_worker(
                         index,
                         "after",
@@ -770,13 +869,11 @@ impl Engine {
                     None => log(&format!("plugins: unloaded {name}")),
                 }
             }
-            Task::Image {
-                plugin,
-                id,
-                result,
-                slot,
-            } => {
+            Task::Image { request, result, slot } => {
                 drop(slot);
+                let Some((plugin, id, scope)) = request.image_target() else {
+                    return;
+                };
                 if let Some(index) = self
                     .loaded
                     .iter()
@@ -786,7 +883,24 @@ impl Engine {
                         Ok(value) => vec![json!(id), Value::Null, value],
                         Err(err) => vec![json!(id), Value::String(err), Value::Null],
                     };
-                    self.call_worker(index, "imageDone", &args, TASK_LIMIT);
+                    if scope.active() {
+                        self.call_worker(index, "imageDone", &args, TASK_LIMIT);
+                    } else {
+                        drop(args);
+                        self.call_worker(index, "settled", &[json!(id), json!("")], TASK_LIMIT);
+                    }
+                }
+            }
+            Task::NetworkReply(reply) => {
+                // Settings may request files while a plugin is disabled.
+                let file = reply.file;
+                if let Some((plugin, id, json)) = reply.deliver()
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|l| (l.running || file) && l.plugin.name == plugin)
+                {
+                    self.call_worker(index, "settled", &[json!(id), Value::String(json)], TASK_LIMIT);
                 }
             }
             Task::UserSettingsLoaded(account, result) => host::finish_user_settings(&self.shared, account, result),
@@ -887,11 +1001,18 @@ impl Engine {
                     );
                 }
             }
-            Task::AudioEvent { plugin, id, kind, data } => {
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.running && loaded.plugin.name == plugin)
+            Task::AudioEvent {
+                plugin,
+                id,
+                kind,
+                data,
+                scope,
+            } => {
+                if let Some((kind, data)) = super::audio_payload(&scope, kind, data)
+                    && let Some(index) = self
+                        .loaded
+                        .iter()
+                        .position(|loaded| loaded.running && loaded.plugin.name == plugin)
                 {
                     self.call_worker(
                         index,
@@ -909,9 +1030,7 @@ impl Engine {
     fn run_audio(&mut self) {
         let waiting = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).len();
         for _ in 0..waiting {
-            let Some((owner, id, op, explicit_speed)) =
-                self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-            else {
+            let Some((owner, id, op, scope)) = host::next_audio(&self.shared) else {
                 break;
             };
             if !self
@@ -926,24 +1045,21 @@ impl Engine {
                     return sound;
                 }
                 let deadline = Instant::now() + super::before_limit(audio_player::PROCESS);
-                let mut data = sound.describe();
-                if explicit_speed {
-                    data["explicitSpeed"] = true.into();
-                }
-                let verdict = self.before(audio_player::PROCESS, data.to_string(), deadline);
+                let verdict = self.before(audio_player::PROCESS, sound.describe().to_string(), deadline, None);
                 let after = sound.clone().after(Some(verdict));
                 if after != sound {
-                    super::audio_event(&owner, id, "processed", after.describe());
+                    super::audio_event(&owner, id, "processed", after.describe(), &scope);
                 }
                 after
             };
             let op = match op {
                 audio_player::Op::Load(sound) => audio_player::Op::Load(processed(sound)),
                 audio_player::Op::Analyze(sound) => audio_player::Op::Analyze(processed(sound)),
+                audio_player::Op::Waveform(sound) => audio_player::Op::Waveform(processed(sound)),
                 audio_player::Op::Set(sound) => audio_player::Op::Set(processed(sound)),
                 op => op,
             };
-            audio_player::run(&owner, id, op);
+            audio_player::run(&owner, id, op, scope);
         }
         if !self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             super::send_priority(Task::Alive);
@@ -1100,7 +1216,8 @@ mod tests {
         engine.load_all(sources, |source| order.push(source.name.clone()));
         assert_eq!(order, (0..8).map(|i| format!("Startup{i}")).collect::<Vec<_>>());
         assert_eq!(engine.active_count(), 6);
-        let Verdict::Replace(data) = engine.before("STARTUP", r#"{"order":""}"#.into(), Instant::now() + TASK_LIMIT)
+        let Verdict::Replace(data) =
+            engine.before("STARTUP", r#"{"order":""}"#.into(), Instant::now() + TASK_LIMIT, None)
         else {
             panic!("startup handlers did not run");
         };
@@ -1135,7 +1252,8 @@ mod tests {
         assert_eq!(engine.active_count(), 2);
         assert!(gateway::has_before("USER_SETTINGS_UPDATE"));
         let data = json!({"user":{"flags":16},"user_settings":{"animate_emoji":false,"animate_stickers":2}});
-        let Verdict::Replace(result) = engine.before("READY", data.to_string(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("READY", data.to_string(), Instant::now() + TASK_LIMIT, None)
+        else {
             panic!("expected a changed READY packet")
         };
         let result: Value = serde_json::from_str(&result).unwrap();
@@ -1143,7 +1261,7 @@ mod tests {
         assert_eq!(result["user_settings"]["animate_emoji"], true);
         assert_eq!(result["user_settings"]["animate_stickers"], 0);
         assert!(matches!(
-            engine.before("OTHER", "{}".into(), Instant::now() + TASK_LIMIT),
+            engine.before("OTHER", "{}".into(), Instant::now() + TASK_LIMIT, None),
             Verdict::Pass
         ));
         for name in ["AlwaysAnimate", "Experiments"] {
@@ -1175,7 +1293,7 @@ mod tests {
         .unwrap();
         engine.load(storage);
         assert_eq!(engine.active_count(), 1);
-        let Verdict::Replace(result) = engine.before("READ", "{}".into(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("READ", "{}".into(), Instant::now() + TASK_LIMIT, None) else {
             panic!("missing storage response")
         };
         assert_eq!(result, "[7]");
@@ -1223,6 +1341,7 @@ mod tests {
             engine.handle(Task::After {
                 event: "equicord:extension-click".into(),
                 data: click.to_string(),
+                account: crate::bridge::after_account("equicord:extension-click"),
             });
         }
         let owner = "StardustUiTest";
@@ -1230,22 +1349,26 @@ mod tests {
         engine.handle(Task::After {
             event: "equicord:extension-menu".into(),
             data: selection.to_string(),
+            account: crate::bridge::after_account("equicord:extension-menu"),
         });
         let profile = json!({"userId":"456","isSideBar":false,"request":"1","factories":[[owner,"bio",false]]});
         engine.handle(Task::After {
             event: "equicord:render-profile-sections".into(),
             data: profile.to_string(),
+            account: None,
         });
         let accessory = json!({"channelId":"123","messageId":"456","renderedContent":"sample","request":"1","factories":[[owner,"note"]]});
         engine.handle(Task::After {
             event: "equicord:render-message-accessories".into(),
             data: accessory.to_string(),
+            account: None,
         });
         let open = json!({"answers": {}, "messageId":"123", "rows":[{"target":"message","owner":"StardustUiTest","id":"menu"}]});
         let Verdict::Replace(result) = engine.before(
             "equicord:context-menu-open",
             open.to_string(),
             Instant::now() + TASK_LIMIT,
+            None,
         ) else {
             panic!("missing menu answer")
         };
@@ -1255,8 +1378,9 @@ mod tests {
         engine.handle(Task::After {
             event: "equicord:context-menu-click".into(),
             data: click.to_string(),
+            account: None,
         });
-        let Verdict::Replace(result) = engine.before("READ", "{}".into(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("READ", "{}".into(), Instant::now() + TASK_LIMIT, None) else {
             panic!("missing click result")
         };
         assert_eq!(result, r#"{"clicked":31}"#);
@@ -1320,7 +1444,7 @@ mod tests {
         )
         .unwrap();
         engine.load(dev);
-        let Verdict::Replace(result) = engine.before("CHECK", "{}".into(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("CHECK", "{}".into(), Instant::now() + TASK_LIMIT, None) else {
             panic!("missing CHECK result")
         };
         let result: Value = serde_json::from_str(&result).unwrap();
@@ -1336,11 +1460,52 @@ mod tests {
 
         settings_model::put("stardust.grants.DevGrantTest.host.sendGateway", Value::Bool(true));
         engine.handle(Task::Setting("stardust.grants.DevGrantTest.host.sendGateway".into()));
-        let Verdict::Replace(result) = engine.before("CHECK", "{}".into(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("CHECK", "{}".into(), Instant::now() + TASK_LIMIT, None) else {
             panic!("missing CHECK result after grant")
         };
         let result: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(result["gw"], "ok");
+    }
+
+    #[test]
+    fn queued_self_previews_expire_with_the_stardust_worker() {
+        use crate::api::state;
+
+        let _home = settings_model::tests::Home::new("stardust-preview");
+        state::reset();
+        state::ingest("READY", r#"{"user":{"id":"7"}}"#);
+        gateway::disable_local();
+        gateway::enable_local();
+        let mut engine = Engine::new().unwrap();
+        let plugin = super::super::parse(
+            r#"
+            // @name PreviewWorker
+            // @enabled true
+            equicord.definePlugin({
+                start() {
+                    equicord.commands.sendBotMessage("11", { content: "draft", author: { id: "7" } });
+                },
+                stop() { equicord.commands.sendBotMessage("11", "cleanup"); }
+            });
+            "#,
+            false,
+        )
+        .unwrap();
+        engine.load(plugin);
+        assert!(gateway::has_local_frames());
+        engine.handle(Task::Reload {
+            name: "PreviewWorker".into(),
+            source: None,
+        });
+        let frame = gateway::next_local_frame().unwrap();
+        assert!(!frame.native_only);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.bytes).unwrap()["d"]["content"],
+            "cleanup"
+        );
+        assert!(!gateway::has_local_frames());
+        gateway::disable_local();
+        state::reset();
     }
 
     #[test]
@@ -1422,7 +1587,7 @@ mod tests {
         let key = "plugins.SharedApiTest.count".to_owned();
         settings_model::put(&key, json!(7));
         engine.handle(Task::Setting(key));
-        let Verdict::Replace(result) = engine.before("PROBE", "{}".into(), Instant::now() + TASK_LIMIT) else {
+        let Verdict::Replace(result) = engine.before("PROBE", "{}".into(), Instant::now() + TASK_LIMIT, None) else {
             panic!("missing PROBE result")
         };
         let result: Value = serde_json::from_str(&result).unwrap();

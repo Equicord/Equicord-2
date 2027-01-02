@@ -43,19 +43,6 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 /// Messages whose native header was built, so their header accessories are not drawn below the text too.
 static HEADERS: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 const MAX_HEADERS: usize = 4096;
-static TRACED: Mutex<Option<HashSet<(&'static str, u64)>>> = Mutex::new(None);
-
-/// Logs each stage a header accessory reaches once per message, to show where one stops.
-fn trace_header(stage: &'static str, message: u64) {
-    let mut traced = TRACED.lock().unwrap_or_else(|error| error.into_inner());
-    let traced = traced.get_or_insert_default();
-    if traced.len() >= MAX_HEADERS {
-        traced.clear();
-    }
-    if traced.insert((stage, message)) {
-        crate::log(&format!("header accessory: {stage} message {message}"));
-    }
-}
 
 pub(super) fn clear_cache() {
     *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -391,9 +378,6 @@ fn render<T>(
             .map(factory_id)
             .collect();
         row.pending = factories.iter().cloned().map(|id| (id, Pending::Dispatch)).collect();
-        if entries.iter().any(places_in_header) {
-            trace_header("requested", message);
-        }
         let mut request = json!({
             "channelId": channel.to_string(),
             "messageId": message.to_string(),
@@ -408,7 +392,11 @@ fn render<T>(
     let resolved = entries
         .into_iter()
         .map(|entry| {
-            let node = is_factory(&entry).then(|| row.nodes.get(&factory_id(&entry))).flatten();
+            let node = if row.nodes.is_empty() || !is_factory(&entry) {
+                None
+            } else {
+                row.nodes.get(&factory_id(&entry))
+            };
             resolve_child(entry, node)
         })
         .collect();
@@ -481,7 +469,6 @@ pub(crate) fn places_in_header(entry: &ExtensionEntry) -> bool {
 }
 
 pub(crate) fn mark_header(channel: u64, message: u64) {
-    trace_header("header built", message);
     let mut headers = HEADERS.lock().unwrap_or_else(|error| error.into_inner());
     let headers = headers.get_or_insert_default();
     if headers.len() >= MAX_HEADERS {
@@ -511,7 +498,7 @@ pub(crate) fn header_nodes(channel: u64, message: u64, entries: Vec<ExtensionEnt
     else {
         return Vec::new();
     };
-    let nodes: Vec<_> = entries
+    entries
         .into_iter()
         .filter_map(|mut entry| {
             let node = row.nodes.get(&factory_id(&entry))?;
@@ -521,12 +508,7 @@ pub(crate) fn header_nodes(channel: u64, message: u64, entries: Vec<ExtensionEnt
             entry.meta["node"] = node.clone();
             Some(entry)
         })
-        .collect();
-    drop(cache);
-    if !nodes.is_empty() {
-        trace_header("drawn", message);
-    }
-    nodes
+        .collect()
 }
 
 #[cfg(test)]

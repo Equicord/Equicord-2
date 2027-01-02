@@ -1805,20 +1805,22 @@ fn header_decorations(channel: u64, message: u64, compact: bool) -> Option<Heade
     }
     let (message_str, channel_str) = (message.to_string(), channel.to_string());
     let author = crate::api::state::message_author(&channel_str, &message_str).unwrap_or_default();
-    let [entries] = crate::plugin_api::extensions::visible_matching([RowKind::Decoration.slot()], |e| {
-        super::message_accessories::is_factory(e) || entry_matches_row(e, &message_str, &channel_str, &author)
+    let slots = [RowKind::Decoration.slot(), RowKind::Accessory.slot()];
+    let [entries, accessories] = crate::plugin_api::extensions::visible_matching(slots, |entry| {
+        if entry.slot == RowKind::Accessory.slot() {
+            super::message_accessories::places_in_header(entry)
+        } else {
+            super::message_accessories::is_factory(entry)
+                || entry_matches_row(entry, &message_str, &channel_str, &author)
+        }
     });
-    let entries = super::message_accessories::resolve_nodes_with(
+    let mut entries = super::message_accessories::resolve_nodes_with(
         RowKind::Decoration.slot(),
         channel,
         message,
         entries,
         &json!({ "compact": compact }),
     );
-    let [accessories] = crate::plugin_api::extensions::visible_matching([RowKind::Accessory.slot()], |e| {
-        super::message_accessories::places_in_header(e)
-    });
-    let mut entries = entries;
     if !accessories.is_empty() {
         // Only a header that really carries the nodes may stop the row from drawing them in its corner.
         // Marking an empty header hid them in compact rows, where the body renders after the header.
@@ -2051,8 +2053,13 @@ fn eq_message_row_post(
 
     let [decorations, mut nickname_icons, registered_accessories, popovers] =
         crate::plugin_api::extensions::visible_matching(ROW_SLOTS, |e| {
-            super::message_accessories::is_factory(e)
-                || entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
+            if super::message_accessories::is_factory(e) {
+                native_accessory_controls.is_none()
+                    || e.slot != RowKind::Accessory.slot()
+                    || matches!(e.meta["position"].as_str(), Some("beforeMessage" | "afterMessage"))
+            } else {
+                entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
+            }
         });
     nickname_icons.retain(|e| !decorations.iter().any(|d| d.owner == e.owner && d.id == e.id));
     let decorations = if HEADER_DECORATIONS.load(Ordering::Acquire) {
@@ -2060,13 +2067,6 @@ fn eq_message_row_post(
     } else {
         super::message_accessories::resolve_nodes(RowKind::Decoration.slot(), row_ch_id, row_msg_id, decorations)
     };
-    let mut registered_accessories = registered_accessories;
-    if native_accessory_controls.is_some() {
-        registered_accessories.retain(|entry| {
-            !super::message_accessories::is_factory(entry)
-                || matches!(entry.meta["position"].as_str(), Some("beforeMessage" | "afterMessage"))
-        });
-    }
     let mut leading = Vec::new();
     let mut trailing = Vec::new();
     let mut accessory_children = Vec::new();

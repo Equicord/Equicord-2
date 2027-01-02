@@ -1870,8 +1870,8 @@ extern "C" fn hosted_render(out: *mut u64, index: *const usize, _: *mut u8, _: u
             return;
         }
         let g = Gpui;
-        if let Some(entry) = crate::plugin_api::extensions::visible_by_priority("user_area").get(index) {
-            g.into_any(user_area_button(&g, entry), out.cast());
+        if let Some(entry) = crate::plugin_api::extensions::visible_at_priority("user_area", index) {
+            g.into_any(user_area_button(&g, &entry), out.cast());
         }
     });
     out
@@ -1934,7 +1934,7 @@ fn add_plugin_buttons(parent: &mut usize) {
     let Some(inline) = INLINE.get().filter(|_| gpui::is_ready()) else {
         return;
     };
-    let count = crate::plugin_api::extensions::visible_by_priority("user_area").len();
+    let count = crate::plugin_api::extensions::with_visible_slot("user_area", |entries| entries.count());
     // SAFETY: make_mut and push are the ones the account row's child call makes, the Rc is laid out like
     // Phoenix's Rc<dyn _> with our table, and Phoenix frees it with its own allocator.
     unsafe {

@@ -637,16 +637,11 @@ fn count_width(count: u32) -> f32 {
     }
 }
 
-fn added_height(entries: &[crate::plugin_api::extensions::ExtensionEntry]) -> u32 {
-    entries
-        .iter()
-        .map(|entry| {
-            let meta = &entry.meta;
-            let compact = meta["showLabel"] == true && !meta["node"].is_object() && !meta["imageUrl"].is_string();
-            // The small native text button is 24px high. Icon tiles are 40px. Both use the column's 8px gap.
-            if compact { 24 + 8 } else { 40 + 8 }
-        })
-        .sum()
+fn tile_height(entry: &ExtensionEntry) -> u32 {
+    let meta = &entry.meta;
+    let compact = meta["showLabel"] == true && !meta["node"].is_object() && !meta["imageUrl"].is_string();
+    // Both heights include the column's 8px gap.
+    if compact { 24 + 8 } else { 40 + 8 }
 }
 
 fn fit(state: usize, index: usize, position: Position, extra: u32) {
@@ -914,6 +909,15 @@ extern "C" fn fit_rail(rail: usize) {
 }
 
 fn fit_tiles(rail: usize) {
+    let heights = super::extensions::with_visible_slot(SLOT, |entries| {
+        let mut heights = [0; 3];
+        for entry in entries {
+            if let Some(position) = Position::of(entry) {
+                heights[position as usize] += tile_height(entry);
+            }
+        }
+        heights
+    });
     for position in Position::ALL {
         let index = match position {
             Position::Above => Some(0),
@@ -921,7 +925,7 @@ fn fit_tiles(rail: usize) {
             Position::Below => first_of_kind(rail, ADD_SERVER_KIND),
         };
         if let Some(index) = index {
-            fit(rail, index, position, added_height(&placed(position)));
+            fit(rail, index, position, heights[position as usize]);
         }
     }
 }
@@ -1256,7 +1260,7 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> u32 {
 
     // SAFETY: `orig` was moved into `col`; `into_any` replaces `*out` with the wrapped `AnyElement`.
     g.into_any(col, out.cast());
-    added_height(&entries)
+    entries.iter().map(tile_height).sum()
 }
 
 fn place(out: *mut [u64; 4], state: usize, index: usize, position: Position, app: usize) {

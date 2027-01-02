@@ -1376,11 +1376,33 @@ pub fn visible_for_slot(slot: &str) -> Vec<ExtensionEntry> {
 /// The visible entries of `slot`, lowest `priority` first, ties in registry order.
 pub fn visible_by_priority(slot: &str) -> Vec<ExtensionEntry> {
     let mut entries = visible_for_slot(slot);
-    entries.sort_by(|a, b| {
-        let priority = |entry: &ExtensionEntry| entry.meta["priority"].as_f64().unwrap_or(0.0);
-        priority(a).total_cmp(&priority(b))
-    });
+    entries.sort_by(compare_priority);
     entries
+}
+
+fn compare_priority(a: &ExtensionEntry, b: &ExtensionEntry) -> std::cmp::Ordering {
+    let priority = |entry: &ExtensionEntry| entry.meta["priority"].as_f64().unwrap_or(0.0);
+    priority(a).total_cmp(&priority(b))
+}
+
+// The callback runs under the registry read lock. Keep rendering and plugin calls outside it.
+pub(crate) fn with_visible_slot<T: Default>(
+    slot: &str,
+    read: impl FnOnce(&mut dyn Iterator<Item = &ExtensionEntry>) -> T,
+) -> T {
+    if !has_visible_slot(slot) {
+        return T::default();
+    }
+    let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    read(&mut reg.iter().filter(|entry| !entry.hidden && entry.slot == slot))
+}
+
+pub(crate) fn visible_at_priority(slot: &str, index: usize) -> Option<ExtensionEntry> {
+    with_visible_slot(slot, |entries| {
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort_by(|a, b| compare_priority(a, b));
+        entries.get(index).copied().cloned()
+    })
 }
 
 /// Keep the picker revision, source names and selected item list from a
@@ -1727,11 +1749,14 @@ mod tests {
         ] {
             register(owner, "user_area", "", id, meta).unwrap();
         }
-        let order: Vec<String> = visible_by_priority("user_area")
-            .into_iter()
-            .filter(|e| e.owner == owner)
-            .map(|e| e.id)
-            .collect();
+        let entries = visible_by_priority("user_area");
+        assert_eq!(with_visible_slot("user_area", |rows| rows.count()), entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let selected = visible_at_priority("user_area", index).unwrap();
+            assert_eq!((selected.owner, selected.id), (entry.owner.clone(), entry.id.clone()));
+        }
+        assert!(visible_at_priority("user_area", entries.len()).is_none());
+        let order: Vec<String> = entries.into_iter().filter(|e| e.owner == owner).map(|e| e.id).collect();
         clear_owner(owner);
         assert_eq!(order, ["left", "first-zero", "second-zero", "right"]);
     }

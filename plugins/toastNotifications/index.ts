@@ -1,8 +1,7 @@
 import { mutedUntil, showNotification } from "@api/Notifications";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
-import { getLegacyUserSetting } from "@api/UserSettings";
+import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, SelectedChannelStore, StreamerModeStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -153,7 +152,6 @@ interface GuildNotifSettings {
 
 let selfId: string | null = null;
 let selfStatus = "online";
-let streamerModeEnabled = false;
 const friends = new Set<string>();
 const guildSettings = new Map<string, GuildNotifSettings>();
 
@@ -210,7 +208,6 @@ definePlugin({
     start() {
         ignoredUsers = parseIdList(settings.store.ignoreUsers);
         notifyFor = parseIdList(settings.store.notifyFor);
-        streamerModeEnabled = Boolean(getLegacyUserSetting("streamer_mode", false));
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
         const st = PresenceStore.getStatus();
@@ -227,7 +224,6 @@ definePlugin({
         notifyFor = [];
         selfId = null;
         selfStatus = "online";
-        streamerModeEnabled = false;
         friends.clear();
         guildSettings.clear();
     },
@@ -271,10 +267,6 @@ definePlugin({
         GUILD_DELETE(g: { id?: string; unavailable?: boolean }) {
             if (g?.id && !g.unavailable) guildSettings.delete(g.id);
         },
-        STREAMER_MODE_UPDATE(data: { value?: boolean; enabled?: boolean }) {
-            if (typeof data?.value === "boolean") streamerModeEnabled = data.value;
-            else if (typeof data?.enabled === "boolean") streamerModeEnabled = data.enabled;
-        },
         USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
             recordGuildSettings(entry);
         },
@@ -286,7 +278,7 @@ definePlugin({
             if (ignoredUsers.includes(msg.author.id)) return;
             const currentStatus = selfStatus || PresenceStore.getStatus()?.status || "online";
             if (settings.store.respectDoNotDisturb && currentStatus === "dnd") return;
-            if (settings.store.disableInStreamerMode && (streamerModeEnabled || Boolean(getLegacyUserSetting("streamer_mode", false)))) return;
+            if (settings.store.disableInStreamerMode && StreamerModeStore.enabled) return;
 
             const ch = ChannelStore.getChannel(msg.channel_id);
             if (!ch) return;

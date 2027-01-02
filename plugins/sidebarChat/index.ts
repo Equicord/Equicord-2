@@ -57,6 +57,7 @@ type Message = Record<string, any>;
 type Change = (messages: Message[]) => Message[];
 let sidebarMessages: Message[] = [];
 let pending: Change[] | undefined;
+let loadedChannel: Record<string, any> | undefined;
 
 function canOpenChannel(channelId: string): boolean {
     const ch = ChannelStore.getChannel(channelId);
@@ -114,7 +115,7 @@ async function resolveDmChannelId(userId: string): Promise<string | null> {
 }
 
 function getChannelTitle(channelId: string): string {
-    const channel = ChannelStore.getChannel(channelId);
+    const channel = ChannelStore.getChannel(channelId) ?? (loadedChannel?.id === channelId ? loadedChannel : undefined);
     if (!channel) return "Chat";
     if (channel.type === 1 || channel.type === 3) {
         if (channel.name) return String(channel.name);
@@ -206,6 +207,17 @@ function changeMessages(change: Change) {
     renderPanel();
 }
 
+async function loadChannel(channelId: string) {
+    try {
+        const { body } = await RestAPI.get<Record<string, any>>({ url: `/channels/${channelId}` });
+        if (!running || activeChannelId !== channelId || body?.id !== channelId) return;
+        loadedChannel = body;
+        renderPanel();
+    } catch {
+        return;
+    }
+}
+
 async function openSidebar(channelId: string) {
     if (!running || !canOpenChannel(channelId)) return;
     const changes: Change[] = [];
@@ -217,6 +229,7 @@ async function openSidebar(channelId: string) {
     if (settings.store.persistSidebar) settings.store.sidebarChannelId = channelId;
     sidebarMessages = MessageStore.getMessages(channelId, 8).slice().reverse();
     renderPanel();
+    if (!ChannelStore.getChannel(channelId)) void loadChannel(channelId);
     try {
         const response = await RestAPI.get<Message[]>({ url: `/channels/${channelId}/messages`, query: { limit: 8 } });
         if (pending !== changes || !Array.isArray(response.body)) return;
@@ -228,6 +241,11 @@ async function openSidebar(channelId: string) {
     } finally {
         if (pending === changes) pending = undefined;
     }
+}
+
+function restoreSidebar() {
+    const { persistSidebar, sidebarChannelId } = settings.store;
+    if (persistSidebar && sidebarChannelId && UserStore.getCurrentUser()) void openSidebar(sidebarChannelId);
 }
 
 async function openSidebarForUser(userId: string) {
@@ -355,7 +373,7 @@ definePlugin({
                 },
             }),
         );
-        if (settings.store.persistSidebar && settings.store.sidebarChannelId) void openSidebar(settings.store.sidebarChannelId);
+        restoreSidebar();
     },
 
     stop() {
@@ -370,6 +388,7 @@ definePlugin({
     },
 
     gateway: {
+        READY: restoreSidebar,
         CHANNEL_DELETE(channel) {
             const id = String(channel?.id ?? "");
             if (!id) return;

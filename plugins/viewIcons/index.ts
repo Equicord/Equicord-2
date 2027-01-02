@@ -58,7 +58,7 @@ function showAsset(title: string, url?: string) {
     const banner = title.endsWith("Banner");
     const ratio = title === "Server Banner" ? 9 / 16 : banner ? 2 / 5 : 1;
     const view = viewport();
-    const limit = banner ? 1024 : 512;
+    const limit = banner ? 912 : 512;
     const width = view ? Math.max(100, Math.floor(Math.min(limit, view.width - 96, (view.height - 160) / ratio))) : limit;
     openModal({
         size: "xl",
@@ -230,17 +230,21 @@ definePlugin({
     renderProfileSection: {
         includeModal: true,
         render({ userId }) {
-            const profile = equicord.stores.profile(userId);
+            const guildId = ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id;
+            const server = guildId ? equicord.stores.profile(userId, guildId) : undefined;
+            const profile = server?.user ? server : equicord.stores.profile(userId);
             const user = profile?.user ?? UserStore.getUser(userId);
             if (!user) return null;
+            const serverAvatar = server?.guild_member?.avatar;
             const children: Equicord.UiNode[] = [{
                 type: "button", id: "avatar", label: "View Avatar", size: "small",
-                action: userAvatar(userId, user),
+                action: serverAvatar ? assetUrl(`guilds/${guildId}/users/${userId}/avatars`, serverAvatar) : userAvatar(userId, user),
             }];
+            const serverBanner = server?.guild_member_profile?.banner;
             const banner = profile?.user_profile?.banner ?? user.banner;
-            if (banner) children.push({
+            if (serverBanner || banner) children.push({
                 type: "button", id: "banner", label: "View Banner", size: "small",
-                action: assetUrl(`banners/${userId}`, banner),
+                action: serverBanner ? assetUrl(`guilds/${guildId}/users/${userId}/banners`, serverBanner) : assetUrl(`banners/${userId}`, banner),
             });
             return { type: "row", children, gap: 6 };
         },
@@ -249,7 +253,7 @@ definePlugin({
     gateway: {
         "equicord:extension-click"({ owner, slot, action }: Equicord.UiClickEvent) {
             if (owner !== "ViewIcons" || slot !== "profile_section" || !action?.startsWith(CDN + "/")) return;
-            showAsset(action.startsWith(CDN + "/banners/") ? "Banner" : "Avatar", action);
+            showAsset(action.includes("/banners/") ? "Banner" : "Avatar", action);
         },
     },
 

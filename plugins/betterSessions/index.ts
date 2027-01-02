@@ -25,6 +25,7 @@ interface AuthSession {
 
 let checkInterval: number | undefined;
 let request = 0;
+let devicesRequest = 0;
 let account: { id: string; saved: Record<string, SavedSession>; sessions: AuthSession[]; } | undefined;
 
 function showDevices() {
@@ -98,7 +99,7 @@ function showDevices() {
     });
 }
 
-async function checkNewSessions(): Promise<void> {
+async function checkNewSessions(notify = true): Promise<void> {
     const userId = UserStore.getCurrentUser()?.id;
     if (!userId) return;
     const check = ++request;
@@ -111,7 +112,7 @@ async function checkNewSessions(): Promise<void> {
         const key = session.id_hash;
         if (Object.hasOwn(saved, key)) continue;
         saved[key] = { name: "", isNew: true };
-        showNotification({
+        if (notify) showNotification({
             title: "BetterSessions",
             body: `New session:\n${session.client_info.os} · ${session.client_info.platform} · ${session.client_info.location}`,
             permanent: true,
@@ -151,7 +152,11 @@ definePlugin({
     },
 
     onAboutAction(action) {
-        if (action === "devices") showDevices();
+        if (action !== "devices") return;
+        const opening = ++devicesRequest;
+        void checkNewSessions(false).catch(() => { }).then(() => {
+            if (opening === devicesRequest) showDevices();
+        });
     },
 
     start() {
@@ -163,6 +168,7 @@ definePlugin({
 
     stop() {
         request++;
+        devicesRequest++;
         clearInterval(checkInterval);
         account = undefined;
     },

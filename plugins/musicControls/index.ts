@@ -643,7 +643,7 @@ async function getTrackLyrics(track: ActiveTrack): Promise<SyncedLyric[] | null>
         return entry.lyricsVersions.Translated ?? baseLines;
     }
     if (conversion === "Romanized" && baseLines) {
-        if (!entry.lyricsVersions.Romanized) {
+        if (!entry.lyricsVersions.Romanized && baseLines.some(line => /[^\u0000-\u007F]/.test(line.text ?? ""))) {
             const romanized = await convertLyrics(baseLines, "", true);
             if (tidalDestroyed) return null;
             if (romanized) {

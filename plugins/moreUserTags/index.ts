@@ -1,3 +1,4 @@
+import { sendGatewayPayload } from "@api/Gateway";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
 import { definePluginSettings, migratePluginToSettings } from "@api/Settings";
@@ -28,6 +29,41 @@ type TagConfigMap = Record<TagName, TagConfig>;
 
 let removeStyle: (() => void) | undefined;
 const memberRoles = new Map<string, string[] | null>();
+const requested = new Set<string>();
+const pending = new Map<string, string[]>();
+let requestTimer: number | undefined;
+
+function requestMembers() {
+    requestTimer = undefined;
+    const [guildId, ids] = pending.entries().next().value ?? [];
+    if (!guildId || !ids) return;
+    const user_ids = ids.splice(0, 100);
+    if (!ids.length) pending.delete(guildId);
+    try {
+        sendGatewayPayload(8, { guild_id: guildId, user_ids, presences: false });
+    } catch {
+        for (const id of user_ids) requested.delete(guildId + ":" + id);
+    }
+    requestTimer = setTimeout(requestMembers, 1000);
+}
+
+function requestMember(guildId: string, userId: string) {
+    const key = guildId + ":" + userId;
+    if (requested.has(key)) return;
+    requested.add(key);
+    const ids = pending.get(guildId);
+    if (ids) ids.push(userId);
+    else pending.set(guildId, [userId]);
+    requestTimer ??= setTimeout(requestMembers, 250);
+}
+
+function clearMembers() {
+    clearTimeout(requestTimer);
+    requestTimer = undefined;
+    pending.clear();
+    requested.clear();
+    memberRoles.clear();
+}
 
 function updateMember(guildId: string, member: Record<string, any>, removed = false) {
     const userId = member?.user?.id ?? member?.user_id;
@@ -38,7 +74,11 @@ function updateMember(guildId: string, member: Record<string, any>, removed = fa
         && previous.every((role, i) => role === member.roles[i])) return false;
     memberRoles.delete(key);
     memberRoles.set(key, removed ? null : member.roles);
-    if (memberRoles.size > 4096) memberRoles.delete(memberRoles.keys().next().value!);
+    if (memberRoles.size > 4096) {
+        const oldest = memberRoles.keys().next().value!;
+        memberRoles.delete(oldest);
+        requested.delete(oldest);
+    }
     return true;
 }
 
@@ -53,6 +93,10 @@ function clearGuild({ id }: { id: string }) {
     const count = memberRoles.size;
     for (const key of memberRoles.keys()) {
         if (key.startsWith(id + ":")) memberRoles.delete(key);
+    }
+    pending.delete(id);
+    for (const key of requested) {
+        if (key.startsWith(id + ":")) requested.delete(key);
     }
     if (memberRoles.size !== count) refreshTags();
 }
@@ -105,7 +149,9 @@ function getTag(user: any, channel: any, isChat: boolean, message?: any): string
     const snapshot = guild && roles !== undefined
         ? { ...guild, members: [{ user_id: user.id, roles }] }
         : message?.member?.roles;
-    const perms = PermissionStore.computePermissions(channel, user.id, snapshot) ?? 0n;
+    const known = PermissionStore.computePermissions(channel, user.id, snapshot);
+    if (guild && roles === undefined && known === undefined && !message?.webhook_id) requestMember(guild.id, user.id);
+    const perms = known ?? 0n;
 
     for (const tag of TAG_DEFS) {
         if (isChat ? !configs[tag.name].showInChat : !configs[tag.name].showInNotChat) continue;
@@ -220,7 +266,7 @@ definePlugin({
     start: updateAppTag,
     gateway: {
         READY() {
-            memberRoles.clear();
+            clearMembers();
             refreshTags();
         },
         GUILD_CREATE: clearGuild,
@@ -255,7 +301,7 @@ definePlugin({
         },
     },
     stop() {
-        memberRoles.clear();
+        clearMembers();
         removeStyle?.();
         removeStyle = undefined;
     },

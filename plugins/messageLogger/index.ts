@@ -140,6 +140,11 @@ function recordGuildSelfRoles(g: Record<string, any>, myId?: string | null, merg
     }
 }
 
+function getSelfRoles(guildId: string, myId: string): Set<string> | undefined {
+    if (!selfRolesByGuild.has(guildId)) recordGuildSelfRoles(GuildStore.getGuild(guildId) ?? {}, myId);
+    return selfRolesByGuild.get(guildId);
+}
+
 function canManageMessagesInChannel(channelId: string, myId: string): boolean {
     const ch = ChannelStore.getChannel(channelId);
     if (ch?.type === 1 || ch?.type === 3) return false;
@@ -150,14 +155,7 @@ function canManageMessagesInChannel(channelId: string, myId: string): boolean {
     if (!guild) return true;
     if (String(guild.owner_id ?? "") === myId) return true;
 
-    let memberRoleIds = selfRolesByGuild.get(guildId);
-    if (!memberRoleIds && Array.isArray(guild.members)) {
-        const selfMember = guild.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === myId);
-        if (selfMember && Array.isArray(selfMember.roles)) {
-            memberRoleIds = new Set(selfMember.roles.map(String));
-            selfRolesByGuild.set(guildId, memberRoleIds);
-        }
-    }
+    const memberRoleIds = getSelfRoles(guildId, myId);
     if (!memberRoleIds) return true;
 
     const guildRoles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
@@ -1182,6 +1180,11 @@ function doesMentionMe(data: Record<string, any>): boolean {
     if (data?.mention_everyone) return true;
     if (Array.isArray(data?.mentions) && data.mentions.some((u: any) => String(u?.id ?? u) === myId)) {
         return true;
+    }
+    if (Array.isArray(data?.mention_roles) && data.mention_roles.length) {
+        const guildId = data.guild_id ?? getChannelMeta(data.channel_id).guildId;
+        const myRoles = guildId ? getSelfRoles(guildId, myId) : undefined;
+        if (data.mention_roles.some((id: string) => myRoles?.has(id))) return true;
     }
     const content = typeof data?.content === "string" ? data.content : "";
     return content.includes(`<@${myId}>`) || content.includes(`<@!${myId}>`);

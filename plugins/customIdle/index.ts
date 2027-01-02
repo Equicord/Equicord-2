@@ -166,6 +166,7 @@ definePlugin({
             if (d.status === "idle") {
                 const now = Date.now();
                 const since = typeof d.since === "number" && d.since > 0 && d.since <= now ? d.since : null;
+                if (since === null && idleSince === null && d.afk !== true) return;
                 const remaining = since === null ? 0 : since + timeoutMinutes * 60_000 - now;
                 if (!nativeTimeout && since !== null && remaining > 0) {
                     clearInactivity();

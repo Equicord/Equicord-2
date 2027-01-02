@@ -7042,7 +7042,7 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
     let ready = json!({
         "user":{"id":"123"},
         "guilds":[{"id":"9001","features":["COMMUNITY"]},{"id":"9002"},{"id":"9003"}],
-        "user_guild_settings":[{"guild_id":"9001","flags":8224}],
+        "user_guild_settings":[{"guild_id":"9001","flags":16416}],
         "user_settings":{"guild_folders":[{"id":-1,"guild_ids":["9001","9002","9001","9004"]},{"guild_ids":["9003"]}]}
     });
     user_settings::ingest("READY", &ready);
@@ -7096,7 +7096,7 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
         .collect();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["path"], "/users/@me/guilds/9001/settings");
-    assert_eq!(calls[0]["body"]["flags"], 16416);
+    assert_eq!(calls[0]["body"]["flags"], 8224);
     assert_eq!(calls[1]["path"], "/users/@me/guilds/9002/settings");
     assert_eq!(rig.storage(name)["delay"], 250);
     rig.disable(name);
@@ -7137,7 +7137,7 @@ fn new_guild_settings_ignores_existing_guilds_and_handles_new_join() {
     assert_eq!(calls[0]["body"]["suppress_roles"], true);
     assert_eq!(calls[0]["body"]["mute_scheduled_events"], true);
     assert_eq!(calls[0]["body"]["notify_highlights"], 1);
-    assert_eq!(calls[0]["body"]["flags"], 1 << 14);
+    assert_eq!(calls[0]["body"]["flags"], 1 << 13);
     assert_eq!(calls[1]["method"], "PATCH");
     assert_eq!(calls[1]["path"], "/users/@me/guilds/approved-guild/settings");
 
@@ -9856,6 +9856,7 @@ fn scheduled_messages_better_sessions_and_status_while_active_drive_rest_and_tim
         "{bs_notifs}"
     );
     rig.ui_action("BetterSessions", "", "devices", None);
+    rig.pump();
     let dialog = crate::components::plugin_modal::OPENED
         .lock()
         .unwrap()
@@ -14143,6 +14144,7 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
         json!({"position":"guild","icon":"voice"}),
     )
     .unwrap();
+    crate::api::state::ingest("GUILD_CREATE", r#"{"id":"234","name":"Hide"}"#);
     rig.builtin("HideServers");
     let _ = rig.before(
         "equicord:context-menu-patch",
@@ -14263,6 +14265,7 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
     assert!(guild_entry(235).is_some());
     rig.ui_action("HideServers", "resetHidden", "reset", None);
     plugins::unregister("HideServers");
+    crate::api::state::reset();
     rig.builtin("WhitelistedEmojis");
     rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "draft", Some("111"));
     rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "add", None);
@@ -21232,15 +21235,30 @@ fn ignore_activities_toggles_current_apps_and_keeps_the_restore_action() {
     let menu = rig.render_ui(plugin, "idsList").unwrap().to_string();
     assert!(menu.contains("unignore:game:Local Game"));
     rig.ui_action(plugin, "idsList", "unignore:game:Local Game", None);
+    let restored = rig.storage(plugin)["visible"].clone();
+    assert_eq!(
+        restored,
+        json!([{"type":0,"name":"Local Game"}, {"type":0,"name":"Puzzle"}, {"type":2,"name":"Puzzle"}])
+    );
+    let resent = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"status":"idle","activities":restored}});
+    if let Some(Verdict::Replace(out)) = rig.before("equicord:out:PRESENCE_UPDATE", &resent.to_string()) {
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["d"], resent["d"]);
+    }
     assert!(
         !rig.render_ui(plugin, "idsList")
             .unwrap()
             .to_string()
-            .contains("game:Local Game")
+            .contains("unignore:game:Local Game")
     );
     assert!(menu.contains("unignore:111") && menu.contains("Puzzle"));
     rig.ui_action(plugin, "idsList", "unignore:111", None);
-    assert!(!rig.render_ui(plugin, "idsList").unwrap().to_string().contains("Puzzle"));
+    assert!(
+        !rig.render_ui(plugin, "idsList")
+            .unwrap()
+            .to_string()
+            .contains("unignore:")
+    );
+    assert_eq!(rig.storage(plugin)["visible"], initial["d"]["presence"]["activities"]);
 }
 
 #[test]
@@ -21875,6 +21893,7 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
     rig.ui_action("CustomRPC", "config", "field:appName", Some("Equicord"));
     let _ = crate::api::gateway::drain_queued_sends();
     rig.ui_action("CustomRPC", "config", "field:details", Some("Rust Port"));
+    rig.engine.fire_all_timers();
     let queued = crate::api::gateway::drain_queued_sends();
     assert!(
         !queued.is_empty(),
@@ -23427,11 +23446,11 @@ fn favorite_emoji_first_targets_the_clicked_emoji_and_orders_alias_choices() {
         if emoji.is_none() {
             let rows = answer["children"].as_array().unwrap();
             assert_eq!(rows.len(), 3);
-            assert_eq!(rows[0]["label"], "Edit alias :yay:");
-            assert_eq!(rows[1]["label"], "Set alias for :plain:");
-            assert_eq!(rows[2]["label"], "Set alias for 👍🏽");
+            assert_eq!(rows[0]["label"], "Add alias for :happy:");
+            assert_eq!(rows[1]["label"], "Add alias for :plain:");
+            assert_eq!(rows[2]["label"], "Add alias for 👍🏽");
         } else if emoji == Some(favorite) {
-            assert_eq!(answer["label"], "Edit alias :yay:");
+            assert_eq!(answer["label"], "Add alias");
         } else {
             assert!(answer.is_null());
         }
@@ -23450,7 +23469,11 @@ fn favorite_emoji_first_targets_the_clicked_emoji_and_orders_alias_choices() {
         editor["children"][0]["children"][0]["text"],
         ":cheer: → <a:renamed:123456789012345678>"
     );
-    assert_eq!(editor["children"][1]["type"], "divider");
+    assert_eq!(
+        editor["children"][1]["children"][0]["text"],
+        ":yay: → <a:old:123456789012345678>"
+    );
+    assert_eq!(editor["children"][2]["type"], "divider");
     frecency::reset();
     crate::api::state::reset();
 }
@@ -23707,6 +23730,7 @@ fn new_plugins_manager_tracks_disabled_plugins_and_setting_keys() {
     rig.pump();
     let opened = OPENED.lock().unwrap();
     assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0]["width"], 632);
     let grid = &opened[0]["children"][1];
     assert_eq!(grid["gap"], 16);
     let rows = grid["children"].as_array().unwrap();
@@ -38960,8 +38984,8 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
         &json!({"owner":plugin,"slot":"profile_section","action":section["children"][1]["action"]}).to_string(),
     );
     let banner = rig.storage(plugin)["image"].clone();
-    assert_eq!(banner["width"], 1024);
-    assert_eq!(banner["height"], 410);
+    assert_eq!(banner["width"], 912);
+    assert_eq!(banner["height"], 365);
     assert_eq!(banner["animated"], true);
     assert_eq!(
         banner["src"],

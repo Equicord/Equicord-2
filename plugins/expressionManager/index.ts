@@ -177,8 +177,10 @@ function openExpressionModal(url: string, name: string, { target, clone }: { tar
                 }
                 showToast?.(target ? "Expression updated." : clone ? `Successfully cloned ${name} to ${guild.name}!` : "Emoji uploaded!", "success");
                 modal.close();
-            } catch (error) {
-                showToast?.(String(error), "critical");
+            } catch (error: any) {
+                const message = error?.body?.message;
+                if (clone) console.error(`Failed to clone ${name} to guild ${guildId}`, error);
+                showToast?.(clone ? `Failed to clone: ${message ?? "Something went wrong (check console!)"}` : message ?? String(error), "critical");
             } finally {
                 saving = false;
             }

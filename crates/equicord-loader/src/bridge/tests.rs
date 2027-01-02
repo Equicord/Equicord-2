@@ -7042,7 +7042,7 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
     let ready = json!({
         "user":{"id":"123"},
         "guilds":[{"id":"9001","features":["COMMUNITY"]},{"id":"9002"},{"id":"9003"}],
-        "user_guild_settings":[{"guild_id":"9001","flags":8224}],
+        "user_guild_settings":[{"guild_id":"9001","flags":16416}],
         "user_settings":{"guild_folders":[{"id":-1,"guild_ids":["9001","9002","9001","9004"]},{"guild_ids":["9003"]}]}
     });
     user_settings::ingest("READY", &ready);
@@ -7096,7 +7096,7 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
         .collect();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["path"], "/users/@me/guilds/9001/settings");
-    assert_eq!(calls[0]["body"]["flags"], 16416);
+    assert_eq!(calls[0]["body"]["flags"], 8224);
     assert_eq!(calls[1]["path"], "/users/@me/guilds/9002/settings");
     assert_eq!(rig.storage(name)["delay"], 250);
     rig.disable(name);
@@ -7137,7 +7137,7 @@ fn new_guild_settings_ignores_existing_guilds_and_handles_new_join() {
     assert_eq!(calls[0]["body"]["suppress_roles"], true);
     assert_eq!(calls[0]["body"]["mute_scheduled_events"], true);
     assert_eq!(calls[0]["body"]["notify_highlights"], 1);
-    assert_eq!(calls[0]["body"]["flags"], 1 << 14);
+    assert_eq!(calls[0]["body"]["flags"], 1 << 13);
     assert_eq!(calls[1]["method"], "PATCH");
     assert_eq!(calls[1]["path"], "/users/@me/guilds/approved-guild/settings");
 

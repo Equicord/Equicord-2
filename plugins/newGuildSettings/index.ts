@@ -97,7 +97,7 @@ function applyDefaultSettings(guildId: string | null | undefined, features?: unk
 
     if (settings.store.showAllChannels && isOptInGuild(guildId, features)) {
         const currentFlags = guildFlags.get(guildId) ?? 0;
-        body.flags = (currentFlags & ~OPT_IN_CHANNELS_OFF) | OPT_IN_CHANNELS_ON;
+        body.flags = (currentFlags & ~OPT_IN_CHANNELS_ON) | OPT_IN_CHANNELS_OFF;
     }
 
     void RestAPI.patch({ url: `/users/@me/guilds/${guildId}/settings`, body }).catch(() => { });

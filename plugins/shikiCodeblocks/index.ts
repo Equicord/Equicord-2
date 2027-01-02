@@ -2,7 +2,7 @@ import * as DataStore from "@api/DataStore";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
-import { registerStyle, unregisterStyle } from "@api/Styles";
+import { type CodeSyntaxTheme, type CodeSyntaxToken, registerCodeSyntaxTheme, registerStyle, unregisterStyle } from "@api/Styles";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { showToast } from "@utils/native";
@@ -106,28 +106,76 @@ function resolveThemeUrl(override?: { theme?: string; customTheme?: string; }): 
     return themes.DarkPlus;
 }
 
-function hexToRgba(hex: string, opacityPercent: number): string {
-    let clean = hex.trim().replace(/^#/, "");
-    const alpha = Math.max(0, Math.min(100, opacityPercent)) / 100;
-    if (clean.length === 3 || clean.length === 4) {
-        clean = clean.slice(0, 3).split("").map(c => c + c).join("");
-    }
-    if (clean.length === 6 || clean.length === 8) {
-        const r = parseInt(clean.slice(0, 2), 16);
-        const g = parseInt(clean.slice(2, 4), 16);
-        const b = parseInt(clean.slice(4, 6), 16);
-        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-            return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
+type SyntaxClass = Exclude<CodeSyntaxToken, "text-code" | "background-code">;
+
+// TextMate scopes for each class Phoenix's native highlighter draws.
+const SCOPES: Record<SyntaxClass, readonly string[]> = {
+    addition: ["markup.inserted"],
+    builtin: ["support.function", "support.class", "support.type", "support.constant", "constant.language"],
+    comment: ["comment"],
+    decorator: ["meta.decorator", "entity.name.function.decorator", "punctuation.decorator"],
+    deletion: ["markup.deleted"],
+    error: ["invalid"],
+    escape: ["constant.character.escape"],
+    keyword: ["keyword", "storage.type", "storage.modifier", "keyword.control"],
+    namespace: ["entity.name.namespace", "entity.name.module"],
+    number: ["constant.numeric"],
+    operator: ["keyword.operator"],
+    property: ["variable.other.property", "support.type.property-name", "meta.object-literal.key"],
+    regexp: ["string.regexp"],
+    string: ["string"],
+    title: ["entity.name.function", "entity.name.type", "entity.name.class"],
+    variable: ["variable"],
+};
+
+interface Palette {
+    bg?: string;
+    fg?: string;
+    classes: Partial<Record<SyntaxClass, string>>;
+}
+
+function toRgb(value: unknown): string | undefined {
+    if (typeof value !== "string") return;
+    const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(value.trim())?.[1];
+    if (!hex) return;
+    const rgb = hex.length <= 4 ? hex.slice(0, 3).split("").map(c => c + c).join("") : hex.slice(0, 6);
+    return `#${rgb.toLowerCase()}`;
+}
+
+// Pick the most specific plain selector for each scope, later rules winning ties like VS Code.
+// Descendant and exclusion selectors are skipped rather than approximated.
+function paletteFromTheme(json: any): Palette {
+    const rules: { selector: string; color: string; }[] = [];
+    for (const rule of Array.isArray(json?.tokenColors) ? json.tokenColors : []) {
+        const color = toRgb(rule?.settings?.foreground);
+        if (!color) continue;
+        const scopes = Array.isArray(rule.scope) ? rule.scope : typeof rule.scope === "string" ? rule.scope.split(",") : [];
+        for (const scope of scopes) {
+            const selector = typeof scope === "string" ? scope.trim() : "";
+            if (/^[\w.-]+$/.test(selector)) rules.push({ selector, color });
         }
     }
-    return hex;
+    const classes: Palette["classes"] = {};
+    for (const [name, targets] of Object.entries(SCOPES) as [SyntaxClass, readonly string[]][]) {
+        let best: { length: number; color: string; } | undefined;
+        for (const target of targets) {
+            for (const { selector, color } of rules) {
+                if (target !== selector && !target.startsWith(selector + ".")) continue;
+                if (!best || selector.length >= best.length) best = { length: selector.length, color };
+            }
+            if (best) break;
+        }
+        if (best) classes[name] = best.color;
+    }
+    const colors = json?.colors ?? {};
+    return { bg: toRgb(colors["editor.background"]), fg: toRgb(colors["editor.foreground"]), classes };
 }
 
 const THEME_STYLE_ID = "shiki-codeblocks-theme";
 const DEVICON_STYLE_ID = "shiki-codeblocks-devicon";
 const DEVICON_CSS = `@import url("https://cdn.jsdelivr.net/gh/devicons/devicon@v2.17.0/devicon.min.css");`;
 const THEME_CACHE_KEY = "shiki-theme-cache";
-const themeCache = new Map<string, { bg: string; fg: string; accent: string; }>();
+const themeCache = new Map<string, Palette>();
 let running = false;
 let loadSeq = 0;
 
@@ -141,20 +189,18 @@ function syncDeviconStyle(mode?: string): void {
     }
 }
 
-function applyThemeStyle(palette: { bg: string; fg: string; accent: string; }, bgOpacityOverride?: number): void {
+function applyThemeStyle(palette: Palette, bgOpacityOverride?: number): void {
     if (!running) return;
+    // Phoenix's highlighter takes opaque colors. A translucent background keeps the native one.
     const opacity = Number(bgOpacityOverride ?? settings.store.bgOpacity ?? 100);
-    const bg = hexToRgba(palette.bg, opacity);
-    const css = [
-        `:root {`,
-        `  --shiki-bg: ${bg};`,
-        `  --shiki-fg: ${palette.fg};`,
-        `  --shiki-accent: ${palette.accent};`,
-        `}`,
-        `.vc-shiki-root, .shiki-root, pre code { background-color: ${bg}; color: ${palette.fg}; }`,
-        `.vc-shiki-devicon { margin-right: 8px; user-select: none; }`,
-    ].join("\n");
-    registerStyle(THEME_STYLE_ID, css);
+    const theme: CodeSyntaxTheme = { ...palette.classes };
+    if (palette.fg) theme["text-code"] = palette.fg;
+    if (palette.bg && opacity >= 100) theme["background-code"] = palette.bg;
+    if (!Object.keys(theme).length) {
+        unregisterStyle(THEME_STYLE_ID);
+        return;
+    }
+    registerCodeSyntaxTheme(THEME_STYLE_ID, theme);
 }
 
 async function loadAndApplyTheme(override?: { theme?: string; customTheme?: string; bgOpacity?: number; }): Promise<void> {
@@ -167,9 +213,10 @@ async function loadAndApplyTheme(override?: { theme?: string; customTheme?: stri
         return;
     }
 
-    const persisted = await DataStore.get<Record<string, { bg: string; fg: string; accent: string; }>>(THEME_CACHE_KEY);
+    const persisted = await DataStore.get<Record<string, Palette>>(THEME_CACHE_KEY);
     if (seq !== loadSeq || !running) return;
-    if (persisted?.[url]) {
+    // Entries cached before native syntax classes have no classes and are fetched again.
+    if (persisted?.[url]?.classes) {
         themeCache.set(url, persisted[url]);
         applyThemeStyle(persisted[url], override?.bgOpacity);
         return;
@@ -180,12 +227,7 @@ async function loadAndApplyTheme(override?: { theme?: string; customTheme?: stri
         if (!res.ok || seq !== loadSeq || !running) return;
         const json = await res.json<any>();
         if (seq !== loadSeq || !running) return;
-        const colors = json?.colors ?? {};
-        const palette = {
-            bg: String(colors["editor.background"] || "#1e1e1e"),
-            fg: String(colors["editor.foreground"] || "#d4d4d4"),
-            accent: String(colors["focusBorder"] || colors["textLink.foreground"] || "#007acc"),
-        };
+        const palette = paletteFromTheme(json);
         themeCache.set(url, palette);
         const nextCache = { ...(persisted ?? {}), [url]: palette };
         void DataStore.set(THEME_CACHE_KEY, nextCache);

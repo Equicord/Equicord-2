@@ -4,23 +4,23 @@
 // pinned footer action bars.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use super::plugin_markdown::{self, Block, Span, Style};
+
 use super::gpui::{
     Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, SharedString, close_view_modal,
     forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view, set_view_modal_meta, slider_value,
 };
-use crate::plugins::voice_messages::record::Recorder;
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
-const MOST_PLACES: usize = 1024;
+const MOST_PLACES: usize = 256;
 const CLOSE_ACTION: &str = "__eq_close__";
 const CONFIRM_ACTION: &str = "__eq_confirm__";
 const CLOSE_PLACE: &str = "modal\x1fclose";
@@ -30,7 +30,6 @@ static PLACE_IDS: Places<MOST_PLACES> = Places::new();
 /// The place each node of the open modal holds, by its kind, its id (or action) and which occurrence of that it is.
 static PLACE_KEYS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static PLACES_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-static AUTO_FOCUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_ACTIONS: Mutex<BTreeMap<&'static str, String>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
@@ -61,8 +60,10 @@ impl PlaceKind {
         }
     }
 }
-const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
+pub(crate) const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 pub(crate) const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
+/// Body text on a light host when the theme token cannot be read.
+pub(crate) const TEXT_ON_LIGHT: [f32; 4] = [0.62, 0.08, 0.2, 1.0];
 pub(crate) const RED: [f32; 4] = [0.996, 0.87, 0.60, 1.0];
 const GREEN: [f32; 4] = [0.402, 0.65, 0.39, 1.0];
 const BRAND: [f32; 4] = [0.653, 0.86, 0.65, 1.0];
@@ -135,40 +136,23 @@ impl Drop for Preview {
 }
 
 fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: usize) {
-    if depth >= MAX_NODE_DEPTH {
+    if depth >= MAX_NODE_DEPTH || previews.len() >= 8 {
         return;
     }
-    let preview = match node["type"].as_str() {
-        Some("avatar" | "image")
-            if node["src"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("data:image/webp;base64,")) =>
-        {
-            Some(("src", "data:image/webp;base64,", ".webp", 2 * 1024 * 1024, 8))
-        }
-        Some("image") => Some(("src", "data:image/png;base64,", ".png", 512 * 1024, 8)),
-        Some("button") => Some(("image", "data:image/webp;base64,", ".webp", 160 * 1024, 100)),
-        _ => None,
-    };
-    if let Some((field, prefix, extension, limit, count)) = preview
-        && let Some(data) = node[field].as_str()
-        && let Some(data) = data.strip_prefix(prefix)
-        && data.len() <= limit
-        && previews.iter().filter(|asset| asset.0.ends_with(extension)).count() < count
+    if node["type"] == "image"
+        && let Some(data) = node["src"]
+            .as_str()
+            .and_then(|src| src.strip_prefix("data:image/png;base64,"))
+        && data.len() <= 512 * 1024
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let bytes = crate::bridge::b64_decode(data);
-        let valid = if extension == ".webp" {
-            super::artwork::static_webp(&bytes, if field == "image" { 160 } else { 512 })
-        } else {
-            let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
-            matches!(reader.into_dimensions(), Ok((1..=512, 1..=512)))
-        };
-        if valid {
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+        if let Ok((1..=512, 1..=512)) = reader.into_dimensions() {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = format!("equicord/modal/{id}{extension}");
+            let path = format!("equicord/modal/{id}.png");
             super::artwork::add(path.clone(), bytes);
-            node[field] = Value::String(path.clone());
+            node["src"] = Value::String(path.clone());
             previews.push(Arc::new(Preview(path)));
         }
     }
@@ -179,16 +163,38 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
     }
 }
 
+struct ModalBody {
+    node: Value,
+    generation: u64,
+    revealed_spoilers: Mutex<HashMap<usize, HashSet<usize>>>,
+    expanded_links: Mutex<HashSet<usize>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    syntax: super::gpui::CodeColors,
+}
+
+impl ModalBody {
+    fn new(node: Value) -> Arc<Self> {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self {
+            node,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            revealed_spoilers: Mutex::new(HashMap::new()),
+            expanded_links: Mutex::new(HashSet::new()),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            syntax: super::gpui::CodeColors::default(),
+        })
+    }
+}
+
 #[derive(Clone)]
 struct ActivePluginModal {
     preview: Option<Arc<Preview>>,
-    voice_drop: Option<(u32, std::path::PathBuf)>,
     recorder: Option<Recorder>,
     mode: ModalMode,
     previews: Vec<Arc<Preview>>,
     title: String,
     size: u8,
-    body: Value,
+    body: Arc<ModalBody>,
     footer: Vec<Value>,
 }
 
@@ -253,22 +259,13 @@ pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4])
     let Some(token) = color.and_then(|c| c.strip_prefix("theme:")) else {
         return fallback;
     };
-    g.theme_color(token)
-        .or_else(|| super::theme_engine::status_color(token))
-        .unwrap_or_else(|| match token {
-            "icon-status-online" => GREEN,
-            "icon-status-dnd" => RED,
-            "icon-status-idle" => YELLOW,
-            "icon-status-offline" => MUTED,
-            "text-muted" => MUTED,
-            "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
-            "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
-            _ => fallback,
-        })
-}
-
-fn icon_color(g: &Gpui, raw: Option<&str>) -> [f32; 4] {
-    node_text_color(g, raw, parse_color(raw, MUTED))
+    g.theme_color(token).unwrap_or_else(|| match token {
+        "text-muted" => MUTED,
+        "text-default" if crate::api::styles::host_light_mode() => TEXT_ON_LIGHT,
+        "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
+        "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
+        _ => fallback,
+    })
 }
 
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
@@ -296,8 +293,8 @@ pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
 fn parse_variant(raw: Option<&str>) -> u8 {
     match raw {
         Some("primary") => PRIMARY,
-        Some("danger" | "critical-primary") => DANGER,
-        Some("danger_secondary" | "critical-secondary") => DANGER_SECONDARY,
+        Some("danger") | Some("critical-primary") => DANGER,
+        Some("danger_secondary") | Some("critical-secondary") => DANGER_SECONDARY,
         Some("positive") => POSITIVE,
         _ => SECONDARY,
     }
@@ -322,14 +319,7 @@ pub(super) fn dispatch_modal_action(action: &str, value: Option<&str>, pointer: 
             if let Some(v) = value {
                 payload["value"] = json!(v);
             }
-            if let Some(release) = crate::patches::middle_click_tweaks::MOUSE_RELEASE.get() {
-                let [x, y] = pointer.unwrap_or(release.position);
-                let [ctrl, alt, shift, meta] = release.modifiers;
-                payload["pointer"] = json!({
-                    "clientX": x, "clientY": y,
-                    "ctrlKey": ctrl != 0, "altKey": alt != 0, "shiftKey": shift != 0, "metaKey": meta != 0,
-                });
-            } else if let Some([x, y]) = pointer {
+            if let Some([x, y]) = pointer {
                 payload["pointer"] = json!({ "clientX": x, "clientY": y });
             }
             crate::bridge::dispatch_event("equicord:modal-action", payload);
@@ -367,6 +357,7 @@ fn on_modal_button(action: &str) {
             }
         }
     }
+
     dispatch_modal_action(action, None, None);
 }
 
@@ -445,20 +436,19 @@ fn button_place(kind: PlaceKind, name: &str, action: &str) -> Option<&'static st
     }
 }
 
-fn input_place(id: &str, action: &str, auto_focus: bool) -> Option<(&'static str, bool)> {
+fn input_place(id: &str, action: &str) -> Option<&'static str> {
     let place = place(PlaceKind::Input, id)?;
     INPUT_ACTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(place, action.to_owned());
-    Some((place, auto_focus && !AUTO_FOCUSED.swap(true, Ordering::Relaxed)))
+    Some(place)
 }
 
 /// Forget the places, typed text and input actions of the modal that was open, so the next one starts afresh.
 fn forget_places() {
     super::settings::tabs::plugins::mask_component_input();
     *PLACE_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    AUTO_FOCUSED.store(false, Ordering::Relaxed);
     forget_text_inputs(MODAL_PLACE_PREFIX);
     INPUT_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -506,13 +496,12 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
-            voice_drop: None,
             recorder: None,
             mode: ModalMode::Custom { id, owner },
             previews,
             title,
             size: modal_size,
-            body,
+            body: ModalBody::new(body),
             footer,
         });
     emit_modal_close(prev);
@@ -527,33 +516,6 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
 
 #[cfg(test)]
 pub(crate) static OPENED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-
-fn highlighted_lines<'a>(text: &'a str, highlight: Option<&str>) -> impl Iterator<Item = [&'a str; 3]> {
-    let hit = highlight
-        .filter(|s| !s.is_empty())
-        .and_then(|s| text.find(s).map(|i| i..i + s.len()));
-    let mut offset = 0;
-    text.split_inclusive('\n').map(move |part| {
-        let line = part.lines().next().unwrap_or_default();
-        let start = offset;
-        offset += part.len();
-        let Some(hit) = &hit else { return [line, "", ""] };
-        let from = hit.start.saturating_sub(start).min(line.len());
-        let to = hit.end.saturating_sub(start).min(line.len());
-        if from == to {
-            return [line, "", ""];
-        }
-        [&line[..from], &line[from..to], &line[to..]]
-    })
-}
-
-pub(super) fn timestamp_text(text: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_timestamp_tags(text, now, super::settings::tabs::equicord::local_time)
-}
 
 fn format_timestamp_tags(text: &str, now: u64, local: fn(u64) -> [u16; 5]) -> String {
     let mut out = String::with_capacity(text.len());
@@ -620,48 +582,26 @@ fn format_timestamp_tags(text: &str, now: u64, local: fn(u64) -> [u16; 5]) -> St
 }
 
 /// Keep the preview alive while a render holds a snapshot of its modal.
-pub(crate) fn set_preview(id: u64, owner: &str, bytes: &[u8]) -> Option<String> {
-    use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader};
-    use std::io::Cursor;
+pub(crate) fn set_preview(id: u64, owner: &str, png: &[u8]) -> Option<String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if bytes.len() > 4 * 1024 * 1024 || !current_custom(id, owner) {
+    if png.len() > 4 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
-    let extension = match image::guess_format(bytes).ok()? {
-        ImageFormat::Png => {
-            let reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
-            let (1..=2048, 1..=2048) = reader.into_dimensions().ok()? else {
-                return None;
-            };
-            "png"
-        }
-        ImageFormat::Gif => {
-            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-            let (w @ 1..=512, h @ 1..=512) = decoder.dimensions() else {
-                return None;
-            };
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(8 << 20);
-            decoder.set_limits(limits).ok()?;
-            let mut frames = decoder.into_frames();
-            frames.next()?.ok()?;
-            let limit = 120.min((8 << 20) / (w * h));
-            for (index, frame) in frames.enumerate() {
-                if index + 1 >= limit as usize || frame.is_err() {
-                    return None;
-                }
-            }
-            "gif"
-        }
-        _ => return None,
-    };
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(png))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+        return None;
+    }
     let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     let active = guard.as_mut()?;
     if !matches!(&active.mode, ModalMode::Custom { id: key, owner: name } if *key == id && name == owner) {
         return None;
     }
-    let path = format!("equicord/preview/{}.{extension}", NEXT.fetch_add(1, Ordering::Relaxed));
-    crate::components::artwork::add(path.clone(), bytes.to_vec());
+    let path = format!("equicord/preview/{}.png", NEXT.fetch_add(1, Ordering::Relaxed));
+    crate::components::artwork::add(path.clone(), png.to_vec());
     active.preview = Some(Arc::new(Preview(path.clone())));
     Some(path)
 }
@@ -691,7 +631,7 @@ pub fn update_custom(
     if let Some(mut b) = body {
         active.previews.clear();
         prepare_previews(&mut b, &mut active.previews, 0);
-        active.body = b;
+        active.body = ModalBody::new(b);
     }
     if let Some(f) = footer {
         active.footer = f;
@@ -702,55 +642,6 @@ pub fn update_custom(
     set_view_modal_meta(next_title, Some(next_size));
     let _ = redraw_view();
     true
-}
-
-pub(crate) fn voice_recording(id: u64) -> Option<Value> {
-    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
-    let modal = active.as_ref()?;
-    if !matches!(&modal.mode, ModalMode::Custom { id: current, owner } if *current == id && owner == "VoiceMessages") {
-        return None;
-    }
-    Some(modal.recorder.as_ref()?.status())
-}
-
-pub(crate) fn voice_modal() -> Option<u64> {
-    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
-    match &active.as_ref()?.mode {
-        ModalMode::Custom { id, owner } if owner == "VoiceMessages" => Some(*id),
-        _ => None,
-    }
-}
-
-pub(crate) fn drop_voice_file(id: u64, path: &str) -> Option<u32> {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
-    let modal = active.as_mut()?;
-    let ModalMode::Custom { id: current, owner } = &modal.mode else {
-        return None;
-    };
-    if *current != id || owner != "VoiceMessages" || !modal.footer.iter().any(|item| item["action"] == "choose") {
-        return None;
-    }
-    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
-    modal.voice_drop = Some((ticket, path.into()));
-    drop(active);
-    crate::bridge::dispatch_event(
-        "equicord:modal-action",
-        json!({
-            "owner": "VoiceMessages", "id": id, "action": "drop", "value": ticket.to_string()
-        }),
-    );
-    Some(ticket)
-}
-
-pub(crate) fn take_voice_drop(owner: &str, ticket: u32) -> Option<std::path::PathBuf> {
-    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
-    let modal = active.as_mut()?;
-    if owner != "VoiceMessages" || !matches!(&modal.mode, ModalMode::Custom { owner: current, .. } if current == owner)
-    {
-        return None;
-    }
-    modal.voice_drop.take_if(|(id, _)| *id == ticket).map(|(_, path)| path)
 }
 
 fn current_custom(id: u64, owner: &str) -> bool {
@@ -821,13 +712,12 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
-            voice_drop: None,
             recorder: None,
             mode: ModalMode::ScrollableAlert,
             previews: Vec::new(),
             title,
             size: MODAL_SIZE_LG,
-            body,
+            body: ModalBody::new(body),
             footer,
         });
     emit_modal_close(prev);
@@ -880,13 +770,12 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
-            voice_drop: None,
             recorder: None,
             mode: ModalMode::ScrollableConfirm { id, owner },
             previews: Vec::new(),
             title,
             size: MODAL_SIZE_LG,
-            body,
+            body: ModalBody::new(body),
             footer,
         });
     emit_modal_close(prev);
@@ -931,13 +820,7 @@ pub(super) fn box_background(node: &Value) -> Option<[f32; 4]> {
 
 pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Option<[f32; 4]>) {
     let active = node["active"].as_bool() == Some(true);
-    let background = box_background(node).map(|color| {
-        if active {
-            color
-        } else {
-            node_text_color(g, node["background"].as_str(), color)
-        }
-    });
+    let background = box_background(node);
     let hover = node["hover"].as_bool() == Some(true) || node["action"].as_str().is_some();
 
     div = g.style(div, |style| {
@@ -979,20 +862,6 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
             style.px::<1>(style.layout.padding, py as f32);
             style.px::<1>(style.layout.padding + 16, py as f32);
         }
-        if let Some(left) = node["paddingLeft"].as_f64() {
-            style.px::<1>(style.layout.padding + 24, left as f32);
-        }
-        if let Some(margin) = style.layout.margin {
-            if let Some(top) = node["marginTop"].as_f64() {
-                style.px::<1>(margin, top as f32);
-            }
-            if let Some(bottom) = node["marginBottom"].as_f64() {
-                style.px::<1>(margin + 16, bottom as f32);
-            }
-            if let Some(left) = node["marginLeft"].as_f64() {
-                style.px::<1>(margin + 24, left as f32);
-            }
-        }
         if let Some(r) = node["radius"].as_f64() {
             style.px::<4>(style.layout.corner_radii, r as f32);
         }
@@ -1030,15 +899,10 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
         if node["overflowHidden"].as_bool() == Some(true) {
             style.put(style.layout.overflow, [2u8; 2]);
         }
-        if hover {
-            style.put(style.layout.mouse_cursor, 5u8);
-        }
     });
 
     if hover && !active {
-        let raw = node["hoverBackground"].as_str();
-        let color = node_text_color(g, raw, parse_color(raw, HOVER_PILL));
-        div = g.hover_background(div, color);
+        div = g.hover_background(div, HOVER_PILL);
     }
     (div, background)
 }
@@ -1060,12 +924,446 @@ fn modal_box(g: &Gpui, div: Div, node: &Value) -> Div {
     div
 }
 
-fn json_spans<'a>(mut line: &'a str, remaining: &mut usize) -> impl Iterator<Item = (&'a str, [f32; 4])> {
+struct MarkdownLook {
+    size: f32,
+    weight: f32,
+    color: [f32; 4],
+    link: [f32; 4],
+    muted: [f32; 4],
+    reveal_all: bool,
+    interaction: Option<MarkdownInteraction>,
+}
+
+struct MarkdownInteraction {
+    generation: u64,
+    node: usize,
+    revealed: HashSet<usize>,
+}
+
+fn reveal_markdown_spoiler(token: &str, _: *mut c_void) {
+    let mut fields = token.split(':');
+    let (Some(generation), Some(node), Some(spoiler)) = (
+        fields.next().and_then(|s| s.parse::<u64>().ok()),
+        fields.next().and_then(|s| s.parse::<usize>().ok()),
+        fields.next().and_then(|s| s.parse::<usize>().ok()),
+    ) else {
+        return;
+    };
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(modal) = active.as_ref().filter(|modal| modal.body.generation == generation) else {
+        return;
+    };
+    let changed = modal
+        .body
+        .revealed_spoilers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(node)
+        .or_default()
+        .insert(spoiler);
+    drop(active);
+    if changed {
+        let _ = redraw_view();
+    }
+}
+
+fn active_markdown_link(token: &str) -> Option<&str> {
+    let (generation, url) = token.split_once(':')?;
+    let generation = generation.parse::<u64>().ok()?;
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    (active.as_ref().is_some_and(|modal| modal.body.generation == generation) && plugin_markdown::is_web_link(url))
+        .then_some(url)
+}
+
+fn open_markdown_link(token: &str, _: *mut c_void) {
+    if let Some(url) = active_markdown_link(token) {
+        let _ = crate::plugins::natives::call("openExternal", &json!([url]));
+    }
+}
+
+fn open_markdown_link_button(token: &str) {
+    open_markdown_link(token, std::ptr::null_mut());
+}
+
+fn toggle_markdown_links(token: &str) {
+    let Some((generation, node)) = token.split_once(':') else {
+        return;
+    };
+    let (Ok(generation), Ok(node)) = (generation.parse::<u64>(), node.parse::<usize>()) else {
+        return;
+    };
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(modal) = active.as_ref().filter(|modal| modal.body.generation == generation) else {
+        return;
+    };
+    {
+        let mut expanded = modal.body.expanded_links.lock().unwrap_or_else(|e| e.into_inner());
+        if !expanded.remove(&node) {
+            expanded.insert(node);
+        }
+    }
+    drop(active);
+    let _ = redraw_view();
+}
+
+fn markdown_links<'a>(
+    blocks: &'a [Block],
+    is_hidden: &impl Fn(&Span) -> bool,
+    links: &mut Vec<Option<(&'a str, String)>>,
+) {
+    for block in blocks {
+        let spans = match block {
+            Block::Paragraph(spans) | Block::Heading(_, spans) | Block::Subtext(spans) | Block::Item(_, _, spans) => {
+                spans
+            }
+            Block::Quote(inner) => {
+                markdown_links(inner, is_hidden, links);
+                continue;
+            }
+            Block::Code(_) => continue,
+        };
+        let mut spans = spans.iter().peekable();
+        while let Some(span) = spans.next() {
+            let Some(target) = &span.target else { continue };
+            let mut label = span.text.clone();
+            let mut hidden = is_hidden(span);
+            while let Some(next) =
+                spans.next_if(|next| next.target.as_ref().is_some_and(|url| Arc::ptr_eq(target, url)))
+            {
+                hidden |= is_hidden(next);
+                label.push_str(&next.text);
+            }
+            // Keep a logical link's button ID stable when an earlier spoiler is revealed.
+            let label = label.trim();
+            links.push((!hidden && !label.is_empty()).then(|| (target.as_ref(), label.chars().take(72).collect())));
+        }
+    }
+}
+
+fn markdown_link_controls(
+    g: &Gpui,
+    rendered: Div,
+    blocks: &[Block],
+    look: &MarkdownLook,
+    modal: &ModalBody,
+    controls: &Value,
+) -> Div {
+    let (Some(state), Some(id), Some(show), Some(hide)) = (
+        &look.interaction,
+        controls["id"].as_str(),
+        controls["show"].as_str(),
+        controls["hide"].as_str(),
+    ) else {
+        return rendered;
+    };
+    let mut links = Vec::new();
+    markdown_links(blocks, &|span| look.hidden_spoiler(span).is_some(), &mut links);
+    if links.iter().all(Option::is_none) {
+        return rendered;
+    }
+    let Some(button) = place(PlaceKind::Button, &format!("markdown-links:{id}")) else {
+        return rendered;
+    };
+    let expanded = modal
+        .expanded_links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&state.node);
+    let token = format!("{}:{}", state.generation, state.node);
+    let disclosure = g.button_for_icon_owned(
+        g.div(),
+        button,
+        &token,
+        if expanded { hide } else { show },
+        SECONDARY,
+        SMALL,
+        None,
+        toggle_markdown_links,
+    );
+    let mut root = g.child(g.child(g.stack(4.0), rendered), disclosure);
+    if expanded {
+        for (index, link) in links.into_iter().enumerate() {
+            let Some((url, label)) = link else { continue };
+            let Some(button) = place(PlaceKind::Button, &format!("markdown-link:{id}:{index}")) else {
+                break;
+            };
+            let token = format!("{}:{url}", state.generation);
+            let action = g.button_for_icon_owned(
+                g.div(),
+                button,
+                &token,
+                &label,
+                SECONDARY,
+                SMALL,
+                None,
+                open_markdown_link_button,
+            );
+            root = g.child(root, action);
+        }
+    }
+    root
+}
+
+fn draw_markdown_blocks(g: &Gpui, blocks: &[Block], look: &MarkdownLook, depth: usize) -> Div {
+    let mut stack = g.stack(2.0);
+    for block in blocks {
+        let row = match block {
+            Block::Paragraph(spans) => draw_markdown_spans(g, spans, look, look.size, look.weight, look.color),
+            Block::Heading(level, spans) => {
+                let size = look.size + [8.0, 4.0, 2.0][usize::from(*level - 1).min(2)];
+                draw_markdown_spans(g, spans, look, size, 700.0, look.color)
+            }
+            Block::Subtext(spans) => draw_markdown_spans(g, spans, look, look.size - 2.0, look.weight, look.muted),
+            Block::Item(level, marker, spans) => {
+                let indent = 16.0 * f32::from(*level);
+                let row = g.style(g.flex(g.div()), |style| {
+                    style.px::<2>(style.layout.gap, 6.0);
+                    style.px::<1>(style.layout.padding + 24, indent);
+                });
+                let marker = g.style(g.text(marker, look.size, look.weight, look.muted), |style| {
+                    style.flex_shrink(0.0);
+                });
+                let body = draw_markdown_spans(g, spans, look, look.size, look.weight, look.color);
+                g.child(g.child(row, marker), body)
+            }
+            Block::Quote(inner) => {
+                let row = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 8.0));
+                let bar = g.style(g.div(), |style| {
+                    style.px::<1>(style.layout.size, 4.0);
+                    style.px::<4>(style.layout.corner_radii, 2.0);
+                    style.flex_shrink(0.0);
+                    style.background(look.muted);
+                });
+                let content = g.style(draw_markdown_blocks(g, inner, look, depth + 1), |style| {
+                    style.flex_grow(1.0);
+                    style.px::<1>(style.layout.min_size, 0.0);
+                });
+                g.child(g.child(row, bar), content)
+            }
+            Block::Code(text) => {
+                let node = json!({ "type": "code", "text": text, "size": (look.size - 1.0).max(10.0) });
+                draw_node(g, &node, depth + 1, None)
+            }
+        };
+        stack = g.child(stack, row);
+    }
+    stack
+}
+
+impl MarkdownLook {
+    fn hidden_spoiler(&self, span: &Span) -> Option<usize> {
+        span.style.spoiler.filter(|id| {
+            !self.reveal_all
+                && !self
+                    .interaction
+                    .as_ref()
+                    .is_some_and(|state| state.revealed.contains(id))
+        })
+    }
+}
+
+fn markdown_segment(g: &Gpui, span: &Span, look: &MarkdownLook, size: f32, weight: f32, color: [f32; 4]) -> Div {
+    let style = span.style;
+    let hidden = look.hidden_spoiler(span);
+    let text = plugin_markdown::shown(span, hidden.is_none());
+    let text = text.as_ref();
+    let ink = match (hidden, style) {
+        (Some(_), _)
+        | (
+            None,
+            Style {
+                strike: true,
+                link: false,
+                ..
+            },
+        ) => look.muted,
+        (None, Style { link: true, .. }) => look.link,
+        _ => color,
+    };
+    let weight = if style.bold { 700.0 } else { weight };
+    let div = g.style(g.text(text, size, weight, ink), |layout| {
+        // Builds without the native decorations keep the plain text.
+        if style.italic {
+            layout.italic();
+        }
+        if style.underline || (hidden.is_none() && span.target.is_some() && look.interaction.is_some()) {
+            layout.underline();
+        }
+        if style.strike {
+            layout.strikethrough();
+        }
+        if style.code {
+            layout.px::<4>(layout.layout.corner_radii, 3.0);
+            layout.background(CODE_BACKGROUND);
+            if let Some(family) = layout.layout.font_family {
+                layout.put(family, SharedString::new(CODE_FONT));
+            }
+        }
+    });
+    let Some(state) = &look.interaction else {
+        return div;
+    };
+    if let Some(spoiler) = hidden {
+        let token = format!("{}:{}:{spoiler}", state.generation, state.node);
+        return g.attach_left_click_owned(div, &token, reveal_markdown_spoiler);
+    }
+    if let Some(url) = span.target.as_deref() {
+        let token = format!("{}:{url}", state.generation);
+        return g.attach_left_click_owned(div, &token, open_markdown_link);
+    }
+    div
+}
+
+/// Inline markdown for one line of text, as one piece per word with its spacing kept,
+/// so the caller can wrap them in its own row.
+pub(crate) fn inline_markdown(
+    g: &Gpui,
+    text: &str,
+    size: f32,
+    weight: f32,
+    color: [f32; 4],
+    muted: [f32; 4],
+) -> Vec<Div> {
+    let look = MarkdownLook {
+        size,
+        weight,
+        color,
+        link: color,
+        muted,
+        reveal_all: false,
+        interaction: None,
+    };
+    let space = || g.text(" ", size, weight, color);
+    let lead = text.starts_with(char::is_whitespace);
+    let tail = text.ends_with(char::is_whitespace);
+    let spans = plugin_markdown::inline(text);
+    let words = plugin_markdown::words(&spans);
+    let count = words.len();
+    let mut out = Vec::new();
+    if lead {
+        out.push(space());
+    }
+    for (index, word) in words.iter().enumerate() {
+        let joined = word.iter().fold(g.flex(g.div()), |row, part| {
+            g.child(row, markdown_segment(g, part, &look, size, weight, color))
+        });
+        out.push(g.style(joined, |style| style.flex_shrink(0.0)));
+        if index + 1 < count || tail {
+            out.push(space());
+        }
+    }
+    out
+}
+
+fn draw_markdown_spans(g: &Gpui, spans: &[Span], look: &MarkdownLook, size: f32, weight: f32, color: [f32; 4]) -> Div {
+    let segment = |span: &Span| markdown_segment(g, span, look, size, weight, color);
+    let mut flow = g.style(g.flex(g.div()), |style| {
+        style.put(style.layout.flex_wrap, 1u8);
+        style.px::<1>(style.layout.gap, 4.0);
+        style.px::<1>(style.layout.gap + 8, 2.0);
+        style.flex_grow(1.0);
+        style.px::<1>(style.layout.min_size, 0.0);
+    });
+    let words = plugin_markdown::words(spans);
+    if words.is_empty() {
+        return g.child(flow, g.text(" ", size, weight, color));
+    }
+    for word in words {
+        flow = match &word[..] {
+            [only] => g.child(flow, segment(only)),
+            parts => {
+                let joined = parts
+                    .iter()
+                    .fold(g.flex(g.div()), |row, part| g.child(row, segment(part)));
+                g.child(flow, g.style(joined, |style| style.flex_shrink(0.0)))
+            }
+        };
+    }
+    flow
+}
+
+fn visible_code(text: &str) -> &str {
+    let text = &text[..text.floor_char_boundary(MOST_CODE_BYTES)];
+    match text.match_indices('\n').nth(MOST_CODE_LINES - 1) {
+        Some((end, _)) => text[..end].strip_suffix('\r').unwrap_or(&text[..end]),
+        None => text,
+    }
+}
+
+struct CodePalette {
+    text: [f32; 4],
+    background: [f32; 4],
+    border: [f32; 4],
+    property: [f32; 4],
+    string: [f32; 4],
+    number: [f32; 4],
+    keyword: [f32; 4],
+}
+
+impl CodePalette {
+    // The current Mana palette includes registered syntax themes. Resolve
+    // it once per block so selection and line rendering use the same colors.
+    fn resolve(json: bool, token: impl Fn(&str) -> Option<[f32; 4]>) -> Self {
+        let syntax = |name| if json { token(name) } else { None };
+        Self {
+            text: token("text-code").unwrap_or(TEXT),
+            background: token("background-code").unwrap_or(CODE_BACKGROUND),
+            border: token("border-subtle").unwrap_or(DIVIDER),
+            property: syntax("text-code-property").unwrap_or(LINK),
+            string: syntax("text-code-string").unwrap_or(GREEN),
+            number: syntax("text-code-number").unwrap_or(YELLOW),
+            keyword: syntax("text-code-keyword").unwrap_or(RED),
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn code_id(view: u64, text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // Give identical blocks independent state. A new view or changed text
+    // must never inherit the selection offsets of an earlier block.
+    let mut key = DefaultHasher::new();
+    ("equicord-modal-code", view, text).hash(&mut key);
+    SEEN_THIS_RENDER.with_borrow_mut(|seen| {
+        let count = seen.entry(format!("code-{}", key.finish())).or_default();
+        count.hash(&mut key);
+        *count += 1;
+    });
+    key.finish()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn code_colors(text: &str, palette: &CodePalette) -> Vec<(std::ops::Range<usize>, [f32; 4])> {
+    let mut ranges = Vec::new();
+    let mut remaining = MOST_CODE_SPANS;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        for (span, color) in json_spans(line, &mut remaining, palette) {
+            let end = offset + span.len();
+            if color != palette.text {
+                ranges.push((offset..end, color));
+            }
+            offset = end;
+        }
+        if remaining == 0 {
+            break;
+        }
+        offset += 1;
+    }
+    ranges
+}
+
+fn json_spans<'a>(
+    mut line: &'a str,
+    remaining: &mut usize,
+    palette: &CodePalette,
+) -> impl Iterator<Item = (&'a str, [f32; 4])> {
     const SEPARATORS: &[char] = &['{', '}', '[', ']', ':', ',', ' ', '\t', '\r'];
     std::iter::from_fn(move || {
         let first = *line.as_bytes().first()?;
         if *remaining == 0 {
-            return Some((std::mem::take(&mut line), TEXT));
+            return Some((std::mem::take(&mut line), palette.text));
         }
         *remaining -= 1;
         let (end, color) = match first {
@@ -1076,21 +1374,21 @@ fn json_spans<'a>(mut line: &'a str, remaining: &mut usize) -> impl Iterator<Ite
                     escaped = !escaped && byte == b'\\';
                     close.then_some(i + 1)
                 }) else {
-                    return Some((std::mem::take(&mut line), TEXT));
+                    return Some((std::mem::take(&mut line), palette.text));
                 };
                 let key = line[end..].trim_start().starts_with(':');
-                (end, if key { LINK } else { GREEN })
+                (end, if key { palette.property } else { palette.string })
             }
             _ if line.starts_with(SEPARATORS) => {
                 let rest = line.trim_start_matches(SEPARATORS);
-                (line.len() - rest.len(), TEXT)
+                (line.len() - rest.len(), palette.text)
             }
             _ => {
                 let end = line.find(|c| c == '"' || SEPARATORS.contains(&c)).unwrap_or(line.len());
                 let color = match &line[..end] {
-                    "true" | "false" | "null" => RED,
-                    number if matches!(first, b'-' | b'0'..=b'9') && number.parse::<f64>().is_ok() => YELLOW,
-                    _ => TEXT,
+                    "true" | "false" | "null" => palette.keyword,
+                    number if matches!(first, b'-' | b'0'..=b'9') && number.parse::<f64>().is_ok() => palette.number,
+                    _ => palette.text,
                 };
                 (end, color)
             }
@@ -1101,32 +1399,26 @@ fn json_spans<'a>(mut line: &'a str, remaining: &mut usize) -> impl Iterator<Ite
     })
 }
 
-pub(crate) fn render_avatar(g: &Gpui, node: &Value, animation: Option<u64>) -> Div {
+pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
     let uid: u64 = node["userId"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let name = node["name"].as_str().unwrap_or("?");
     let px = node["size"].as_f64().unwrap_or(36.0) as f32;
     let original = node["src"].as_str();
     let custom = crate::plugin_api::user_avatars::source(uid, original);
-    if let Some(asset) = custom
+    if let Some((asset, _)) = custom
         .as_deref()
         .or(original)
-        .and_then(crate::plugin_api::user_avatars::asset)
+        .filter(|url| url.starts_with("https://"))
+        .and_then(crate::plugin_api::notifications::loaded_image)
     {
-        let avatar = match animation {
-            Some(key) if asset.ends_with(".gif") => g.animated_cover_image(asset, px, px * 0.5, key),
-            _ => g.rounded_image_with_radius(asset, px, px * 0.5),
-        };
-        let avatar = g.style(avatar, |style| style.flex_shrink(0.0));
-        let Some(src) = node["decorationSrc"].as_str() else {
-            return avatar;
-        };
-        let decoration = if src.starts_with("equicord/preview/") && super::artwork::has_runtime(src) {
-            src
-        } else if src.starts_with("https://")
-            && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(src)
-        {
-            asset
-        } else {
+        let avatar = g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
+            style.flex_shrink(0.0)
+        });
+        let Some((decoration, _)) = node["decorationSrc"]
+            .as_str()
+            .filter(|url| url.starts_with("https://"))
+            .and_then(crate::plugin_api::notifications::loaded_image)
+        else {
             return avatar;
         };
         let size = px * 1.2;
@@ -1136,15 +1428,10 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value, animation: Option<u64>) -> D
             style.put(style.layout.justify_content, CENTER);
             style.flex_shrink(0.0);
         });
-        let mut hasher = DefaultHasher::new();
-        (uid, decoration).hash(&mut hasher);
-        let overlay = g.style(
-            g.animated_cover_image(decoration, size, 0.0, hasher.finish()),
-            |style| {
-                style.put(style.layout.position, 1u8);
-                style.px::<4>(style.layout.inset, 0.0);
-            },
-        );
+        let overlay = g.style(g.image(decoration, size), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<4>(style.layout.inset, 0.0);
+        });
         return g.child(g.child(frame, avatar), overlay);
     }
     let mana_size: u8 = if px <= 18.0 {
@@ -1181,90 +1468,15 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value, animation: Option<u64>) -> D
     g.child(circle, g.text(&initial, (px * 0.44).max(10.0), 700.0, TEXT))
 }
 
-pub(super) fn render_checkbox(g: &Gpui, node: &Value) -> Div {
-    let checked = node["value"].as_bool() == Some(true);
-    let box_div = g.style(g.flex(g.div()), |style| {
-        style.px::<2>(style.layout.size, 20.0);
-        style.px::<4>(style.layout.corner_radii, 5.0);
-        style.put(style.layout.align_items, CENTER);
-        style.put(style.layout.justify_content, CENTER);
-        style.flex_shrink(0.0);
-        if checked {
-            style.background(BRAND);
-        } else {
-            style.border_with_color(MUTED);
-        }
-    });
-    let box_div = if checked {
-        g.child(box_div, g.hover_icon("icons/CheckmarkLargeBold.svg", 13.0, TEXT, TEXT))
-    } else {
-        box_div
-    };
-    let label = g.text(node["label"].as_str().unwrap_or_default(), 13.0, 500.0, TEXT);
-    let row = g.style(g.flex(g.div()), |style| {
-        style.put(style.layout.align_items, CENTER);
-        style.px::<2>(style.layout.gap, 8.0);
-    });
-    g.child(g.child(row, box_div), label)
-}
-
-pub(crate) fn render_mention(
-    g: &Gpui,
-    node: &Value,
-    color: [f32; 4],
-    place: impl FnOnce(&str) -> Option<&'static str>,
-) -> Div {
-    let id = node["userId"].as_str().unwrap_or_default();
-    let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-    if let Ok(user) = id.parse()
-        && crate::plugin_api::extensions::is_snowflake(user)
-        && let Some(place) = place(id)
-        && let Some(mention) = g.user_mention(place, name, user)
-    {
-        return mention;
-    }
-    g.text(name, 14.0, 600.0, color)
-}
-
-pub(crate) fn render_scroll(g: &Gpui, id: &'static str, node: &Value, mut render: impl FnMut(&Value) -> Div) -> Div {
-    let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
-    let mut inner = g.stack(gap);
-    inner = g.style(inner, |style| {
-        if let Some(p) = node["padding"].as_f64() {
-            style.px::<4>(style.layout.padding, p as f32);
-        }
-        if let Some(px) = node["paddingX"].as_f64() {
-            style.px::<1>(style.layout.padding + 8, px as f32);
-            style.px::<1>(style.layout.padding + 24, px as f32);
-        }
-        if let Some(py) = node["paddingY"].as_f64() {
-            style.px::<1>(style.layout.padding, py as f32);
-            style.px::<1>(style.layout.padding + 16, py as f32);
-        }
-    });
-    for child in node["children"].as_array().into_iter().flatten() {
-        inner = g.child(inner, render(child));
-    }
-    let mut height = node["height"].as_f64().map(|v| v as f32);
-    let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
-    if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
-        let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
-        // A capped scroll area should still shrink to fit short content.
-        if height.is_none() && max_height.is_some() {
-            max_height = max_height.map(|h| h.min(available));
-        } else {
-            height = Some(height.map_or(available, |h| h.min(available)));
-        }
-    }
-    let width = node["width"].as_f64().map(|v| v as f32);
-    let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
-    g.scroll_box(id, height, max_height, width, grow, inner)
-}
-
 pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
+    draw_node(g, node, depth, None)
+}
+
+fn draw_node(g: &Gpui, node: &Value, depth: usize, body: Option<&ModalBody>) -> Div {
     if depth >= MAX_NODE_DEPTH {
         return g.div();
     }
+    let render_child = |child: &Value| draw_node(g, child, depth + 1, body);
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
         "stack" => {
@@ -1290,12 +1502,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             }
             stack = modal_box(g, stack, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_node(g, child, depth + 1));
-            }
-            if let Some(tooltip) = node["tooltip"].as_str().filter(|s| !s.is_empty())
-                && let Some(id) = place(PlaceKind::Info, tooltip)
-            {
-                stack = g.child(stack, g.cover_button(id, tooltip, 0, |_| {}));
+                stack = g.child(stack, render_child(child));
             }
             if node["dragGrid"] == true {
                 stack = g.attach_image_pointer(stack, false, |kind, x, y| {
@@ -1330,7 +1537,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             });
             container = modal_box(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, child, depth + 1));
+                container = g.child(container, render_child(child));
             }
             container
         }
@@ -1338,7 +1545,38 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let Some(id) = place(PlaceKind::Scroll, node["id"].as_str().unwrap_or("main")) else {
                 return g.div();
             };
-            render_scroll(g, id, node, |child| render_node(g, child, depth + 1))
+            let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
+            let mut inner = g.stack(gap);
+            inner = g.style(inner, |style| {
+                if let Some(p) = node["padding"].as_f64() {
+                    style.px::<4>(style.layout.padding, p as f32);
+                }
+                if let Some(px) = node["paddingX"].as_f64() {
+                    style.px::<1>(style.layout.padding + 8, px as f32);
+                    style.px::<1>(style.layout.padding + 24, px as f32);
+                }
+                if let Some(py) = node["paddingY"].as_f64() {
+                    style.px::<1>(style.layout.padding, py as f32);
+                    style.px::<1>(style.layout.padding + 16, py as f32);
+                }
+            });
+            for child in node["children"].as_array().into_iter().flatten() {
+                inner = g.child(inner, render_child(child));
+            }
+            let mut height = node["height"].as_f64().map(|v| v as f32);
+            let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
+            if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
+                let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
+                // A capped scroll area should still shrink to fit short content.
+                if height.is_none() && max_height.is_some() {
+                    max_height = max_height.map(|h| h.min(available));
+                } else {
+                    height = Some(height.map_or(available, |h| h.min(available)));
+                }
+            }
+            let width = node["width"].as_f64().map(|v| v as f32);
+            let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
+            g.scroll_box(id, height, max_height, width, grow, inner)
         }
         "select" => {
             let id = node["id"].as_str().unwrap_or("select");
@@ -1402,7 +1640,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let mut container = g.card(gap, padding, SURFACE, bordered);
             container = modal_box(g, container, node);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_node(g, child, depth + 1));
+                container = g.child(container, render_child(child));
             }
             container
         }
@@ -1447,7 +1685,30 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             )
         }
         "checkbox" => {
-            let row = render_checkbox(g, node);
+            let checked = node["value"].as_bool() == Some(true);
+            let box_div = g.style(g.flex(g.div()), |style| {
+                style.px::<2>(style.layout.size, 20.0);
+                style.px::<4>(style.layout.corner_radii, 5.0);
+                style.put(style.layout.align_items, CENTER);
+                style.put(style.layout.justify_content, CENTER);
+                style.flex_shrink(0.0);
+                if checked {
+                    style.background(BRAND);
+                } else {
+                    style.border_with_color(MUTED);
+                }
+            });
+            let box_div = if checked {
+                g.child(box_div, g.hover_icon("icons/CheckmarkLargeBold.svg", 13.0, TEXT, TEXT))
+            } else {
+                box_div
+            };
+            let label = g.text(node["label"].as_str().unwrap_or_default(), 13.0, 500.0, TEXT);
+            let row = g.style(g.flex(g.div()), |style| {
+                style.put(style.layout.align_items, CENTER);
+                style.px::<2>(style.layout.gap, 8.0);
+            });
+            let row = g.child(g.child(row, box_div), label);
             let action = node["action"].as_str().unwrap_or_default();
             g.attach_left_click_owned(row, action, on_modal_click)
         }
@@ -1496,8 +1757,19 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             })
         }
         "badge" => render_badge(g, node),
-        "user_mention" => render_mention(g, node, TEXT, |id| place(PlaceKind::Button, id)),
-        "avatar" => render_avatar(g, node, None),
+        "user_mention" => {
+            let id = node["userId"].as_str().unwrap_or_default();
+            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+            if let Ok(user) = id.parse()
+                && crate::plugin_api::extensions::is_snowflake(user)
+                && let Some(place) = place(PlaceKind::Button, id)
+                && let Some(mention) = g.user_mention(place, name, user)
+            {
+                return mention;
+            }
+            g.text(name, 14.0, 600.0, TEXT)
+        }
+        "avatar" => render_avatar(g, node),
         "perm_icon" => {
             let allowed = node["state"].as_str() != Some("denied");
             let (icon_path, color) = if allowed {
@@ -1541,8 +1813,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
-                let raw = node["color"].as_str();
-                let color = icon_color(g, raw);
+                let color = parse_color(node["color"].as_str(), MUTED);
                 g.hover_icon(icon_path, size, color, color)
             } else {
                 g.div()
@@ -1555,8 +1826,9 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let width = node["width"].as_f64().filter(|&w| w > 0.0).map(|w| w as f32);
             let height = node["height"].as_f64().filter(|&h| h > 0.0).map(|h| h as f32);
             if node["animated"] == true && src.starts_with("https://") {
+                use std::hash::{DefaultHasher, Hash, Hasher};
                 let Some(asset) = (if node["video"] == true {
-                    super::expression_picker::video_preview(node)
+                    super::expression_picker::video_preview(src)
                 } else {
                     Some(src)
                 }) else {
@@ -1582,11 +1854,6 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             }
             let image = match (src.is_empty(), width, height) {
                 (true, ..) => g.div(),
-                (false, Some(width), Some(height)) if src.starts_with("equicord/preview/") && src.ends_with(".gif") => {
-                    let mut hasher = DefaultHasher::new();
-                    src.hash(&mut hasher);
-                    g.animated_cover(src, width, height, radius, hasher.finish())
-                }
                 (false, Some(width), Some(height)) => g.wide_image(src, width, height),
                 (false, None, Some(height)) => g.animated_cover_fill_width(src, height, radius, 0),
                 (false, ..) => g.rounded_image_with_radius(src, size, radius),
@@ -1600,64 +1867,114 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         }
         "code" => {
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
+            let json = node["language"] == "json";
+            let palette = CodePalette::resolve(json, |name| g.theme_color(name));
             let mut block = g.style(g.stack(0.0), |style| {
-                let padding = if node["inline"] == true { 2.0 } else { 8.0 };
-                style.px::<4>(style.layout.padding, padding);
+                style.px::<4>(style.layout.padding, 8.0);
                 style.px::<4>(style.layout.corner_radii, 4.0);
-                style.border_with_color(DIVIDER);
-                style.background(CODE_BACKGROUND);
+                style.border_with_color(palette.border);
+                style.background(palette.background);
                 if let Some(family) = style.layout.font_family {
                     style.put(family, SharedString::new(CODE_FONT));
                 }
             });
-            let text = node["text"].as_str().unwrap_or_default();
-            let text = &text[..text.floor_char_boundary(MOST_CODE_BYTES)];
-            let mut remaining = if node["language"] == "json" { MOST_CODE_SPANS } else { 0 };
-            for line in text.split('\n').take(MOST_CODE_LINES) {
+            let text = visible_code(node["text"].as_str().unwrap_or_default());
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if !text.is_empty()
+                && let Some(view) = std::num::NonZeroU64::new(Gpui::active_render_view_id())
+            {
+                let mut json_colors = Vec::new();
+                let native = if json {
+                    json_colors = code_colors(text, &palette);
+                    None
+                } else {
+                    body.and_then(|body| body.syntax.colors(node["language"].as_str()?, text, MOST_CODE_SPANS))
+                };
+                let colors = native.as_deref().unwrap_or(&json_colors);
+                if let Some(content) = g.selectable_code(code_id(view.get(), text), text, colors) {
+                    let content = g.style(content, |style| {
+                        style.px::<1>(style.layout.font_size, size);
+                        style.put(style.layout.text_color, 1u32);
+                        style.put(style.layout.text_color + 4, palette.text);
+                    });
+                    return g.child(block, content);
+                }
+            }
+            let mut remaining = if json { MOST_CODE_SPANS } else { 0 };
+            for line in text.split('\n') {
                 let line = line.strip_suffix('\r').unwrap_or(line);
                 if remaining == 0 || line.is_empty() {
-                    block = g.child(block, g.text(if line.is_empty() { " " } else { line }, size, 0.0, TEXT));
+                    block = g.child(
+                        block,
+                        g.text(if line.is_empty() { " " } else { line }, size, 0.0, palette.text),
+                    );
                     continue;
                 }
                 let mut row = g.flex(g.div());
-                for (span, color) in json_spans(line, &mut remaining) {
+                for (span, color) in json_spans(line, &mut remaining, &palette) {
                     row = g.child(row, g.text(span, size, 0.0, color));
                 }
                 block = g.child(block, row);
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if node["selectable"] == true {
-                return g.selectable(block);
-            }
             block
         }
         "markdown" => {
-            let text = timestamp_text(node["text"].as_str().unwrap_or_default());
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let text = node["text"].as_str().unwrap_or_default();
+            let format_timestamps =
+                |text: &str| format_timestamp_tags(text, now, super::settings::tabs::equicord::local_time);
             let size = node["size"].as_f64().unwrap_or(14.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
             let raw = node["color"].as_str();
             let color = node_text_color(g, raw, parse_color(raw, TEXT));
-            let mut lines = g.stack(0.0);
-            for [before, hit, after] in highlighted_lines(&text, node["highlight"].as_str()) {
-                if hit.is_empty() {
-                    lines = g.child(
-                        lines,
-                        g.text(if before.is_empty() { " " } else { before }, size, weight, color),
-                    );
-                    continue;
-                }
-                let mut row = g.style(g.flex(g.div()), |s| s.put(s.layout.flex_wrap, 1u8));
-                if !before.is_empty() {
-                    row = g.child(row, g.text(before, size, weight, color));
-                }
-                let mark = g.style(g.text(hit, size, 600.0, color), |s| {
-                    s.background([0.12, 0.9, 0.5, 0.25]);
+            if node["blocks"] != false {
+                let look = MarkdownLook {
+                    size,
+                    weight,
+                    color,
+                    link: node_text_color(g, Some("theme:text-link"), LINK),
+                    muted: node_text_color(g, Some("theme:text-muted"), MUTED),
+                    reveal_all: node["revealSpoilers"] == true,
+                    interaction: body.map(|body| {
+                        // The Value tree is immutable for this body generation.
+                        let node = std::ptr::from_ref(node).addr();
+                        let revealed = body
+                            .revealed_spoilers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&node)
+                            .cloned()
+                            .unwrap_or_default();
+                        MarkdownInteraction {
+                            generation: body.generation,
+                            node,
+                            revealed,
+                        }
+                    }),
+                };
+                let blocks = plugin_markdown::parse(text, &|tag| {
+                    let formatted = format_timestamps(tag);
+                    (formatted != tag).then_some(formatted)
                 });
-                row = g.child(row, mark);
-                if !after.is_empty() {
-                    row = g.child(row, g.text(after, size, weight, color));
-                }
-                lines = g.child(lines, row);
+
+                let rendered = draw_markdown_blocks(g, &blocks, &look, depth);
+                return if let Some(body) = body
+                    && !node["linkControls"].is_null()
+                {
+                    markdown_link_controls(g, rendered, &blocks, &look, body, &node["linkControls"])
+                } else {
+                    rendered
+                };
+            }
+            let mut lines = g.stack(0.0);
+            for line in format_timestamps(text).lines() {
+                lines = g.child(
+                    lines,
+                    g.text(if line.is_empty() { " " } else { line }, size, weight, color),
+                );
             }
             lines
         }
@@ -1678,7 +1995,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let placeholder =
                 interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
-            let Some((place, focus)) = input_place(id, action, node["autoFocus"] == true) else {
+            let Some(place) = input_place(id, action) else {
                 return g.text(value, 13.0, 0.0, MUTED);
             };
             let holder = || {
@@ -1689,15 +2006,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             (node["multiline"] == true)
                 .then(|| g.text_area(holder, place, value, placeholder, on_modal_input))
                 .flatten()
-                .or_else(|| {
-                    let label = interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
-                    g.labeled_text_input(holder, place, value, placeholder, label, on_modal_input)
-                })
-                .inspect(|_| {
-                    if focus {
-                        g.focus_text_input(place);
-                    }
-                })
+                .or_else(|| g.text_input(holder, place, value, placeholder, on_modal_input))
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "slider" => {
@@ -1713,14 +2022,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 .collect();
             let marks: Vec<(f32, String)> = markers
                 .iter()
-                .map(|&marker| {
-                    let label = if node["showMarkers"] == false {
-                        String::new()
-                    } else {
-                        marker.to_string()
-                    };
-                    (marker as f32, label)
-                })
+                .map(|&marker| (marker as f32, marker.to_string()))
                 .collect();
             let joined: Vec<String> = markers.iter().map(f64::to_string).collect();
             let arg = format!(
@@ -1745,7 +2047,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 style.put(style.layout.align_items, CENTER);
                 style.px::<2>(style.layout.gap, 8.0);
             });
-            g.child(g.child(row, swatch), render_node(g, &input, depth + 1))
+            g.child(g.child(row, swatch), render_child(&input))
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or("click");
@@ -1783,14 +2085,10 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 return g.slot_glyph_button_owned(place, action, tooltip, glyph, 32.0, 4.0, bg, on_modal_button);
             }
             let image = glyph.or_else(|| g.button_image(node, 28.0)).or_else(|| {
-                let url = node["image"].as_str().filter(|_| !disabled)?;
+                let url = node["image"]
+                    .as_str()
+                    .filter(|url| !disabled && url.starts_with("https://"))?;
                 let size = node["imageSize"].as_f64().unwrap_or(28.0).clamp(12.0, 128.0) as f32;
-                if url.starts_with("equicord/modal/") && url.ends_with(".webp") && super::artwork::has_runtime(url) {
-                    return Some((g.raster_image(url, size, 4.0), size));
-                }
-                if !url.starts_with("https://") {
-                    return None;
-                }
                 let (asset, _) = crate::plugin_api::notifications::loaded_image(url)?;
                 Some((g.raster_image(asset, size, 4.0), size))
             });
@@ -1798,24 +2096,6 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 let tooltip = node["tooltip"].as_str().unwrap_or(label);
                 let (_, _, bg) = Gpui::slot_icon_colors(node);
                 return g.slot_glyph_button_owned(place, action, tooltip, image, box_size, 4.0, bg, on_modal_button);
-            }
-            if !disabled && let Some(raw) = node["colorValue"].as_str() {
-                let [h, s, l, a] = icon_color(g, Some(raw));
-                let rgba = super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8);
-                return g.button_for_icon_owned(
-                    g.div(),
-                    place,
-                    &format!("{rgba:08x}{action}"),
-                    label,
-                    variant,
-                    size,
-                    g.valid_icon(node),
-                    |arg| {
-                        if let Some((value, action)) = arg.split_at_checked(8) {
-                            dispatch_modal_action(action, Some(value), None);
-                        }
-                    },
-                );
             }
             modal_button(g, place, action, label, variant, size, disabled, g.valid_icon(node))
         }
@@ -1837,7 +2117,7 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
     };
 
     let mut root = g.stack(12.0);
-    if let Some(width) = modal.body["width"]
+    if let Some(width) = modal.body.node["width"]
         .as_f64()
         .filter(|&width| width.is_finite() && width > 0.0)
     {
@@ -1852,10 +2132,10 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
         });
     }
 
-    let body_div = render_node(g, &modal.body, 0);
+    let body_div = draw_node(g, &modal.body.node, 0, Some(&modal.body));
     root = g.child(root, body_div);
 
-    let header_action = &modal.body["headerAction"];
+    let header_action = &modal.body.node["headerAction"];
     if let Some(action) = header_action["action"].as_str()
         && let Some(place) = button_place(PlaceKind::Button, "header-action", action)
     {
@@ -1923,66 +2203,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_buttons_resolve_the_preview_color() {
-        let g = Gpui;
-        for (name, expected) in [("theme:text-muted", MUTED), ("positive", GREEN), ("default", TEXT)] {
-            assert_eq!(icon_color(&g, Some(name)), expected);
-        }
-        let [h, s, l, a] = icon_color(&g, Some("#ff113388"));
-        assert_eq!(
-            super::super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8),
-            0xff113388
-        );
-    }
-
-    #[test]
-    fn modal_previews_release_button_thumbnails_and_reject_oversize_images() {
-        for (width, expected) in [(160, 100), (161, 0)] {
-            let mut bytes = std::io::Cursor::new(Vec::new());
-            image::RgbaImage::new(width, 80)
-                .write_to(&mut bytes, image::ImageFormat::WebP)
-                .unwrap();
-            let image = format!("data:image/webp;base64,{}", crate::bridge::b64_encode(bytes.get_ref()));
-            let mut body = json!({"type":"row","children":vec![json!({"type":"button","image":image}); 101]});
-            let mut previews = Vec::new();
-            prepare_previews(&mut body, &mut previews, 0);
-            assert_eq!(previews.len(), expected);
-            let path = body["children"][0]["image"].as_str().unwrap();
-            assert_eq!(crate::components::artwork::has_runtime(path), expected > 0);
-            drop(previews);
-            assert!(!crate::components::artwork::has_runtime(path));
-        }
-    }
-
-    #[test]
-    fn modal_previews_accept_local_avatars_and_banners() {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(512, 60)
-            .write_to(&mut bytes, image::ImageFormat::WebP)
-            .unwrap();
-        let src = format!("data:image/webp;base64,{}", crate::bridge::b64_encode(bytes.get_ref()));
-        let mut body = json!({"type":"stack","children":[
-            {"type":"avatar","src":src},
-            {"type":"image","src":src},
-            {"type":"button","image":src},
-            {"type":"avatar","src":"data:image/webp;base64,AAAA"}
-        ]});
-        let mut previews = Vec::new();
-        prepare_previews(&mut body, &mut previews, 0);
-        assert_eq!(previews.len(), 2);
-        let path = body["children"][0]["src"].as_str().unwrap();
-        assert_eq!(crate::plugin_api::user_avatars::asset(path), Some(path));
-        assert!(
-            body["children"][1]["src"]
-                .as_str()
-                .unwrap()
-                .starts_with("equicord/modal/")
-        );
-        drop(previews);
-        assert!(crate::plugin_api::user_avatars::asset(path).is_none());
-    }
-
-    #[test]
     fn modal_previews_only_register_small_pngs() {
         let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR5kAAAAASUVORK5CYII=";
         let mut body = json!({"type":"row","children":[
@@ -1998,11 +2218,58 @@ mod tests {
     }
 
     #[test]
+    fn modal_code_uses_active_colors_in_plain_and_selectable_json() {
+        let text = r#"{"k":["雪",7,true]}"#;
+        for (base, background) in [
+            ([0.0, 0.0, 0.12, 1.0], [0.0, 0.0, 0.9, 0.8]),
+            ([0.0, 0.0, 0.96, 1.0], [0.0, 0.0, 0.1, 0.65]),
+        ] {
+            let key = [0.7, 0.5, 0.6, 1.0];
+            let value = [0.2, 0.4, 0.5, 1.0];
+            let keyword = [0.35, 0.7, 0.45, 1.0];
+            let border = [0.7, 0.05, 0.55, 0.18];
+            let token = |name: &str| match name {
+                "text-code" => Some(base),
+                "background-code" => Some(background),
+                "border-subtle" => Some(border),
+                "text-code-property" => Some(key),
+                "text-code-string" => Some(value),
+                "text-code-keyword" => Some(keyword),
+                "text-code-number" => None,
+                _ => panic!("unexpected token {name}"),
+            };
+            let plain = CodePalette::resolve(false, |name| {
+                assert!(!name.starts_with("text-code-"));
+                token(name)
+            });
+            assert_eq!((plain.text, plain.background, plain.border), (base, background, border));
+            let json = CodePalette::resolve(true, token);
+            let mut remaining = MOST_CODE_SPANS;
+            let colored = json_spans(text, &mut remaining, &json)
+                .filter(|(_, color)| *color != base)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                colored,
+                [("\"k\"", key), ("\"雪\"", value), ("7", YELLOW), ("true", keyword)]
+            );
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            assert_eq!(
+                code_colors(text, &json)
+                    .into_iter()
+                    .map(|(range, color)| (&text[range], color))
+                    .collect::<Vec<_>>(),
+                colored
+            );
+        }
+    }
+
+    #[test]
     fn json_colors_keep_indentation_escapes_and_number_spelling() {
+        let palette = CodePalette::resolve(true, |_| None);
         let mut remaining = MOST_CODE_SPANS;
         let line = "\t  \"a\\\"b\" : [\"雪\\\\\", -1.20e+3, true, false, null]  ";
         assert_eq!(
-            json_spans(line, &mut remaining).collect::<Vec<_>>(),
+            json_spans(line, &mut remaining, &palette).collect::<Vec<_>>(),
             [
                 ("\t  ", TEXT),
                 ("\"a\\\"b\"", LINK),
@@ -2023,35 +2290,125 @@ mod tests {
 
     #[test]
     fn exhausted_json_budget_leaves_the_rest_of_the_block_plain() {
+        let palette = CodePalette::resolve(true, |_| None);
         let mut remaining = 1;
         assert_eq!(
-            json_spans("1, 2", &mut remaining).collect::<Vec<_>>(),
+            json_spans("1, 2", &mut remaining, &palette).collect::<Vec<_>>(),
             [("1", YELLOW), (", 2", TEXT)]
         );
-        assert_eq!(json_spans("true", &mut remaining).next(), Some(("true", TEXT)));
+        assert_eq!(
+            json_spans("true", &mut remaining, &palette).next(),
+            Some(("true", TEXT))
+        );
     }
 
     #[test]
     fn unfinished_json_strings_stay_plain() {
-        assert_eq!(json_spans("\"雪\\", &mut 10).next(), Some(("\"雪\\", TEXT)));
+        let palette = CodePalette::resolve(true, |_| None);
+        assert_eq!(json_spans("\"雪\\", &mut 10, &palette).next(), Some(("\"雪\\", TEXT)));
+    }
+
+    #[test]
+    fn modal_code_selection_stops_at_the_visible_prefix() {
+        let first = "a\r\n".repeat(MOST_CODE_LINES);
+        assert_eq!(
+            visible_code(&(first.clone() + "hidden")),
+            first.trim_end_matches("\r\n")
+        );
+        let first = "a".repeat(MOST_CODE_BYTES - 1);
+        assert_eq!(visible_code(&(first.clone() + "雪")), first);
+        assert_eq!(visible_code("\t a\n\nb\n"), "\t a\n\nb\n");
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn modal_code_ranges_follow_the_original_text_and_isolate_siblings() {
+        let palette = CodePalette::resolve(true, |_| None);
+        let text = "{\r\n\t\"雪\": \"🌤️\",\r\n\r\n \"a\": 2\n}\n";
+        let ranges = code_colors(text, &palette);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|(range, color)| (&text[range.clone()], *color))
+                .collect::<Vec<_>>(),
+            [("\"雪\"", LINK), ("\"🌤️\"", GREEN), ("\"a\"", LINK), ("2", YELLOW)]
+        );
+        assert_eq!(
+            code_colors(&"1,".repeat(MOST_CODE_SPANS), &palette).len(),
+            MOST_CODE_SPANS / 2
+        );
+        begin_render();
+        let first = code_id(12, text);
+        let second = code_id(12, text);
+        assert_ne!(first, second);
+        begin_render();
+        assert_eq!(code_id(12, text), first);
+        assert_eq!(code_id(12, text), second);
+        assert_ne!(code_id(13, text), first);
+        assert_ne!(code_id(12, "updated"), first);
     }
 
     static MODAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn markdown_link_controls_group_styled_words_and_omit_hidden_destinations() {
+        let blocks = plugin_markdown::parse(
+            "[one **styled** link](https://example.org/one)\n> ||[covered](https://example.org/hidden)|| `[code](https://example.org/ignored)`",
+            &|_| None,
+        );
+        let mut links = Vec::new();
+        markdown_links(&blocks, &|span| span.style.spoiler.is_some(), &mut links);
+        assert_eq!(
+            links,
+            [Some(("https://example.org/one", "one styled link".into())), None]
+        );
+        links.clear();
+        markdown_links(&blocks, &|_| false, &mut links);
+        assert_eq!(links[1], Some(("https://example.org/hidden", "covered".into())));
+    }
+
+    #[test]
+    fn modal_markdown_links_expire_when_the_body_is_replaced_or_unloaded() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        let first = ModalBody::new(json!({}));
+        let generation = first.generation;
+        let token = format!("{generation}:https://example.org:443/docs");
+        *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
+            previews: Vec::new(),
+            preview: None,
+            recorder: None,
+            mode: ModalMode::Custom {
+                id: 9,
+                owner: "TestMarkdown".into(),
+            },
+            title: String::new(),
+            size: MODAL_SIZE_SM,
+            body: first,
+            footer: Vec::new(),
+        });
+        assert_eq!(active_markdown_link(&token), Some("https://example.org:443/docs"));
+        assert_eq!(active_markdown_link(&format!("{generation}:file:///example")), None);
+
+        let second = ModalBody::new(json!({}));
+        let second_token = format!("{}:https://example.org/new", second.generation);
+        ACTIVE_MODAL.lock().unwrap().as_mut().unwrap().body = second;
+        assert_eq!(active_markdown_link(&token), None);
+        assert_eq!(active_markdown_link(&second_token), Some("https://example.org/new"));
+        assert!(forget_owner("TestMarkdown"));
+        assert_eq!(active_markdown_link(&second_token), None);
+    }
 
     #[test]
     fn an_input_keeps_its_place_and_action_when_a_node_is_added_before_it() {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let (a, focus) = input_place("a", "save a", false).unwrap();
-        assert!(!focus);
-        let (b, focus) = input_place("b", "save b", true).unwrap();
-        assert!(focus);
-        assert!(!input_place("c", "save c", true).unwrap().1);
+        let a = input_place("a", "save a").unwrap();
+        let b = input_place("b", "save b").unwrap();
         begin_render();
         let button = button_place(PlaceKind::Button, "nobody", "click").unwrap();
-        assert_eq!(input_place("a", "save a", false), Some((a, false)));
-        assert_eq!(input_place("b", "save b", true), Some((b, false)));
+        assert_eq!(input_place("a", "save a"), Some(a));
+        assert_eq!(input_place("b", "save b"), Some(b));
         assert!(![a, b].contains(&button));
         assert_eq!(input_action(a).as_deref(), Some("save a"));
     }
@@ -2074,20 +2431,6 @@ mod tests {
             Some(CONFIRM_PLACE)
         );
         forget_places();
-    }
-
-    #[test]
-    fn markdown_highlights_only_the_first_match_across_line_breaks() {
-        assert_eq!(
-            highlighted_lines("前🐈\r\nhello!\nhello!", Some("🐈\r\nhello")).collect::<Vec<_>>(),
-            [["前", "🐈", ""], ["", "hello", "!"], ["hello!", "", ""]]
-        );
-        for keyword in [None, Some(""), Some("missing")] {
-            assert_eq!(
-                highlighted_lines("one\n\ntwo", keyword).collect::<Vec<_>>(),
-                [["one", "", ""], ["", "", ""], ["two", "", ""]]
-            );
-        }
     }
 
     #[test]
@@ -2148,37 +2491,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_drops_belong_to_one_open_dialog_and_can_only_be_read_once() {
-        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
-        *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
-            previews: Vec::new(),
-            preview: None,
-            voice_drop: None,
-            recorder: None,
-            mode: ModalMode::Custom {
-                id: 9,
-                owner: "VoiceMessages".into(),
-            },
-            title: String::new(),
-            size: MODAL_SIZE_SM,
-            body: json!({}),
-            footer: vec![json!({"action":"choose"})],
-        });
-        assert_eq!(voice_modal(), Some(9));
-        assert_eq!(drop_voice_file(8, "wrong.wav"), None);
-        let old = drop_voice_file(9, "old.wav").unwrap();
-        let ticket = drop_voice_file(9, "sample.ogg").unwrap();
-        assert_eq!(take_voice_drop("VoiceMessages", old), None);
-        assert_eq!(take_voice_drop("Other", ticket), None);
-        assert_eq!(take_voice_drop("VoiceMessages", ticket), Some("sample.ogg".into()));
-        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
-        let ticket = drop_voice_file(9, "closed.wav").unwrap();
-        forget_owner("VoiceMessages");
-        assert_eq!(voice_modal(), None);
-        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
-    }
-
-    #[test]
     fn preview_is_scoped_to_its_modal_and_released_after_the_last_render() {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -2189,7 +2501,6 @@ mod tests {
         *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
             previews: Vec::new(),
             preview: None,
-            voice_drop: None,
             recorder: None,
             mode: ModalMode::Custom {
                 id: 9,
@@ -2197,7 +2508,7 @@ mod tests {
             },
             title: String::new(),
             size: MODAL_SIZE_SM,
-            body: json!({}),
+            body: ModalBody::new(json!({})),
             footer: Vec::new(),
         });
         assert!(current_custom(9, "Test"));
@@ -2206,23 +2517,7 @@ mod tests {
         assert!(set_preview(8, "Test", &png).is_none());
         assert!(set_preview(9, "Other", &png).is_none());
         assert!(set_preview(9, "Test", b"invalid").is_none());
-        let mut gif = Vec::new();
-        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
-        for color in [255, 0] {
-            let rgba = image::RgbaImage::from_pixel(12, 12, image::Rgba([color, 0, 0, 255]));
-            encoder.encode_frame(image::Frame::new(rgba)).unwrap();
-        }
-        drop(encoder);
-        assert!(set_preview(9, "Other", &gif).is_none());
-        assert!(set_preview(9, "Test", &gif[..14]).is_none());
-        let animated = set_preview(9, "Test", &gif).unwrap();
-        assert!(animated.ends_with(".gif"));
-        assert!(crate::components::artwork::has_runtime(&animated));
-        let mut oversized = gif.clone();
-        oversized[6..8].copy_from_slice(&513u16.to_le_bytes());
-        assert!(set_preview(9, "Test", &oversized).is_none());
         let first = set_preview(9, "Test", &png).unwrap();
-        assert!(!crate::components::artwork::has_runtime(&animated));
         let snapshot = ACTIVE_MODAL.lock().unwrap().clone().unwrap();
         let second = set_preview(9, "Test", &png).unwrap();
         assert_ne!(first, second);
@@ -2242,14 +2537,20 @@ mod tests {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let (a, focus) = input_place("a", "save a", true).unwrap();
-        assert!(focus);
+        let a = input_place("a", "save a").unwrap();
         super::super::gpui::remember_text_input(a);
         open_custom(2, "nobody".to_owned(), "Second".to_owned(), None, json!({}), Vec::new());
         assert!(!super::super::gpui::has_text_input(a));
         assert_eq!(input_action(a), None);
-        begin_render();
-        assert!(input_place("a", "save a", true).unwrap().1);
-        forget_places();
     }
+}
+
+use crate::plugins::voice_messages::record::Recorder;
+pub(crate) fn voice_recording(id: u64) -> Option<Value> {
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_ref()?;
+    if !matches!(&modal.mode, ModalMode::Custom { id: current, owner } if *current == id && owner == "VoiceMessages") {
+        return None;
+    }
+    Some(modal.recorder.as_ref()?.status())
 }

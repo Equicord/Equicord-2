@@ -251,6 +251,13 @@ pub(in crate::components::gpui) unsafe fn use_viewport(window: usize, clip: Opti
     unsafe { masks.use_viewport(window, clip) }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) unsafe fn innermost(window: usize) -> Option<[[f32; 4]; 2]> {
+    let masks = SITES.get()?.masks?;
+    // SAFETY: the caller borrows Window during native paint.
+    unsafe { masks.innermost(window) }
+}
+
 pub(in crate::components::gpui) unsafe fn viewport_size(window: usize) -> Option<[f32; 2]> {
     if window == 0 {
         return None;

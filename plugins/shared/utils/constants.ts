@@ -1371,6 +1371,10 @@ export const EquicordDevs = Object.freeze({
         name: "rusk",
         id: "1143039379317719121",
     },
+    nolifepops: {
+        name: "nolifepops",
+        id: "221807880053981184",
+    },
 } satisfies Record<string, Dev>);
 
 export const PermissionsBits = Object.freeze({

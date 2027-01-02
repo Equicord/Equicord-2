@@ -15,13 +15,26 @@ use super::super::{
     surface_resolver::x64_function,
     surface_transition::{Animated, Curve, Timing},
 };
+use crate::plugin_api::server_row;
 use crate::utils::image::Image;
 
 type SetWidth = unsafe extern "C-unwind" fn(*mut u8, *mut u8, f32) -> *mut u8;
+/// Reads a width from its model and the app.
+type ReadWidth = unsafe extern "C-unwind" fn(usize, usize) -> f32;
 static ORIGINAL: OnceLock<SetWidth> = OnceLock::new();
+/// What sizes the boxes around the navigation views, where those size themselves.
+static BOX: OnceLock<SetWidth> = OnceLock::new();
 static WORKSPACE_WIDTHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_NAVIGATION: AtomicBool = AtomicBool::new(false);
 static NAVIGATION_WIDTH_CACHE: AtomicBool = AtomicBool::new(false);
+static COLUMN_FITS: AtomicBool = AtomicBool::new(false);
+/// The rail's width, and the channel column's width as the views in it read it.
+static RAIL: OnceLock<extern "C-unwind" fn() -> f32> = OnceLock::new();
+static COLUMN: OnceLock<ReadWidth> = OnceLock::new();
+/// The sidebar's width, for a caller that takes the rail's off itself.
+static SIDEBAR: OnceLock<ReadWidth> = OnceLock::new();
+/// Where the resize handle goes, counted from the rail, for a sidebar's width.
+static HANDLE: OnceLock<extern "C-unwind" fn(f32) -> f32> = OnceLock::new();
 static MEMBER_WIDTH: AtomicUsize = AtomicUsize::new(0);
 const PEEK_WIDTH: f32 = 12.0;
 // Leave a usable target inside the platform's window resize edge.
@@ -29,6 +42,7 @@ const MEMBER_PEEK_WIDTH: f32 = 24.0;
 
 thread_local! {
     static DRAW: Cell<Option<Frame>> = const { Cell::new(None) };
+    static ROW_LEFT: Cell<f32> = const { Cell::new(0.0) };
     static WIDTHS: Cell<[[f32; 2]; 2]> = const { Cell::new([[0.0; 2]; 2]) };
     static WINDOWS: RefCell<HashMap<usize, WindowWidths>> = RefCell::new(HashMap::new());
 }
@@ -400,6 +414,8 @@ pub(in crate::components::gpui) fn account_width() -> Option<f32> {
 
 pub(super) fn motion_opacity(id: &str) -> Option<f32> {
     let panel = match id {
+        // The server row does not collapse.
+        "rail-nav" if server_row::height() > 0.0 => return None,
         "rail-nav" => Panel::Rail,
         "sidebar-nav" => Panel::Channels,
         "side-panel-members" | "member-list-aside" => Panel::Members,
@@ -430,33 +446,61 @@ pub(super) fn uses_navigation_width_cache() -> bool {
 
 pub(super) fn cached_navigation_width(index: usize, width: f32) -> f32 {
     if index == 0 {
-        panel_width(
-            Panel::Rail,
-            "guildBar",
-            "data-vc-collapsible-ui-guild-bar",
-            width,
-            PEEK_WIDTH,
-        )
+        rail_view_width(width)
     } else {
-        panel_width(
-            Panel::Channels,
-            "sidebar",
-            "data-vc-collapsible-ui-channel-list",
-            width,
-            PEEK_WIDTH,
-        )
+        channel_view_width(width)
     }
 }
 
-pub(super) fn install(image: &Image) -> Result<(), String> {
-    let size = locate::Layout::resolve(image)?.size;
-    if let Some((target, calls)) = navigation_width_calls(image, size) {
-        install_width_calls(image, target, calls)?;
-        SPLIT_NAVIGATION.store(true, Ordering::Release);
-        NAVIGATION_WIDTH_CACHE.store(super::header_cache::available(), Ordering::Release);
-        crate::log("CollapsibleUI: native navigation widths installed");
-        return Ok(());
+fn rail_view_width(width: f32) -> f32 {
+    let desired = panel_width(
+        Panel::Rail,
+        "guildBar",
+        "data-vc-collapsible-ui-guild-bar",
+        width,
+        PEEK_WIDTH,
+    );
+    if server_row::height() > 0.0 { width } else { desired }
+}
+
+/// The view's width already covers the rail's while that is a row, see `sidebar_width`.
+fn channel_view_width(width: f32) -> f32 {
+    let left = row_left();
+    let natural = width - left;
+    let desired = panel_width(
+        Panel::Channels,
+        "sidebar",
+        "data-vc-collapsible-ui-channel-list",
+        natural,
+        PEEK_WIDTH,
+    );
+    desired + left * opened(desired, natural)
+}
+
+/// How far a panel is between its hover strip and its full width.
+fn opened(desired: f32, natural: f32) -> f32 {
+    ((desired - PEEK_WIDTH) / (natural - PEEK_WIDTH).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// The width the rail's box leaves to the column while the rail is a row.
+fn row_left() -> f32 {
+    if server_row::height() > 0.0 {
+        ROW_LEFT.get()
+    } else {
+        0.0
     }
+}
+
+/// The workspace renderer, where it names the resize handle, and the calls that size the rail, the channel column and
+/// both of them, which share a target.
+struct Widths {
+    workspace: (usize, usize),
+    splitter: usize,
+    calls: Vec<(usize, usize)>,
+}
+
+fn locate_widths(image: &Image) -> Result<Widths, String> {
+    let size = locate::Layout::resolve(image)?.size;
     let [splitter] = super::string_refs(image, b"channel-sidebar-resize")[..] else {
         return Err("sidebar splitter marker unavailable".into());
     };
@@ -512,6 +556,31 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
     if calls.len() != 3 || calls.iter().any(|&(_, other)| other != target) {
         return Err("workspace width calls did not agree".into());
     }
+    Ok(Widths {
+        workspace: (start, end),
+        splitter,
+        calls,
+    })
+}
+
+pub(super) fn install(image: &Image) -> Result<(), String> {
+    let size = locate::Layout::resolve(image)?.size;
+    if let Some((target, calls)) = navigation_width_calls(image, size) {
+        install_width_calls(image, target, calls)?;
+        SPLIT_NAVIGATION.store(true, Ordering::Release);
+        NAVIGATION_WIDTH_CACHE.store(super::header_cache::available(), Ordering::Release);
+        crate::log("CollapsibleUI: native navigation widths installed");
+        if let Err(error) = install_boxes(image) {
+            crate::log(&format!("server_row: navigation boxes unavailable: {error}"));
+        }
+        return Ok(());
+    }
+    let Widths {
+        workspace,
+        splitter,
+        calls,
+    } = locate_widths(image)?;
+    let (first, target) = calls[0];
     let replacements = [
         rail_width as *const (),
         channel_width as *const (),
@@ -526,7 +595,35 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
             .map(|((site, _), replacement)| (site, replacement)),
     )?;
     crate::log("CollapsibleUI: workspace sidebar layout installed");
+    if let Err(error) = install_column(image, workspace, splitter, first) {
+        crate::log(&format!("server_row: channel column width unavailable: {error}"));
+    }
     Ok(())
+}
+
+/// The workspace keeps a box around each navigation view, which takes the width it is given.
+fn install_boxes(image: &Image) -> Result<(), String> {
+    let Widths {
+        workspace,
+        splitter,
+        calls,
+    } = locate_widths(image)?;
+    let (first, target) = calls[0];
+    let replacements = [
+        rail_box as *const (),
+        channel_box as *const (),
+        combined_box as *const (),
+    ];
+    patch_width_calls(
+        image,
+        &BOX,
+        target,
+        calls
+            .into_iter()
+            .zip(replacements)
+            .map(|((site, _), replacement)| (site, replacement)),
+    )?;
+    install_column(image, workspace, splitter, first)
 }
 
 fn navigation_width_calls(image: &Image, field: usize) -> Option<(usize, [(usize, *const ()); 2])> {
@@ -584,7 +681,7 @@ fn navigation_width_calls(image: &Image, field: usize) -> Option<(usize, [(usize
         channels.iter().filter_map(move |&(channels, other)| {
             (target == other).then_some((
                 target,
-                [(rail, rail_width as *const ()), (channels, channel_width as *const ())],
+                [(rail, rail_view as *const ()), (channels, channel_view as *const ())],
             ))
         })
     });
@@ -601,12 +698,23 @@ fn install_width_calls(
     target: usize,
     calls: impl IntoIterator<Item = (usize, *const ())>,
 ) -> Result<(), String> {
+    patch_width_calls(image, &ORIGINAL, target, calls)?;
+    WORKSPACE_WIDTHS.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn patch_width_calls(
+    image: &Image,
+    original: &OnceLock<SetWidth>,
+    target: usize,
+    calls: impl IntoIterator<Item = (usize, *const ())>,
+) -> Result<(), String> {
     let patches = calls
         .into_iter()
         .map(|(site, replacement)| super::panel_mount::Patch::plan(image, site, target, replacement as usize))
         .collect::<Result<Vec<_>, _>>()?;
     // SAFETY: the verifier checked the width input and style write ABI.
-    ORIGINAL
+    original
         .set(unsafe { std::mem::transmute::<usize, SetWidth>(target) })
         .map_err(|_| "workspace width probe already installed")?;
     for (index, patch) in patches.iter().enumerate() {
@@ -617,7 +725,6 @@ fn install_width_calls(
             return Err("workspace width probe could not patch its calls".into());
         }
     }
-    WORKSPACE_WIDTHS.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -634,6 +741,211 @@ fn locates_navigation_widths_in_split_workspace() {
     assert!(navigation_width_calls(&image, size).is_some());
 }
 
+/// What the column takes the rail's place with: the rail's width, the calls to the column's width, the calls to the
+/// sidebar's width whose caller takes the rail off itself, and the call that answers where the resize handle goes.
+/// Each of the last three keeps the function it calls.
+struct ColumnWidth {
+    rail: usize,
+    column: usize,
+    sites: Vec<usize>,
+    sidebar: usize,
+    inlined: Vec<usize>,
+    handle: (usize, usize),
+}
+
+/// The workspace reads the rail's width and the zoom right before it sizes the rail's box at `first`. The column's
+/// width is a small function that reads the sidebar's and takes the rail's off it, and nothing else. The workspace
+/// calls it, or does the same itself. Other code that does it itself reads the sidebar's width and then the rail's.
+/// A call right after one for the rail's width adds that back, for the sidebar's outer edge, which does not move.
+/// Past the handle's id at `splitter`, one more small function takes the rail off, for where the handle goes.
+fn locate_column(
+    image: &Image,
+    workspace: (usize, usize),
+    splitter: usize,
+    first: usize,
+) -> Result<ColumnWidth, String> {
+    let before = image.calls_in(workspace.0, first);
+    let [.., (_, rail), _] = before[..] else {
+        return Err("no calls before the rail's box".into());
+    };
+    let calls = image.calls_in(workspace.0, workspace.1);
+    let mut columns: Vec<_> = image
+        .call_refs(rail)
+        .into_iter()
+        .filter_map(|site| image.function_bounds(site))
+        .filter(|&(start, end)| end - start <= 64 && takes_off_once(image, start))
+        .filter_map(|(start, end)| match image.calls_in(start, end)[..] {
+            [(_, read), (_, last)] if last == rail && read != rail => Some((start, read)),
+            _ => None,
+        })
+        .filter(|&(entry, read)| {
+            calls.iter().any(|&(_, callee)| callee == entry)
+                || calls.windows(2).any(|pair| [pair[0].1, pair[1].1] == [read, rail])
+        })
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let [(column, sidebar)] = columns[..] else {
+        return Err(format!("{} functions take the rail off the sidebar", columns.len()));
+    };
+    // The calls right before and after `site` in its function.
+    let around = |site: usize| {
+        let (start, end) = image.function_bounds(site)?;
+        let calls = image.calls_in(start, end);
+        let at = calls.iter().position(|&(call, _)| call == site)?;
+        let callee = |at: usize| calls.get(at).map(|&(_, callee)| callee);
+        Some((start, at.checked_sub(1).and_then(callee), callee(at + 1)))
+    };
+    let mut sites = image.call_refs(column);
+    sites.retain(|&site| around(site).is_some_and(|(_, before, _)| before != Some(rail)));
+    if sites.is_empty() {
+        return Err("nothing reads the column's width".into());
+    }
+    let mut inlined = image.call_refs(sidebar);
+    inlined.retain(|&site| {
+        around(site)
+            .is_some_and(|(start, before, after)| start != column && before != Some(rail) && after == Some(rail))
+    });
+    let mut handles = image.calls_in(splitter, first);
+    handles.retain(|&(_, callee)| {
+        image.function_bounds(callee).is_some_and(|(start, end)| {
+            start == callee
+                && end - start <= 64
+                && matches!(image.calls_in(start, end)[..], [(_, read)] if read == rail)
+        })
+    });
+    let [handle] = handles[..] else {
+        return Err(format!("{} calls place the resize handle", handles.len()));
+    };
+    Ok(ColumnWidth {
+        rail,
+        column,
+        sites,
+        sidebar,
+        inlined,
+        handle,
+    })
+}
+
+/// Whether the function subtracts one width and adds one constant, the border. One that adds more answers a place
+/// past the column.
+fn takes_off_once(image: &Image, entry: usize) -> bool {
+    x64_function(image, entry).is_some_and(|code| {
+        [Mnemonic::Subss, Mnemonic::Addss]
+            .into_iter()
+            .all(|wanted| code.iter().filter(|ins| ins.mnemonic() == wanted).count() == 1)
+    })
+}
+
+fn install_column(image: &Image, workspace: (usize, usize), splitter: usize, first: usize) -> Result<(), String> {
+    let found = locate_column(image, workspace, splitter, first)?;
+    let (handle_site, handle) = found.handle;
+    let patches = found
+        .sites
+        .iter()
+        .map(|&site| (site, found.column, column_width as *const ()))
+        .chain(
+            found
+                .inlined
+                .iter()
+                .map(|&site| (site, found.sidebar, sidebar_width as *const ())),
+        )
+        .chain([(handle_site, handle, handle_left as *const ())])
+        .map(|(site, target, replacement)| super::panel_mount::Patch::plan(image, site, target, replacement as usize))
+        .collect::<Result<Vec<_>, _>>()?;
+    // SAFETY: the rail's width takes no arguments, the column's and the sidebar's take the model and the app, and the
+    // handle's place takes the sidebar's width.
+    unsafe {
+        let _ = RAIL.set(std::mem::transmute::<usize, extern "C-unwind" fn() -> f32>(found.rail));
+        let _ = COLUMN.set(std::mem::transmute::<usize, ReadWidth>(found.column));
+        let _ = SIDEBAR.set(std::mem::transmute::<usize, ReadWidth>(found.sidebar));
+        let _ = HANDLE.set(std::mem::transmute::<usize, extern "C-unwind" fn(f32) -> f32>(handle));
+    }
+    for (index, patch) in patches.iter().enumerate() {
+        if !unsafe { patch.apply() } {
+            for prior in &patches[..index] {
+                unsafe { prior.restore() };
+            }
+            return Err("could not patch the column width calls".into());
+        }
+    }
+    COLUMN_FITS.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// The column covers the rail's width while that is a row.
+unsafe extern "C-unwind" fn column_width(model: usize, app: usize) -> f32 {
+    // SAFETY: forwards the call's own arguments.
+    over_rail(unsafe { COLUMN.get().unwrap()(model, app) })
+}
+
+/// The caller takes the rail's width off this to get the column's.
+unsafe extern "C-unwind" fn sidebar_width(model: usize, app: usize) -> f32 {
+    // SAFETY: forwards the call's own arguments.
+    over_rail(unsafe { SIDEBAR.get().unwrap()(model, app) })
+}
+
+fn over_rail(width: f32) -> f32 {
+    match RAIL.get() {
+        Some(rail) if server_row::height() > 0.0 => width + rail(),
+        _ => width,
+    }
+}
+
+/// The handle counts from the column's left edge, which is the window's while the rail is a row.
+extern "C-unwind" fn handle_left(width: f32) -> f32 {
+    let left = HANDLE.get().unwrap()(width);
+    match RAIL.get() {
+        Some(rail) if server_row::height() > 0.0 => left + rail(),
+        _ => left,
+    }
+}
+
+/// Whether the boxes and the views in them can take the rail's width.
+pub(super) fn sets_widths() -> bool {
+    WORKSPACE_WIDTHS.load(Ordering::Acquire) && COLUMN_FITS.load(Ordering::Acquire)
+}
+
+unsafe extern "C-unwind" fn rail_view(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
+    // SAFETY: the caller gave the original builder these native arguments.
+    unsafe { ORIGINAL.get().unwrap()(out, style, rail_view_width(width)) }
+}
+
+unsafe extern "C-unwind" fn channel_view(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
+    // SAFETY: the caller gave the original builder these native arguments.
+    unsafe { ORIGINAL.get().unwrap()(out, style, channel_view_width(width)) }
+}
+
+unsafe extern "C-unwind" fn rail_box(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
+    if let Some(frame) = DRAW.get() {
+        server_row::boxed_by(frame.window);
+    }
+    // SAFETY: the caller gave the original builder these native arguments.
+    let built = unsafe { BOX.get().unwrap()(out, style, width) };
+    if server_row::wanted() {
+        // SAFETY: the builder moved the box's refinement to `out`.
+        let placed = unsafe { server_row::place(built, width) };
+        ROW_LEFT.set(if placed { width } else { 0.0 });
+    } else {
+        server_row::gone();
+    }
+    built
+}
+
+unsafe extern "C-unwind" fn channel_box(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
+    // SAFETY: the caller gave the original builder these native arguments.
+    unsafe { BOX.get().unwrap()(out, style, width + row_left()) }
+}
+
+unsafe extern "C-unwind" fn combined_box(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
+    // SAFETY: the caller gave the original builder these native arguments, and it moved the refinement to `out`.
+    unsafe {
+        let built = BOX.get().unwrap()(out, style, width);
+        server_row::place_panel(built, row_left());
+        built
+    }
+}
+
 unsafe extern "C-unwind" fn rail_width(out: *mut u8, style: *mut u8, width: f32) -> *mut u8 {
     let desired = panel_width(
         Panel::Rail,
@@ -642,6 +954,18 @@ unsafe extern "C-unwind" fn rail_width(out: *mut u8, style: *mut u8, width: f32)
         width,
         PEEK_WIDTH,
     );
+    if let Some(frame) = DRAW.get() {
+        server_row::boxed_by(frame.window);
+    }
+    if server_row::wanted() {
+        // SAFETY: the caller gave the original builder these native arguments.
+        let built = unsafe { ORIGINAL.get().unwrap()(out, style, width) };
+        // SAFETY: the builder moved the box's refinement to `out`.
+        let placed = unsafe { server_row::place(built, width) };
+        WIDTHS.set([[width, if placed { 0.0 } else { width }], [0.0; 2]]);
+        return built;
+    }
+    server_row::gone();
     WIDTHS.set([[width, desired], [0.0; 2]]);
     // SAFETY: the caller gave the original builder these native arguments.
     unsafe { ORIGINAL.get().unwrap()(out, style, desired) }
@@ -832,7 +1156,15 @@ unsafe extern "C-unwind" fn channel_width(out: *mut u8, style: *mut u8, width: f
         width,
         PEEK_WIDTH,
     );
-    WIDTHS.set([WIDTHS.get()[0], [width, desired]]);
+    let rail = WIDTHS.get()[0];
+    // The column takes the width the server row left, so its edge stays put.
+    let left = if server_row::height() > 0.0 {
+        rail[0] - rail[1]
+    } else {
+        0.0
+    };
+    let desired = desired + left * opened(desired, width);
+    WIDTHS.set([rail, [width, desired]]);
     // SAFETY: the native builder retains normal ownership of the refinement.
     unsafe { ORIGINAL.get().unwrap()(out, style, desired) }
 }
@@ -853,7 +1185,33 @@ unsafe extern "C-unwind" fn combined_width(out: *mut u8, style: *mut u8, width: 
         });
     }
     // SAFETY: the original builder receives the same style and a pixel width.
-    unsafe { ORIGINAL.get().unwrap()(out, style, desired) }
+    unsafe {
+        let built = ORIGINAL.get().unwrap()(out, style, desired);
+        server_row::place_panel(built, native_rail);
+        built
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::pins::{Count, Pins};
+
+    #[test]
+    fn locates_the_channel_column() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let widths = locate_widths(&image).expect("workspace widths");
+        let column = locate_column(&image, widths.workspace, widths.splitter, widths.calls[0].0).expect("column");
+        let mut pins = Pins::open(&image, "surface.channel_column");
+        pins.address("rail", column.rail);
+        pins.address("column", column.column);
+        pins.pin("sites", Count(column.sites.len()));
+        pins.address("sidebar", column.sidebar);
+        pins.pin("inlined", Count(column.inlined.len()));
+        pins.address("handle", column.handle.1);
+    }
 }
 
 impl WindowWidths {

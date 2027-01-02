@@ -14144,6 +14144,7 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
         json!({"position":"guild","icon":"voice"}),
     )
     .unwrap();
+    crate::api::state::ingest("GUILD_CREATE", r#"{"id":"234","name":"Hide"}"#);
     rig.builtin("HideServers");
     let _ = rig.before(
         "equicord:context-menu-patch",
@@ -14264,6 +14265,7 @@ fn better_time_mention_client_side_block_hide_servers_whitelisted_emojis_and_url
     assert!(guild_entry(235).is_some());
     rig.ui_action("HideServers", "resetHidden", "reset", None);
     plugins::unregister("HideServers");
+    crate::api::state::reset();
     rig.builtin("WhitelistedEmojis");
     rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "draft", Some("111"));
     rig.ui_action("WhitelistedEmojis", "whiteListedEmojis", "add", None);

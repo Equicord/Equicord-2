@@ -41220,7 +41220,6 @@ fn parity_e_and_f_plugins_run_their_core_paths() {
 #[test]
 fn permission_dialog_shows_role_icons() {
     use crate::api::{gateway, state};
-    use crate::plugin_api::extensions::visible_for_slot;
 
     let name = "PermissionsViewer";
     let mut rig = Rig::new();

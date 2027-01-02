@@ -29,7 +29,7 @@ const inviteCache = new Map<string, InviteInfo | null>();
 const inFlight = new Map<string, Promise<InviteInfo | null>>();
 
 function parseInviteBody(d: any): InviteInfo | null {
-    if (!d || typeof d.code !== "string") return null;
+    if (!d?.guild || typeof d.code !== "string") return null;
     return {
         guildId: typeof d.guild?.id === "string" ? d.guild.id : undefined,
         guildName: typeof d.guild?.name === "string" ? d.guild.name : "Unknown Server",

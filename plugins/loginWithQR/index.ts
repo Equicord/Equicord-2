@@ -55,13 +55,19 @@ async function beginSession(input: string) {
         }
         handshake = token;
         verifyState = "verifying";
-        expiry = setTimeout(() => cancelSession("not_found"), 30_000);
+        expiry = setTimeout(() => {
+            cancelSession("not_found");
+            equicord.refreshSettingsTab();
+        }, 30_000);
     } catch {
         if (active && generation === request) {
             verifyState = "not_found";
         }
     } finally {
-        if (generation === request) pending = false;
+        if (generation === request) {
+            pending = false;
+            equicord.refreshSettingsTab();
+        }
     }
 }
 
@@ -87,7 +93,10 @@ async function approveSession() {
             verifyState = "not_found";
         }
     } finally {
-        if (generation === request) pending = false;
+        if (generation === request) {
+            pending = false;
+            equicord.refreshSettingsTab();
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
 import { MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { hiddenLabels } from "@utils/hiddenLabels";
 import { historyFilter } from "@utils/historyFilter";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -185,6 +186,7 @@ const history = historyFilter(
     "__equicordKeywordHidden",
     message => handleMessageEvent(message) === false,
     () => !settings.store.ignoreBlockedMessages,
+    () => ({ label: hiddenLabels().blockedMessage, action: hiddenLabels().showMessage }),
 );
 
 definePlugin({
@@ -231,7 +233,7 @@ definePlugin({
         if (handleMessageEvent(message) !== false) return;
         return settings.store.ignoreBlockedMessages
             ? { type: "hide_message" }
-            : { type: "content_warning", onClick: true };
+            : { type: "content_warning", onClick: true, label: hiddenLabels().clickToReveal };
     },
 
     gatewayBefore: {

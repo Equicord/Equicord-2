@@ -23,7 +23,9 @@ export function containsBlockedKeywords(msg: Record<string, any>, options: Recor
             try {
                 const source = useRegex ? pattern : "\\b" + pattern.replace(/[.*+?^${()|[\]\\]/g, "\\$&") + "\\b";
                 blockedKeywords.push(new RegExp(source, flags));
-            } catch { }
+            } catch {
+                // An invalid user regex is skipped so the remaining patterns still apply.
+            }
         }
     }
     if (blockedKeywords.length === 0) return false;

@@ -1,15 +1,26 @@
-import { refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
+import { refreshMessageAccessories } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
-import { addMentionAccessory } from "@utils/mentionAccessory";
+import { addNativeMentionRules } from "@utils/mentionAccessory";
 import definePlugin, { OptionType } from "@utils/types";
+
+let stopMentions: (() => void) | undefined;
+
+function startMentions() {
+    stopMentions = addNativeMentionRules("RoleColorEverywhere", () => settings.store.chatMentions);
+    refreshMessageAccessories();
+}
 
 const settings = definePluginSettings({
     chatMentions: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "Show role colors in chat mentions (including in the message box)",
-        onChange: () => refreshMessageAccessories(),
+        onChange() {
+            if (!stopMentions) return;
+            stopMentions();
+            startMentions();
+        },
     },
     memberList: {
         type: OptionType.BOOLEAN,
@@ -58,12 +69,11 @@ definePlugin({
     settings,
 
     start() {
-        addMentionAccessory("RoleColorEverywhere");
-        refreshMessageAccessories();
+        startMentions();
     },
 
     stop() {
-        removeMessageAccessory("RoleColorEverywhere");
-        refreshMessageAccessories();
+        stopMentions?.();
+        stopMentions = undefined;
     },
 });

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,9 +40,29 @@ struct RenderCache {
 
 static CACHE: Mutex<Option<RenderCache>> = Mutex::new(None);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+/// Messages whose native header was built, so their header accessories are not drawn below the text too.
+static HEADERS: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+const MAX_HEADERS: usize = 4096;
+static TRACED: Mutex<Option<HashSet<(&'static str, u64)>>> = Mutex::new(None);
+
+/// Logs each stage a header accessory reaches once per message, to show where one stops.
+fn trace_header(stage: &'static str, message: u64) {
+    let mut traced = TRACED.lock().unwrap_or_else(|error| error.into_inner());
+    let traced = traced.get_or_insert_default();
+    if traced.len() >= MAX_HEADERS {
+        traced.clear();
+    }
+    if traced.insert((stage, message)) {
+        crate::log(&format!("header accessory: {stage} message {message}"));
+    }
+}
+
+pub(super) fn clear_cache() {
+    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+}
 
 pub(crate) fn registry_changed() {
-    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    clear_cache();
     super::message_decorations::request_redraw();
 }
 
@@ -174,7 +194,18 @@ pub(crate) fn content_warning(channel: u64, message: u64, native: &super::conten
         .max()
 }
 
-pub(crate) fn reveal([channel, message]: [u64; 2], app: *mut core::ffi::c_void) {
+/// The plugin's localized reveal text for the first content warning on the row.
+pub(crate) fn warning_label(channel: u64, message: u64) -> Option<String> {
+    let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let row = cache.as_ref()?.rows.get(&(ACCESSORY, channel, message))?;
+    row.nodes
+        .values()
+        .filter(|node| node["type"] == "content_warning")
+        .find_map(|node| node["label"].as_str().filter(|label| !label.is_empty()))
+        .map(str::to_owned)
+}
+
+pub(crate) fn reveal_row([channel, message]: [u64; 2]) {
     let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(row) = cache
         .as_mut()
@@ -182,8 +213,6 @@ pub(crate) fn reveal([channel, message]: [u64; 2], app: *mut core::ffi::c_void) 
     {
         row.revealed = true;
     }
-    drop(cache);
-    crate::components::gpui::Gpui::notify_current_view(app);
 }
 
 pub(crate) fn resolve(
@@ -205,11 +234,14 @@ pub(crate) fn resolve(
         };
         AccessoryChild { position, entry }
     });
-    if let Some(mut request) = request {
+    if let Some((account, mut request)) = request {
         if let Some(content) = rendered_content() {
             request["renderedContent"] = Value::String(content);
         }
-        crate::bridge::dispatch_event("equicord:render-message-accessories", request);
+        if account != crate::api::state::account_generation() {
+            return Vec::new();
+        }
+        crate::bridge::dispatch_account_event("equicord:render-message-accessories", request, account);
         #[cfg(all(
             not(test),
             any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
@@ -285,13 +317,16 @@ pub(crate) fn resolve_nodes_with(
         }
         Some(entry)
     });
-    if let Some(request) = request {
+    if let Some((account, request)) = request {
+        if account != crate::api::state::account_generation() {
+            return Vec::new();
+        }
         let event = if slot == POPOVER {
             "equicord:render-message-popover"
         } else {
             "equicord:render-message-decorations"
         };
-        crate::bridge::dispatch_event(event, request);
+        crate::bridge::dispatch_account_event(event, request, account);
         #[cfg(all(
             not(test),
             any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
@@ -310,10 +345,13 @@ fn render<T>(
     entries: Vec<ExtensionEntry>,
     props: &Value,
     mut resolve_child: impl FnMut(ExtensionEntry, Option<&Value>) -> T,
-) -> (Vec<T>, Option<Value>) {
+) -> (Vec<T>, Option<(u64, Value)>) {
     // The upstream error boundary occupies a splice position even when its
     // renderer is empty. Keep that position until all insertions are applied.
-    if channel == 0 || message == 0 || !entries.iter().any(is_factory) {
+    // Uncached history may supply its native text to factories. A local
+    // preview must never start a factory request or a history lookup.
+    if channel == 0 || message == 0 || !entries.iter().any(is_factory) || crate::api::gateway::private_preview(message)
+    {
         return (
             entries.into_iter().map(|entry| resolve_child(entry, None)).collect(),
             None,
@@ -321,7 +359,11 @@ fn render<T>(
     }
 
     let row_id = (slot, channel, message);
+    let account = crate::api::state::account_generation();
     let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if account != crate::api::state::account_generation() {
+        return (Vec::new(), None);
+    }
     let cache = guard.get_or_insert_default();
     if !cache.rows.contains_key(&row_id) {
         if cache.order.len() == MAX_ROWS
@@ -349,6 +391,9 @@ fn render<T>(
             .map(factory_id)
             .collect();
         row.pending = factories.iter().cloned().map(|id| (id, Pending::Dispatch)).collect();
+        if entries.iter().any(places_in_header) {
+            trace_header("requested", message);
+        }
         let mut request = json!({
             "channelId": channel.to_string(),
             "messageId": message.to_string(),
@@ -358,7 +403,7 @@ fn render<T>(
         if let (Some(request), Some(props)) = (request.as_object_mut(), props.as_object()) {
             request.extend(props.clone());
         }
-        request
+        (account, request)
     });
     let resolved = entries
         .into_iter()
@@ -428,4 +473,106 @@ pub(crate) fn is_factory(entry: &ExtensionEntry) -> bool {
 
 fn factory_id(entry: &ExtensionEntry) -> FactoryId {
     (entry.owner.clone(), entry.id.clone())
+}
+
+/// Accessories that ask for a place in the message header instead of below the text.
+pub(crate) fn places_in_header(entry: &ExtensionEntry) -> bool {
+    entry.slot == ACCESSORY && is_factory(entry) && entry.meta["position"].as_str() == Some("header")
+}
+
+pub(crate) fn mark_header(channel: u64, message: u64) {
+    trace_header("header built", message);
+    let mut headers = HEADERS.lock().unwrap_or_else(|error| error.into_inner());
+    let headers = headers.get_or_insert_default();
+    if headers.len() >= MAX_HEADERS {
+        headers.clear();
+    }
+    headers.insert((channel, message));
+}
+
+/// Whether this accessory is drawn in the header of the message, so the body leaves it out. A row without
+/// a header, such as a grouped one, keeps it below the text.
+pub(crate) fn drawn_in_header(entry: &ExtensionEntry, channel: u64, message: u64) -> bool {
+    places_in_header(entry)
+        && HEADERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|headers| headers.contains(&(channel, message)))
+}
+
+/// The rendered nodes of header accessories. The body requests them together with its own, so this only
+/// reads what the body has already asked for.
+pub(crate) fn header_nodes(channel: u64, message: u64, entries: Vec<ExtensionEntry>) -> Vec<ExtensionEntry> {
+    let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(row) = cache
+        .as_ref()
+        .and_then(|cache| cache.rows.get(&(ACCESSORY, channel, message)))
+    else {
+        return Vec::new();
+    };
+    let nodes: Vec<_> = entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            let node = row.nodes.get(&factory_id(&entry))?;
+            if matches!(node["type"].as_str(), Some("hide_message" | "content_warning")) {
+                return None;
+            }
+            entry.meta["node"] = node.clone();
+            Some(entry)
+        })
+        .collect();
+    drop(cache);
+    if !nodes.is_empty() {
+        trace_header("drawn", message);
+    }
+    nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accessory(position: Value) -> ExtensionEntry {
+        ExtensionEntry {
+            slot: ACCESSORY.to_owned(),
+            target: String::new(),
+            id: "icons".to_owned(),
+            owner: "Plugin".to_owned(),
+            meta: json!({ FACTORY: true, "position": position }),
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn header_nodes_read_what_the_body_rendered() {
+        let (channel, message) = (7_000_000_000_000_011, 7_000_000_000_000_012);
+        let entry = accessory(json!("header"));
+        assert!(header_nodes(channel, message, vec![entry.clone()]).is_empty());
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        let row = cache
+            .get_or_insert_default()
+            .rows
+            .entry((ACCESSORY, channel, message))
+            .or_default();
+        row.nodes.insert(factory_id(&entry), json!({ "type": "row" }));
+        drop(cache);
+        let drawn = header_nodes(channel, message, vec![entry]);
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].meta["node"]["type"], "row");
+    }
+
+    #[test]
+    fn header_accessories_leave_the_body_only_once_the_header_is_built() {
+        let header = accessory(json!("header"));
+        assert!(places_in_header(&header));
+        assert!(!places_in_header(&accessory(json!("afterMessage"))));
+        assert!(!places_in_header(&accessory(json!(2))));
+        let (channel, message) = (7_000_000_000_000_001, 7_000_000_000_000_002);
+        assert!(!drawn_in_header(&header, channel, message));
+        mark_header(channel, message);
+        assert!(drawn_in_header(&header, channel, message));
+        assert!(!drawn_in_header(&header, channel, message + 1));
+        assert!(!drawn_in_header(&accessory(json!("afterMessage")), channel, message));
+    }
 }

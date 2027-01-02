@@ -1,11 +1,4 @@
-//! Live native Message Context capture & `MessageHoverBar` patch hook.
-//!
-//! Hooks Phoenix's per-message action menu anchor (`"message-menu"` ∩ `"Message Actions"`)
-//! strictly to capture live Discord snowflakes (`guild_id`, `channel_id`, `message_id`) for
-//! context menus — it MUST NOT inject visible buttons here because Phoenix renders this
-//! zero-size anchor on the far left under every single message row (hovered or not).
-//! Visible `equicord.ui.messagePopover` buttons are rendered exclusively on the single
-//! hovered message row inside `crate::plugin_api::message_decorations`.
+//! Native message hover bar buttons and quick reaction controls.
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
@@ -16,7 +9,6 @@ use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{self, Op, Target};
 
-static POPOVER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static HOVER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static REACT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
@@ -49,8 +41,6 @@ extern "C-unwind" fn react_button(bar: usize, show: *const bool, context: *const
             .unwrap_or(bar);
     original(bar, show, context)
 }
-
-const ARGUMENTS: usize = 7;
 
 fn functions_referencing(image: &Image, needle: &[u8]) -> BTreeSet<usize> {
     image
@@ -198,44 +188,6 @@ pub fn locate_hover_bar_buttons(image: &Image, render: usize) -> Result<HoverBar
     })
 }
 
-/// Locate Phoenix's message hover `"..."` popover button builder via `"message-menu"` ∩ `"Message Actions"`.
-pub fn locate_message_popover_render(image: &Image) -> Result<usize, String> {
-    let menu = functions_referencing(image, b"message-menu");
-    let actions = functions_referencing(image, b"Message Actions");
-    let hits: Vec<usize> = menu.intersection(&actions).copied().collect();
-    match hits[..] {
-        [target] => Ok(target),
-        _ => Err(format!(
-            "message_popover renderer not unique ({} matches; menu={}, actions={})",
-            hits.len(),
-            menu.len(),
-            actions.len()
-        )),
-    }
-}
-
-fn entry(image: &Image) -> Result<usize, String> {
-    let target = locate_message_popover_render(image)?;
-    if !image.arm64 {
-        // Older builds read one argument less.
-        arguments::forwards(image, target, ARGUMENTS)
-            .or_else(|_| arguments::forwards(image, target, ARGUMENTS - 1))
-            .map_err(|refusal| refusal.describe("renderer"))?;
-    }
-    Ok(target)
-}
-
-extern "C" fn eq_message_popover_post(_out: *mut u8, ch_id: u64, msg_id: u64) {
-    // Passively capture live Discord snowflakes (channel_id@0x80, message_id@0x88) loaded
-    // before Phoenix moves `MessageActionContext` by value. When a specific row is actively
-    // hovered in `message_row`, preserve its exact hovered `message_id` instead of
-    // overwriting it with whichever row rendered last. Pass `guild_id = 0` so
-    // `record_hovered_message` resolves guild cleanly via `state::channel_guild_id(ch_id)`.
-    let hovered = crate::plugin_api::message_decorations::hovered_message_id();
-    let message_id = if hovered != 0 { hovered } else { msg_id };
-    crate::plugin_api::extensions::record_hovered_message(message_id, ch_id, 0);
-}
-
 extern "C" fn eq_hover_bar_pre(props: *mut u8) {
     if props.is_null() || (props as usize) < 0x10000 {
         return;
@@ -266,37 +218,11 @@ extern "C" fn eq_hover_bar_pre(props: *mut u8) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
-    fn eq_message_popover_entry();
     fn eq_hover_bar_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl {eq_message_popover_entry}",
-    ".p2align 2",
-    "{eq_message_popover_entry}:",
-    "    stp x29, x30, [sp, #-48]!",
-    "    mov x29, sp",
-    "    stp x19, x20, [sp, #16]",
-    "    str x21, [sp, #32]",
-    "    mov x19, x8",
-    "    mov x20, #0",
-    "    mov x21, #0",
-    "    cbz x0, 1f",
-    "    cmp x0, #0x10000",
-    "    b.lo 1f",
-    "    ldp x20, x21, [x0, #0x80]",
-    "1:",
-    crate::utils::arm64::load_trampoline!("{tramp}"),
-    "    blr x16",
-    "    mov x0, x19",
-    "    mov x1, x20",
-    "    mov x2, x21",
-    "    bl {post}",
-    "    ldr x21, [sp, #32]",
-    "    ldp x19, x20, [sp, #16]",
-    "    ldp x29, x30, [sp], #48",
-    "    ret",
     ".globl {eq_hover_bar_entry}",
     ".p2align 2",
     "{eq_hover_bar_entry}:",
@@ -312,11 +238,8 @@ core::arch::global_asm!(
     "    ldp x29, x30, [sp], #64",
     crate::utils::arm64::load_trampoline!("{hb_tramp}"),
     "    br x16",
-    tramp = sym POPOVER_TRAMP,
-    post = sym eq_message_popover_post,
     hb_pre = sym eq_hover_bar_pre,
     hb_tramp = sym HOVER_BAR_TRAMP,
-    eq_message_popover_entry = sym eq_message_popover_entry,
     eq_hover_bar_entry = sym eq_hover_bar_entry,
 );
 
@@ -395,85 +318,45 @@ core::arch::global_asm!(
     hb_tramp = sym HOVER_BAR_TRAMP,
 );
 
-#[cfg(target_arch = "x86_64")]
-type Render = extern "C-unwind" fn(*mut u8, *const u8, usize, usize, f32, usize, usize) -> *mut u8;
-
-#[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn detour(
-    out: *mut u8,
-    context: *const u8,
-    a: usize,
-    b: usize,
-    c: f32,
-    d: usize,
-    e: usize,
-) -> *mut u8 {
-    let (ch_id, msg_id) = if context.is_null() || (context as usize) < 0x10000 {
-        (0, 0)
-    } else {
-        // SAFETY: `context` is the `MessageActionContext` the builder reads, read before the builder moves it.
-        unsafe {
-            (
-                context.add(0x80).cast::<u64>().read_unaligned(),
-                context.add(0x88).cast::<u64>().read_unaligned(),
-            )
-        }
-    };
-    // SAFETY: set before the entry is patched.
-    let original: Render = unsafe { std::mem::transmute(POPOVER_TRAMP.load(Ordering::Acquire)) };
-    original(out, context, a, b, c, d, e);
-    eq_message_popover_post(out, ch_id, msg_id);
-    out
-}
-
 pub fn install(image: &Image) -> String {
     use crate::utils::hook::Hook;
-    let target = match entry(image) {
-        Ok(t) => t,
+    let hb = match locate_hover_bar_render(image) {
+        Ok(at) => at,
         Err(err) => return format!("message_popover: {err}"),
     };
-    #[cfg(target_arch = "aarch64")]
-    let detour = eq_message_popover_entry as *const () as usize;
-    #[cfg(target_arch = "x86_64")]
-    let detour = detour as *const () as usize;
-    // SAFETY: `target` is Phoenix's message hover menu button builder, which writes an `AnyElement` to its sret
-    // and takes no stack argument the detour does not forward. Both detours pass every argument through, the
-    // float in `v0` or `xmm0` included.
-    let hook = match unsafe { Hook::install(target, detour, &POPOVER_TRAMP) } {
-        Ok(h) => h,
-        Err(err) => return format!("message_popover: hook install failed at {target:#x}: {err}"),
-    };
-    std::mem::forget(hook);
-    let mut msg = format!(
-        "message_popover: hooked message hover toolbar at {:#x}",
-        target - image.base
-    );
-    if let Ok(hb) = locate_hover_bar_render(image) {
-        // SAFETY: `hb` is `MessageHoverBar::render`, and its entry keeps every argument register before it jumps on.
-        if let Ok(h) = unsafe { Hook::install(hb, eq_hover_bar_entry as *const () as usize, &HOVER_BAR_TRAMP) } {
-            std::mem::forget(h);
-            msg.push_str(&format!(" (+ MessageHoverBar at {:#x})", hb - image.base));
+    let mut msg = String::new();
+    // SAFETY: the render entry preserves all arguments before jumping to the trampoline.
+    match unsafe { Hook::install(hb, eq_hover_bar_entry as *const () as usize, &HOVER_BAR_TRAMP) } {
+        Ok(hook) => {
+            std::mem::forget(hook);
+            msg.push_str(&format!(
+                "message_popover: hooked MessageHoverBar at {:#x}",
+                hb - image.base
+            ));
         }
-        #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
-        match locate_hover_bar_buttons(image, hb) {
-            Ok(buttons) => {
-                MESSAGE_FIELD.store(buttons.message_field, Ordering::Relaxed);
-                // SAFETY: `buttons.react` takes three pointer arguments and returns the bar, checked by the locator,
-                // and the detour forwards all three.
-                match unsafe { Hook::install(buttons.react, react_button as *const () as usize, &REACT_TRAMP) } {
-                    Ok(h) => {
-                        std::mem::forget(h);
-                        IN_HOVER_BAR.store(true, Ordering::Release);
-                        msg.push_str(&format!(" (+ plugin buttons at {:#x})", buttons.react - image.base));
-                    }
-                    Err(err) => msg.push_str(&format!(
-                        " (+ plugin buttons: hook failed at {:#x}: {err})",
-                        buttons.react - image.base
-                    )),
+        Err(err) => msg.push_str(&format!(
+            "message_popover: MessageHoverBar hook failed at {hb:#x}: {err}"
+        )),
+    }
+    #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
+    match locate_hover_bar_buttons(image, hb) {
+        Ok(buttons) => {
+            MESSAGE_FIELD.store(buttons.message_field, Ordering::Relaxed);
+            // SAFETY: `buttons.react` takes three pointer arguments and returns the bar, checked by the locator,
+            // and the detour forwards all three.
+            match unsafe { Hook::install(buttons.react, react_button as *const () as usize, &REACT_TRAMP) } {
+                Ok(h) => {
+                    std::mem::forget(h);
+                    IN_HOVER_BAR.store(true, Ordering::Release);
+                    msg.push_str(&format!(" (+ plugin buttons at {:#x})", buttons.react - image.base));
                 }
+                Err(err) => msg.push_str(&format!(
+                    " (+ plugin buttons: hook failed at {:#x}: {err})",
+                    buttons.react - image.base
+                )),
             }
-            Err(err) => msg.push_str(&format!(" (+ plugin buttons: {err})")),
         }
+        Err(err) => msg.push_str(&format!(" (+ plugin buttons: {err})")),
     }
     msg
 }
@@ -490,8 +373,15 @@ mod tests {
                 continue;
             };
             let mut pins = Pins::open(&image, "message_popover");
-            pins.pin("renderer", super::entry(&image).ok().map(|at| Address(at - image.base)));
+            let menu = super::functions_referencing(&image, b"message-menu");
+            let actions = super::functions_referencing(&image, b"Message Actions");
+            let mut anchors = menu.intersection(&actions).copied();
+            let renderer = anchors.next().filter(|_| anchors.next().is_none());
+            pins.pin("renderer", renderer.map(|at| Address(at - image.base)));
             let hover_bar = super::locate_hover_bar_render(&image).ok();
+            if let Some(at) = renderer {
+                assert_ne!(hover_bar, Some(at), "the per-row menu anchor is not a hover bar");
+            }
             pins.pin("hover_bar", hover_bar.map(|at| Address(at - image.base)));
             let buttons = hover_bar.map(|render| {
                 super::locate_hover_bar_buttons(&image, render).unwrap_or_else(|err| panic!("{variable}: {err}"))

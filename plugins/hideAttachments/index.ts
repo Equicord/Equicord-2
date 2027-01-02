@@ -2,6 +2,7 @@ import * as DataStore from "@api/DataStore";
 import { addMessageAccessoryButton } from "@api/MessageAccessories";
 import { updateMessage } from "@api/MessageUpdater";
 import { ChannelStore, MessageStore } from "@api/Stores";
+import { hiddenLabels } from "@utils/hiddenLabels";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 import { getContextMessage, getRestMessage } from "../viewRaw/messageContext";
@@ -61,6 +62,11 @@ function stripMediaFrom(message: Record<string, any>): Record<string, unknown> {
     return out;
 }
 
+function mediaLabels() {
+    const { mediaHidden, mediaHiddenBody } = hiddenLabels();
+    return { __equicordHideMediaLabels: { title: mediaHidden, body: mediaHiddenBody } };
+}
+
 function persist(): Promise<void> {
     const ids = [...hiddenIds];
     save = save.catch(() => {}).then(() => DataStore.set(STORE_KEY, ids));
@@ -74,13 +80,14 @@ function rememberMedia(channelId: string, messageId: string, patch: Record<strin
 
 function attachHiddenAccessory(channelId: string, messageId: string) {
     if (!active || accessoryRemovers.has(messageId)) return;
+    const labels = hiddenLabels();
     accessoryRemovers.set(
         messageId,
         addMessageAccessoryButton(`hide-media-${messageId}`, {
             icon: "icons/EyeSlash.svg",
-            label: "Media Hidden",
-            text: "Media Hidden",
-            tooltip: "Click to show hidden media",
+            label: labels.mediaHidden,
+            text: labels.mediaHidden,
+            tooltip: labels.showMedia,
             color: "muted",
             onClick() {
                 if (!active) return;
@@ -124,7 +131,7 @@ async function toggleMedia(channelId: string, messageId: string): Promise<void> 
         hiddenIds.add(messageId);
         updateMessage(channelId, messageId, {
             ...stripMediaFrom(message),
-            __equicordHideMedia: true,
+            __equicordHideMedia: true, ...mediaLabels(),
         });
         attachHiddenAccessory(channelId, messageId);
         await persist();
@@ -151,9 +158,9 @@ function applyHiddenInChannel(channelId: string, seen?: Set<string>) {
         seen?.add(mid);
         if (hasAnyMedia(msg)) {
             rememberMedia(channelId, mid, msg);
-            updateMessage(channelId, mid, { ...stripMediaFrom(msg), __equicordHideMedia: true });
+            updateMessage(channelId, mid, { ...stripMediaFrom(msg), __equicordHideMedia: true, ...mediaLabels() });
         } else if (!msg.__equicordHideMedia) {
-            updateMessage(channelId, mid, { __equicordHideMedia: true });
+            updateMessage(channelId, mid, { __equicordHideMedia: true, ...mediaLabels() });
         }
         attachHiddenAccessory(channelId, mid);
     }
@@ -167,7 +174,7 @@ function applyHiddenToCachedMessages() {
     }
     for (const mid of hiddenIds) {
         if (!seen.has(mid)) {
-            updateMessage("0", mid, { __equicordHideMedia: true });
+            updateMessage("0", mid, { __equicordHideMedia: true, ...mediaLabels() });
         }
     }
 }

@@ -533,13 +533,25 @@ extern "C-unwind" fn compact(style: usize, body: usize, name: usize, nodes: *mut
     }
 }
 
+/// Header decorations and header accessories both need the header to be built.
+fn wants_header() -> bool {
+    builds_header(
+        extensions::has_visible_slot(RowKind::Decoration.slot()),
+        extensions::has_visible_slot(RowKind::Accessory.slot()),
+    )
+}
+
+fn builds_header(decorations: bool, accessories: bool) -> bool {
+    decorations || accessories
+}
+
 unsafe fn decorate_row(nodes: *mut usize, compact: bool) {
     let (channel, message) = RENDERING_ROW.take();
     if channel != 0
         && message != 0
         && let Some(target) = TARGET.get()
         && gpui::is_ready()
-        && extensions::has_visible_slot(RowKind::Decoration.slot())
+        && wants_header()
     {
         // SAFETY: the first node of the array is the one after the name.
         unsafe { place(target, nodes, channel, message, compact) };
@@ -604,7 +616,7 @@ extern "C-unwind" fn assemble(header: usize, parts: *mut u8) -> usize {
     let _previous = PreviousTimeout(TIMEOUT.take());
     if let Some(target) = TARGET.get()
         && gpui::is_ready()
-        && extensions::has_visible_slot(RowKind::Decoration.slot())
+        && wants_header()
     {
         // SAFETY: the locator decoded these parts offsets from this build's builder and assembler.
         TIMEOUT.set(unsafe { decorate(target, parts) });
@@ -730,6 +742,13 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_accessories_alone_build_the_header() {
+        assert!(builds_header(false, true));
+        assert!(builds_header(true, false));
+        assert!(!builds_header(false, false));
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::sync::atomic::AtomicUsize;

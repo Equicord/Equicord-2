@@ -6,13 +6,14 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::LocalKey;
 
 use serde_json::{Value, json};
 
 use crate::api::gateway::{self, Verdict};
 use crate::api::rest;
+use crate::api::state::account_generation;
 use crate::log;
 #[cfg(target_arch = "aarch64")]
 use crate::utils::arm64;
@@ -39,7 +40,7 @@ static LOCAL_DELETE: AtomicUsize = AtomicUsize::new(0);
 static BODY: AtomicUsize = AtomicUsize::new(0);
 static STATIC_BYTES: OnceLock<rest::StaticBytesVtable> = OnceLock::new();
 static LAYOUT: OnceLock<&'static rest::Layout> = OnceLock::new();
-static CANCELLED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+const MOST_SENDS: usize = 256;
 
 enum SendState {
     Pending,
@@ -48,11 +49,36 @@ enum SendState {
         content: Option<String>,
         flags: Option<u64>,
     },
+    AddFlags(u64),
     Cancelled,
 }
 
-static NATIVE_SENDS: Mutex<Vec<(u64, u64, SendState)>> = Mutex::new(Vec::new());
-static FLAGGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+struct Sends {
+    account: u64,
+    recent: Vec<(u64, u64, SendState)>,
+}
+
+// A reset can race a callback that is outside this lock. The same channel
+// and nonce in a new session must never recover the previous reply or flags.
+fn sends() -> MutexGuard<'static, Sends> {
+    static SENDS: Mutex<Sends> = Mutex::new(Sends {
+        account: 0,
+        recent: Vec::new(),
+    });
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let account = account_generation();
+    if sends.account != account {
+        sends.recent.clear();
+        sends.account = account;
+    }
+    sends
+}
+
+pub(crate) fn clear_account() {
+    // Retire cached text at logout even if there is no subsequent send.
+    drop(sends());
+}
+
 const MOST_ROUTES: usize = 4096;
 const MOST_ROUTE_BYTES: usize = 1 << 20;
 const CHANNEL_WINDOW: usize = 0x140;
@@ -102,23 +128,19 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         };
         (channel, std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let mut data =
-        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
-    if defer_send(channel, nonce, content) {
+    let account = account_generation();
+    if defer_send(account, channel, nonce, content) {
         return original(out, text, len, nonce);
     }
+    let mut data =
+        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
     unsafe { send_fields(future, channel, &mut data) };
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {
             let message: Value = serde_json::from_str(&json).unwrap_or_default();
-            // The poll sets the CreateMessage flags after this returns, so they are added to the POST body instead.
-            let flags = message["flags"].as_u64().unwrap_or(0);
-            if let (true, Ok(mut flagged)) = (flags != 0, FLAGGED.lock()) {
-                if flagged.len() == 64 {
-                    flagged.remove(0);
-                }
-                flagged.push((nonce, flags));
+            if let Some(flags) = message["flags"].as_u64().filter(|&flags| flags != 0) {
+                remember_create(account, channel, nonce, SendState::AddFlags(flags));
             }
             match message["content"].as_str() {
                 Some(content) => original(out, content.as_ptr(), content.len(), nonce),
@@ -127,12 +149,7 @@ extern "C-unwind" fn create(out: usize, text: *const u8, len: usize, nonce: u64)
         }
         Ok(Some(Verdict::Drop)) => {
             // The echo is built after this call, so the outbox fails the send instead.
-            if let Ok(mut cancelled) = CANCELLED.lock() {
-                if cancelled.len() == 64 {
-                    cancelled.remove(0);
-                }
-                cancelled.push((channel, nonce));
-            }
+            remember_create(account, channel, nonce, SendState::Cancelled);
             log("messages: a plugin cancelled a send");
             original(out, text, len, nonce)
         }
@@ -182,22 +199,19 @@ extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonc
         };
         (channel, std::str::from_utf8(bytes).unwrap_or_default())
     };
-    let mut data =
-        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
-    if defer_send(channel, nonce, content) {
+    let account = account_generation();
+    if defer_send(account, channel, nonce, content) {
         return call(text, len);
     }
+    let mut data =
+        json!({ "channelId": channel.to_string(), "content": content, "nonce": nonce.to_string(), "flags": 0 });
     unsafe { send_fields(future, channel, &mut data) };
     let verdict = catch_unwind(AssertUnwindSafe(|| gateway::local("equicord:send", data.to_string())));
     match verdict {
         Ok(Some(Verdict::Replace(json))) => {
             let message: Value = serde_json::from_str(&json).unwrap_or_default();
-            let flags = message["flags"].as_u64().unwrap_or(0);
-            if let (true, Ok(mut flagged)) = (flags != 0, FLAGGED.lock()) {
-                if flagged.len() == 64 {
-                    flagged.remove(0);
-                }
-                flagged.push((nonce, flags));
+            if let Some(flags) = message["flags"].as_u64().filter(|&flags| flags != 0) {
+                remember_create(account, channel, nonce, SendState::AddFlags(flags));
             }
             match message["content"].as_str() {
                 Some(content) => call(content.as_ptr(), content.len()),
@@ -205,12 +219,7 @@ extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonc
             }
         }
         Ok(Some(Verdict::Drop)) => {
-            if let Ok(mut cancelled) = CANCELLED.lock() {
-                if cancelled.len() == 64 {
-                    cancelled.remove(0);
-                }
-                cancelled.push((channel, nonce));
-            }
+            remember_create(account, channel, nonce, SendState::Cancelled);
             log("messages: a plugin cancelled a send");
             call(text, len)
         }
@@ -218,7 +227,66 @@ extern "C-unwind" fn eq_messages_create_detour(text: *const u8, len: usize, nonc
     }
 }
 
-fn defer_send(channel: u64, nonce: u64, content: &str) -> bool {
+fn remember_send(recent: &mut Vec<(u64, u64, SendState)>, channel: u64, nonce: u64, state: SendState) {
+    if recent.len() >= MOST_SENDS {
+        // Keep the newest half regardless of state so old cancellations
+        // cannot crowd a burst of new sends out of the cache. Routine
+        // completions should expire before decisions still in progress.
+        let oldest = recent
+            .iter()
+            .take(MOST_SENDS / 2)
+            .enumerate()
+            .min_by_key(|(_, (_, _, state))| match state {
+                SendState::Done {
+                    content: None,
+                    flags: None,
+                } => 0,
+                SendState::Pending | SendState::Done { .. } | SendState::AddFlags(_) => 1,
+                SendState::Cancelled => 2,
+                SendState::Running => 3,
+            })
+            .map_or(0, |(index, _)| index);
+        recent.remove(oldest);
+    }
+    recent.push((channel, nonce, state));
+}
+
+fn remember_create(account: u64, channel: u64, nonce: u64, decision: SendState) {
+    let mut sends = sends();
+    if sends.account != account {
+        return;
+    }
+    if let Some((_, _, state)) = sends.recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce)) {
+        if !state.blocks_retry() || matches!(decision, SendState::Cancelled) {
+            *state = decision;
+        }
+    } else {
+        remember_send(&mut sends.recent, channel, nonce, decision);
+    }
+}
+
+fn blocked(target: (u64, u64)) -> bool {
+    sends()
+        .recent
+        .iter()
+        .any(|&(c, n, ref state)| (c, n) == target && state.blocks_retry())
+}
+
+fn needs_post(channel: u64) -> bool {
+    sends().recent.iter().any(|(c, _, state)| {
+        *c == channel
+            && !matches!(
+                state,
+                SendState::Pending
+                    | SendState::Done {
+                        content: None,
+                        flags: None
+                    }
+            )
+    })
+}
+
+fn defer_send(account: u64, channel: u64, nonce: u64, content: &str) -> bool {
     if LAYOUT.get().is_none() || !gateway::has_before("equicord:send") {
         return false;
     }
@@ -227,14 +295,9 @@ fn defer_send(channel: u64, nonce: u64, content: &str) -> bool {
         .strip_prefix('/')
         .and_then(|text| text.split_whitespace().next())
         .is_some_and(crate::plugin_api::commands::has_command);
-    let Ok(mut recent) = NATIVE_SENDS.lock() else {
-        return false;
-    };
-    if recent.iter().any(|&(c, n, _)| (c, n) == (channel, nonce)) {
+    let mut sends = sends();
+    if sends.account != account || sends.recent.iter().any(|&(c, n, _)| (c, n) == (channel, nonce)) {
         return true;
-    }
-    if recent.len() == 256 {
-        recent.remove(0);
     }
     let state = if command {
         SendState::Done {
@@ -244,12 +307,23 @@ fn defer_send(channel: u64, nonce: u64, content: &str) -> bool {
     } else {
         SendState::Pending
     };
-    recent.push((channel, nonce, state));
+    remember_send(&mut sends.recent, channel, nonce, state);
     !command
 }
 
 impl SendState {
+    fn blocks_retry(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Running)
+    }
+
     fn apply(&self, payload: &mut Value) -> ControlFlow<(), bool> {
+        if let Self::AddFlags(bits) = self {
+            // The poll sets native flags after create returns. Add the
+            // plugin bits to every POST, preserving native voice flags.
+            let flags = payload["flags"].as_u64().unwrap_or_default();
+            payload["flags"] = (flags | bits).into();
+            return ControlFlow::Continue(true);
+        }
         let Self::Done { content, flags } = self else {
             return ControlFlow::Break(());
         };
@@ -267,27 +341,47 @@ fn before_post(
     channel: u64,
     nonce: Option<u64>,
     payload: &mut Value,
+    has_send_hook: bool,
     dispatch: impl FnOnce(Value) -> Option<Verdict>,
 ) -> ControlFlow<(), bool> {
+    // A plugin-staged Ogg voice message gets its flag, duration and waveform first,
+    // so send listeners see the same upload Discord will.
+    let voice = crate::plugin_api::composer::ledger::apply_voice(channel, nonce, payload);
+    let result = before_post_inner(channel, nonce, payload, has_send_hook, dispatch);
+    match result {
+        ControlFlow::Continue(changed) => ControlFlow::Continue(changed || voice),
+        brk => brk,
+    }
+}
+
+fn before_post_inner(
+    channel: u64,
+    nonce: Option<u64>,
+    payload: &mut Value,
+    has_send_hook: bool,
+    dispatch: impl FnOnce(Value) -> Option<Verdict>,
+) -> ControlFlow<(), bool> {
+    let account = account_generation();
     let has_files = payload["attachments"].as_array().is_some_and(|files| !files.is_empty());
     if let Some(nonce) = nonce {
-        let Ok(mut recent) = NATIVE_SENDS.lock() else {
-            return ControlFlow::Continue(false);
-        };
-        if let Some((_, _, state)) = recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce)) {
+        let mut sends = sends();
+        if sends.account != account {
+            return ControlFlow::Break(());
+        }
+        if let Some((_, _, state)) = sends.recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce)) {
             if !matches!(state, SendState::Pending) {
                 return state.apply(payload);
             }
-            *state = SendState::Running;
-        } else if has_files {
-            if recent.len() == 256 {
-                recent.remove(0);
+            if !has_send_hook {
+                return ControlFlow::Continue(false);
             }
-            recent.push((channel, nonce, SendState::Running));
+            *state = SendState::Running;
+        } else if has_send_hook && has_files {
+            remember_send(&mut sends.recent, channel, nonce, SendState::Running);
         } else {
             return ControlFlow::Continue(false);
         }
-    } else if !has_files {
+    } else if !has_send_hook || !has_files {
         return ControlFlow::Continue(false);
     }
     let content = payload["content"].as_str().unwrap_or_default();
@@ -317,14 +411,24 @@ fn before_post(
             flags: None,
         },
     };
-    let result = decision.apply(payload);
-    if let Some(nonce) = nonce
-        && let Ok(mut recent) = NATIVE_SENDS.lock()
-        && let Some((_, _, state)) = recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce))
-    {
-        *state = decision;
+    if account_generation() != account {
+        return ControlFlow::Break(());
     }
-    result
+    let Some(nonce) = nonce else {
+        return decision.apply(payload);
+    };
+    let mut sends = sends();
+    if sends.account != account {
+        return ControlFlow::Break(());
+    }
+    let Some((_, _, state)) = sends.recent.iter_mut().find(|(c, n, _)| (*c, *n) == (channel, nonce)) else {
+        return decision.apply(payload);
+    };
+    if !matches!(state, SendState::Running) {
+        return ControlFlow::Break(());
+    }
+    *state = decision;
+    state.apply(payload)
 }
 
 unsafe fn send_fields(future: usize, channel: u64, data: &mut Value) {
@@ -390,8 +494,8 @@ fn cancelled_post() -> bool {
         let read = |at: &AtomicUsize| ((future + at.load(Ordering::Relaxed)) as *const u64).read_unaligned();
         (read(&POST_CHANNEL), read(&POST_NONCE))
     };
-    if CANCELLED.lock().is_ok_and(|cancelled| cancelled.contains(&target)) {
-        log("messages: blocked a cancelled send");
+    if blocked(target) {
+        log("messages: blocked a cancelled or duplicate send");
         return true;
     }
     false
@@ -565,15 +669,8 @@ extern "C" fn edit(
         let custom_body = typed(layout.content_type) || layout.parts_content_type.is_some_and(typed);
 
         let has_send_hook = sending && gateway::has_before("equicord:send");
-        if !has_rest_hook {
-            if body.is_null() || (!sending && method_code != PATCH) || custom_body {
-                return false;
-            }
-            let has_flagged = FLAGGED.lock().is_ok_and(|flagged| !flagged.is_empty());
-            let has_cancelled = CANCELLED.lock().is_ok_and(|cancelled| !cancelled.is_empty());
-            if sending && !has_send_hook && !has_flagged && !has_cancelled {
-                return false;
-            }
+        if !has_rest_hook && (body.is_null() || (!sending && method_code != PATCH) || custom_body) {
+            return false;
         }
 
         let route = std::str::from_utf8(std::slice::from_raw_parts(route, len)).unwrap_or_default();
@@ -591,6 +688,14 @@ extern "C" fn edit(
                 .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
         });
         if !has_rest_hook && valid_message_route.is_none() {
+            return false;
+        }
+        // Avoid constructing a JSON body for ordinary sends. A retained
+        // cancellation or rewrite only concerns that exact channel.
+        if !has_rest_hook && !has_send_hook
+            && let Some((channel, None)) = valid_message_route
+            && !channel.parse().is_ok_and(needs_post)
+        {
             return false;
         }
 
@@ -623,33 +728,14 @@ extern "C" fn edit(
             let nonce = payload["nonce"]
                 .as_u64()
                 .or_else(|| payload["nonce"].as_str()?.parse().ok());
-            let ch_u64 = ch_str.parse::<u64>().ok();
-            if has_send_hook && let Some(channel) = ch_u64 {
-                match before_post(channel, nonce, payload, |data| gateway::local("equicord:send", data.to_string())) {
+            if let Ok(channel) = ch_str.parse::<u64>() {
+                match before_post(channel, nonce, payload, has_send_hook, |data| gateway::local("equicord:send", data.to_string())) {
                     ControlFlow::Break(()) => {
                         out.write([&REFUSED as *const FutureVtable as usize; 2]);
                         return true;
                     }
                     ControlFlow::Continue(changed) => dirty |= changed,
                 }
-            }
-            let is_cancelled = CANCELLED.lock().is_ok_and(|cancelled| {
-                cancelled
-                    .iter()
-                    .any(|&(c, n)| Some(n) == nonce && (ch_u64.is_none() || Some(c) == ch_u64))
-            });
-            if is_cancelled {
-                log("messages: refused cancelled send at HTTP layer");
-                out.write([&REFUSED as *const FutureVtable as usize; 2]);
-                return true;
-            }
-            let flags = FLAGGED.lock().ok().and_then(|mut flagged| {
-                let at = flagged.iter().position(|&(other, _)| Some(other) == nonce)?;
-                Some(flagged.remove(at).1)
-            });
-            if let Some(flags) = flags {
-                payload["flags"] = (payload["flags"].as_u64().unwrap_or(0) | flags).into();
-                dirty = true;
             }
         }
 
@@ -1277,6 +1363,37 @@ pub fn install(image: &Image) -> String {
     }
 }
 
+// Exercise both decisions with the bridge's real listeners, without
+// constructing a client, touching the outbox or issuing any request.
+#[cfg(test)]
+pub(crate) fn intercept_test_upload(
+    channel: u64,
+    nonce: u64,
+    payload: &Value,
+    dispatch: impl FnOnce(Value) -> Option<Verdict>,
+) -> Value {
+    let mut first = payload.clone();
+    assert!(before_post(channel, Some(nonce), &mut first, true, dispatch).is_continue());
+    let mut retry = payload.clone();
+    assert!(
+        before_post(channel, Some(nonce), &mut retry, true, |_| panic!(
+            "repeated upload listener"
+        ))
+        .is_continue()
+    );
+    let mut unloaded = payload.clone();
+    assert!(
+        before_post(channel, Some(nonce), &mut unloaded, false, |_| panic!(
+            "listener unloaded"
+        ))
+        .is_continue()
+    );
+    assert_eq!(first, unloaded);
+    sends().recent.retain(|&(c, n, _)| (c, n) != (channel, nonce));
+    assert_eq!(first, retry);
+    first
+}
+
 #[cfg(test)]
 mod tests {
     use iced_x86::{Code, Decoder, DecoderOptions, Register};
@@ -1285,18 +1402,45 @@ mod tests {
     use crate::utils::pins::{Index, Offset, Pins};
 
     #[test]
-    fn upload_events_follow_the_message_nonce_and_actual_attachments() {
-        use super::{NATIVE_SENDS, SendState, Verdict, before_post};
+    fn staged_voice_messages_reach_send_listeners_and_the_request_with_their_metadata() {
+        use super::intercept_test_upload;
+        use crate::plugin_api::composer::ledger::{self, VOICE_MESSAGE, Voice};
         use serde_json::json;
+
+        let _lock = ledger::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ledger::clear_account();
+        let (channel, nonce) = (100_000_000_000_000_777, 200_000_000_000_000_777);
+        let account = crate::plugin_api::composer::current_account();
+        let voice = Voice::parse(r#"{"durationSeconds":2.5,"waveform":"AAEC"}"#, "voice-message.ogg").unwrap();
+        ledger::record("Recorder", account, channel, "voice-message.ogg", Some(voice));
+        let body = json!({"content":"","flags":0,"attachments":[{"id":"0","filename":"voice-message.ogg"}]});
+        let sent = intercept_test_upload(channel, nonce, &body, |data| {
+            assert_eq!(data["flags"], VOICE_MESSAGE);
+            assert_eq!(data["uploads"][0]["duration_secs"], 2.5);
+            assert_eq!(data["uploads"][0]["waveform"], "AAEC");
+            None
+        });
+        assert_eq!(sent["flags"], VOICE_MESSAGE);
+        assert_eq!(sent["attachments"][0]["waveform"], "AAEC");
+        ledger::clear_account();
+    }
+
+    #[test]
+    fn upload_events_follow_the_message_nonce_and_actual_attachments() {
+        use super::{SendState, Verdict, before_post, sends};
+        use serde_json::json;
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let channel = 88888777666555444;
         let files = json!([{"id":"0","filename":"one.png"},{"id":"1","filename":"two.png"}]);
-        NATIVE_SENDS.lock().unwrap().push((channel, 28, SendState::Pending));
+        sends().recent.push((channel, 28, SendState::Pending));
         let mut plain = json!({"content":"hello"});
-        assert!(before_post(channel + 1, Some(28), &mut plain, |_| panic!()).is_continue());
+        assert!(before_post(channel + 1, Some(28), &mut plain, true, |_| panic!()).is_continue());
         let original = json!({"attachments":files,"content":"hello","flags":4,"invalidEmojis":[{"id":"1"}]});
         let mut message = original.clone();
         assert!(
-            before_post(channel, Some(28), &mut message, |mut data| {
+            before_post(channel, Some(28), &mut message, true, |mut data| {
                 assert_eq!(data["uploads"], files);
                 assert_eq!(data["invalidEmojis"], json!([{"id":"1"}]));
                 data["content"] = json!("changed");
@@ -1307,27 +1451,186 @@ mod tests {
         );
         assert_eq!(message["content"], "changed");
         assert_eq!(message["flags"], 4100);
-        let mut retry = original;
-        assert!(before_post(channel, Some(28), &mut retry, |_| panic!()).is_continue());
+        let mut retry = original.clone();
+        assert!(before_post(channel, Some(28), &mut retry, true, |_| panic!()).is_continue());
         assert_eq!(retry, message);
-        assert!(before_post(channel, Some(29), &mut message, |_| Some(Verdict::Drop)).is_break());
-        assert!(before_post(channel, Some(29), &mut message, |_| panic!()).is_break());
+        assert!(super::needs_post(channel));
+        let mut unloaded = original;
+        assert!(before_post(channel, Some(28), &mut unloaded, false, |_| panic!()).is_continue());
+        assert_eq!(unloaded, message);
+        assert!(before_post(channel, Some(29), &mut message, true, |_| Some(Verdict::Drop)).is_break());
+        assert!(before_post(channel, Some(29), &mut message, true, |_| panic!()).is_break());
         assert!(
-            before_post(channel, None, &mut message, |data| {
+            before_post(channel, None, &mut message, true, |data| {
                 assert_eq!(data["uploads"], files);
                 Some(Verdict::Drop)
             })
             .is_break()
         );
-        NATIVE_SENDS.lock().unwrap().push((channel, 30, SendState::Pending));
+        sends().recent.push((channel, 30, SendState::Pending));
         assert!(
-            before_post(channel, Some(30), &mut plain, |data| {
+            before_post(channel, Some(30), &mut plain, true, |data| {
                 assert_eq!(data["content"], "hello");
                 Some(Verdict::Drop)
             })
             .is_break()
         );
-        NATIVE_SENDS.lock().unwrap().retain(|&(c, _, _)| c != channel);
+        sends().recent.retain(|&(c, _, _)| c != channel);
+    }
+
+    #[test]
+    fn cancelled_retries_stay_blocked_after_the_last_send_listener_unloads() {
+        use super::{SendState, Verdict, account_generation, before_post, blocked, remember_create, sends};
+        use serde_json::json;
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let channel = 100_000_000_000_000_007;
+        let nonce = 123_456_789_123_456_789;
+        let mut payload = json!({"content": "cancel"});
+        sends().recent.push((channel, nonce, SendState::Pending));
+        assert!(before_post(channel, Some(nonce), &mut payload, true, |_| Some(Verdict::Drop)).is_break());
+        assert!(blocked((channel, nonce)));
+        let mut retry = |c, n| before_post(c, Some(n), &mut payload, false, |_| panic!("listener unloaded"));
+        assert!(retry(channel, nonce).is_break());
+        assert!(retry(channel + 1, nonce).is_continue());
+        assert!(retry(channel, nonce + 1).is_continue());
+        remember_create(account_generation(), channel, nonce + 1, SendState::Cancelled);
+        assert!(retry(channel, nonce + 1).is_break());
+        sends().recent.retain(|&(c, _, _)| c != channel);
+    }
+
+    #[test]
+    fn running_uploads_block_only_matching_retries_when_the_listener_unloads() {
+        use super::{SendState, Verdict, before_post, sends};
+        use serde_json::json;
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let channel = 100_000_000_000_000_009;
+        let nonce = 123_456_789_123_456_789;
+        let mut payload = json!({"attachments":[{"id":"0","filename":"photo.png"}]});
+        let retry =
+            |channel, nonce| before_post(channel, nonce, &mut json!({}), false, |_| panic!("listener unloaded"));
+        sends().recent.push((channel, nonce, SendState::Pending));
+        assert!(retry(channel, Some(nonce)).is_continue());
+        let first = before_post(channel, Some(nonce), &mut payload, true, |_| {
+            assert!(retry(channel, Some(nonce)).is_break());
+            assert!(retry(channel + 1, Some(nonce)).is_continue());
+            assert!(retry(channel, Some(nonce + 1)).is_continue());
+            assert!(retry(channel, None).is_continue());
+            Some(Verdict::Pass)
+        });
+        assert!(first.is_continue());
+        assert!(retry(channel, Some(nonce)).is_continue());
+        sends().recent.retain(|&(c, _, _)| c != channel);
+    }
+
+    #[test]
+    fn silent_create_flags_follow_only_the_exact_channel_and_nonce_on_each_retry() {
+        use super::{SendState, account_generation, before_post, needs_post, remember_create, sends};
+        use serde_json::json;
+
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let channel = 100_000_000_000_000_202;
+        let nonce = 123_456_789_123_456_789;
+        let account = account_generation();
+        let original = json!({"flags":8192, "message_reference":{"message_id":"7"}});
+        let replay = |c, n, enabled| {
+            let mut body = original.clone();
+            let result = before_post(c, Some(n), &mut body, enabled, |_| panic!("unexpected callback"));
+            assert!(result.is_continue());
+            body
+        };
+        remember_create(account, channel, nonce, SendState::AddFlags(4096));
+        assert!(needs_post(channel));
+        assert!(!needs_post(channel + 1));
+        assert_eq!(replay(channel + 1, nonce, false), original);
+        assert_eq!(replay(channel, nonce + 1, false), original);
+        for enabled in [true, false, true] {
+            let body = replay(channel, nonce, enabled);
+            assert_eq!(body["flags"], 8192 | 4096);
+            assert_eq!(body["message_reference"], original["message_reference"]);
+        }
+        remember_create(account, channel, nonce, SendState::Cancelled);
+        remember_create(account, channel, nonce, SendState::AddFlags(4096));
+        assert!(before_post(channel, Some(nonce), &mut json!({}), false, |_| panic!()).is_break());
+        sends().recent.retain(|&(c, _, _)| c != channel);
+    }
+
+    #[test]
+    fn retired_send_callbacks_cannot_replay_text_or_flags_in_the_next_account() {
+        use super::{SendState, Verdict, account_generation, before_post, needs_post, remember_create};
+        use crate::api::state;
+        use serde_json::json;
+
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state::reset();
+        let account = account_generation();
+        let channel = 100_000_000_000_000_203;
+        let nonce = 123_456_789_123_456_789;
+        let mut body = json!({"attachments":[{"id":"0"}],"content":"original","flags":4});
+        remember_create(account, channel, nonce + 1, SendState::AddFlags(4096));
+        let result = before_post(channel, Some(nonce), &mut body, true, |_| {
+            state::reset();
+            assert!(!needs_post(channel));
+            remember_create(account_generation(), channel, nonce, SendState::AddFlags(16));
+            Some(Verdict::Replace(
+                json!({"content":"old account","flags":4096}).to_string(),
+            ))
+        });
+        assert!(result.is_break());
+        assert_eq!(body["content"], "original");
+        assert_eq!(body["flags"], 4);
+        remember_create(account, channel, nonce, SendState::Cancelled);
+        assert!(before_post(channel, Some(nonce), &mut body, false, |_| panic!()).is_continue());
+        assert_eq!(body["flags"], 20);
+        assert_eq!(body["content"], "original");
+        state::reset();
+        assert!(!needs_post(channel));
+    }
+
+    #[test]
+    fn routine_sends_do_not_evict_cancellations_or_in_flight_decisions() {
+        use super::{MOST_SENDS, SendState, remember_send};
+
+        let mut recent = Vec::new();
+        remember_send(&mut recent, 1, 1, SendState::Cancelled);
+        remember_send(&mut recent, 1, 2, SendState::Running);
+        for nonce in 3..(MOST_SENDS * 3) as u64 {
+            remember_send(
+                &mut recent,
+                1,
+                nonce,
+                SendState::Done {
+                    content: None,
+                    flags: None,
+                },
+            );
+        }
+        assert_eq!(recent.len(), MOST_SENDS);
+        assert!(matches!(recent[0], (1, 1, SendState::Cancelled)));
+        assert!(matches!(recent[1], (1, 2, SendState::Running)));
+
+        // Even a full cache of cancelled sends cannot consume the space
+        // reserved for unrelated new submissions.
+        recent.clear();
+        for nonce in 0..MOST_SENDS as u64 {
+            remember_send(&mut recent, 1, nonce, SendState::Cancelled);
+        }
+        for nonce in 0..(MOST_SENDS / 2) as u64 {
+            remember_send(&mut recent, 2, nonce, SendState::Pending);
+        }
+        assert_eq!(recent.len(), MOST_SENDS);
+        assert_eq!(
+            recent.iter().filter(|(channel, _, _)| *channel == 2).count(),
+            MOST_SENDS / 2
+        );
     }
 
     #[test]

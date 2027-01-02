@@ -1,8 +1,9 @@
-import { refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
-import { addMentionAccessory } from "@utils/mentionAccessory";
+import { addNativeMentionRules } from "@utils/mentionAccessory";
 import definePlugin, { OptionType } from "@utils/types";
+
+let stopMentions: (() => void) | undefined;
 
 const settings = definePluginSettings({
     showAtSymbol: {
@@ -10,7 +11,8 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show the @ symbol on user mentions.",
         default: true,
-        onChange: () => refreshMessageAccessories(),
+        // Phoenix owns the native mention label, which always keeps its @.
+        hidden: true,
     },
 });
 
@@ -23,10 +25,11 @@ definePlugin({
     settings,
 
     start() {
-        addMentionAccessory("MentionAvatars");
+        stopMentions = addNativeMentionRules("MentionAvatars");
     },
 
     stop() {
-        removeMessageAccessory("MentionAvatars");
+        stopMentions?.();
+        stopMentions = undefined;
     },
 });

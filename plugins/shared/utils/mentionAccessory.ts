@@ -1,9 +1,9 @@
-import { addMessageAccessory } from "@api/MessageAccessories";
-import { isPluginEnabled } from "@api/PluginManager";
-import { Settings } from "@api/Settings";
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
+import { createNativeRuleSet } from "@api/MessageRules";
 import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
+import { addUserMentionAvatar, addUserMentionStyle, showRoleMentionIcons } from "@api/UserMentions";
 import { getCachedUser } from "@api/Users";
-import { openUserProfile } from "@utils/native";
+import { log } from "@utils/Logger";
 
 interface Role {
     id: string;
@@ -57,64 +57,88 @@ export function avatarUrlFor(userId: string, mentionObj?: Record<string, any>, g
     return { name, url };
 }
 
-export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhere") {
+// The native renderers allow 256 rules per plugin. Keep the most recently rendered ones.
+const MAX_RULES = 256;
+const AVATAR_HASH = /^(?:a_)?[0-9a-f]{32}$/i;
+
+function mentionedUsers(text: string) {
+    const ids = new Set<string>();
+    for (const match of text.replace(/`{3}[\s\S]*?(?:`{3}|$)|`[^`\n]*`/g, "").matchAll(/<@!?(\d{17,20})>/g)) {
+        if (match.input[match.index - 1] !== "\\") ids.add(match[1]);
+    }
+    return ids;
+}
+
+function topRoleColor(roles: Role[], memberRoles: unknown, guildId: string) {
+    if (!Array.isArray(memberRoles)) return;
+    let top: Role | undefined;
+    for (const r of roles) {
+        if (r.id !== guildId && memberRoles.includes(r.id) && roleColor(r) && (!top || r.position > top.position)) top = r;
+    }
+    return roleColor(top);
+}
+
+type MentionRule = Equicord.UserMentionAvatar | Equicord.UserMentionStyle;
+
+/**
+ * Register native inline mention rules for the users mentioned in each rendered message.
+ * Phoenix keeps the mention span, its text, hit testing and profile action. Historical and
+ * live rows register through the same render pass. Returns a disposer.
+ */
+export function addNativeMentionRules(owner: "MentionAvatars" | "RoleColorEverywhere", enabled: () => boolean = () => true) {
     const avatars = owner === "MentionAvatars";
-    addMessageAccessory(owner, ({ message, channel, channelId }) => {
-        const text = message.content;
-        if (typeof text !== "string" || !text.includes("<@")) return null;
-        if (!avatars && isPluginEnabled("MentionAvatars")) return null;
-        const colors = (!avatars || isPluginEnabled("RoleColorEverywhere")) && Settings.plugins.RoleColorEverywhere?.chatMentions !== false;
-        if (!avatars && !colors) return null;
-        const guildId = message.guild_id ?? channel?.guild_id ?? ChannelStore.getChannel(channelId)?.guild_id;
-        const guild = guildId && GuildStore.getGuild(guildId);
-        const roles: Role[] = Array.isArray(guild?.roles) ? guild.roles : [];
-        const users = Array.isArray(message.mentions) ? message.mentions : [];
-        const seen = new Set<string>();
-        const children: Equicord.UiNode[] = [];
-        const names = Settings.plugins.ShowMeYourName;
-        const hideAt = (avatars && Settings.plugins.MentionAvatars?.showAtSymbol === false)
-            || (names?.hideDefaultAtSign && names.mentions !== false && isPluginEnabled("ShowMeYourName"));
-        const tokens = /\\.|\|\|[\s\S]*?(?:\|\||$)|`{3}[\s\S]*?(?:`{3}|$)|``[^\n]*?``|`[^`\n]*`|<@([!&]?)(\d{1,20})>/g;
-        for (const [, kind, id] of text.matchAll(tokens)) {
-            if (!id || seen.has(id)) continue;
-            seen.add(id);
-            const role = kind === "&";
-            const mention = role ? undefined : users.find(user => user?.id === id);
-            const member = role ? undefined : guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === id);
-            const user = member ? { ...member.user, ...mention, member: { ...member, ...mention?.member } } : mention;
-            let top = role ? roles.find(r => r.id === id) : undefined;
-            if (!role && colors) {
-                const ids = user?.member?.roles;
-                if (Array.isArray(ids)) {
-                    for (const r of roles) {
-                        if (r.id !== guildId && ids.includes(r.id) && roleColor(r) && (!top || r.position > top.position)) top = r;
-                    }
-                }
-            }
-            let color = colors ? roleColor(top) : undefined;
-            if (colors && !role) color = equicord.native.getMentionColor?.(id, !!guildId, !!color) ?? color;
-            if (!avatars && !color) continue;
-            const { name, url } = role
-                ? { name: top?.name || id, url: top?.icon && `https://cdn.discordapp.com/role-icons/${id}/${top.icon}.webp?size=24&quality=lossless` }
-                : avatarUrlFor(id, user, guildId);
-            const prefix = role || !hideAt ? "@" : "";
-            const parts: Equicord.UiNode[] = [];
-            if (avatars) {
-                parts.push(url ? { type: "avatar", userId: role ? undefined : id, src: url, name, size: 16 }
-                    : { type: "icon", icon: "icons/ShieldUser.svg", size: 16 });
-            }
-            parts.push({ type: "text", text: prefix + name, size: 13, weight: 500, color });
-            children.push({
-                type: "row",
-                gap: 3,
-                animateAvatarOnHover: avatars && !role && url?.includes(".gif?"),
-                action: !role && openUserProfile ? id : undefined,
-                children: parts,
-            });
-            if (children.length === 20) break;
-        }
-        return children.length ? { type: "row", gap: 8, wrap: true, children } : null;
-    }, undefined, ({ action }) => {
-        if (action && /^\d+$/.test(action)) openUserProfile?.(action);
+    const rules = createNativeRuleSet<MentionRule>({
+        owner,
+        limit: MAX_RULES,
+        scope: "account",
+        add: avatars
+            ? (id, rule) => addUserMentionAvatar({ ...rule, id } as Equicord.UserMentionAvatar)
+            : (id, rule) => addUserMentionStyle({ ...rule, id } as Equicord.UserMentionStyle),
     });
+    let disposeRoles: (() => void) | undefined;
+    if (avatars) {
+        try {
+            disposeRoles = showRoleMentionIcons(owner);
+        } catch (e) {
+            log.warn(`${owner}: native role mention icons are unavailable: ${e instanceof Error ? e.message : e}`);
+        }
+    }
+    const observer = `${owner}NativeMentions`;
+    addMessageAccessory(observer, ({ message, channel, channelId }) => {
+        const text = message.content;
+        if (rules.unavailable || !enabled() || typeof text !== "string" || !text.includes("<@")) return null;
+        const guildId: string | undefined = message.guild_id ?? channel?.guild_id ?? ChannelStore.getChannel(channelId)?.guild_id;
+        const guild = guildId ? GuildStore.getGuild(guildId) : undefined;
+        const roles: Role[] = Array.isArray(guild?.roles) ? guild.roles : [];
+        const users: any[] = Array.isArray(message.mentions) ? message.mentions : [];
+        for (const userId of mentionedUsers(text)) {
+            const mention = users.find(user => user?.id === userId);
+            const stored = guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === userId);
+            const member = { ...stored, ...mention?.member };
+            const scoped = `${guildId}:${userId}`;
+            if (!avatars) {
+                if (!guildId) continue;
+                const color = topRoleColor(roles, member.roles, guildId);
+                if (color) rules.set(scoped, { id: "", userId, guildId, color: color as `#${string}` });
+                else if (Array.isArray(member.roles)) rules.delete(scoped);
+                continue;
+            }
+            if (guildId && typeof member.avatar === "string" && AVATAR_HASH.test(member.avatar)) {
+                rules.set(scoped, { id: "", userId, guildId, avatar: member.avatar });
+            } else if (guildId && mention?.member) {
+                // The message's own member data is current, so a missing server avatar is real.
+                rules.delete(scoped);
+            }
+            const hash = mention?.avatar ?? UserStore.getUser(userId)?.avatar ?? getCachedUser(userId)?.avatar;
+            rules.set(userId, typeof hash === "string" && AVATAR_HASH.test(hash)
+                ? { id: "", userId, avatar: hash }
+                : { id: "", userId, avatar: null, defaultIndex: defaultAvatarIndex(userId) });
+        }
+        return null;
+    });
+    return () => {
+        removeMessageAccessory(observer);
+        rules.dispose();
+        disposeRoles?.();
+    };
 }

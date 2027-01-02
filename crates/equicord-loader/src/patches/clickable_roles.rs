@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::locate::{box_pool_click_field, box_pool_make_mut, functions_referencing};
+use super::locate::{BoxPool, functions_referencing};
 use crate::api::gateway::GatewayOp;
 use crate::api::settings_model;
 use crate::components::gpui::{self, Div, Gpui, MODAL_SIZE_SM, Places, open_custom_view_modal, redraw_view};
@@ -118,11 +118,16 @@ fn unique(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
     }
 }
 
-fn locate_click(image: &Image) -> Result<Click, String> {
-    let (make_mut, callers) = box_pool_make_mut(image).ok_or("ClickableRoles: no box_pool.rs make_mut")?;
-    let field = box_pool_click_field(image, make_mut, &callers)
+fn locate_click(pool: &BoxPool<'_>) -> Result<Click, String> {
+    let click = pool.click().ok_or("ClickableRoles: no box_pool.rs make_mut")?;
+    let field = click
+        .field
+        .as_ref()
         .map_err(|counted| format!("ClickableRoles: click field unclear {counted:x?}"))?;
-    Ok(Click { make_mut, field })
+    Ok(Click {
+        make_mut: click.make_mut,
+        field: *field,
+    })
 }
 
 // The closures of one vtable that take a member list message in a row, past the adapter.
@@ -172,7 +177,8 @@ fn locate_adapter(image: &Image, message: &[u8]) -> Result<usize, String> {
     )
 }
 
-pub fn locate(image: &Image) -> Result<Targets, String> {
+fn locate(pool: &BoxPool<'_>) -> Result<Targets, String> {
+    let image = pool.image;
     Ok(Targets {
         pill: unique(functions_referencing(image, b"\rprofile-role-\xc0"), "role pill")?,
         row: unique(functions_referencing(image, b"member-group-host"), "member list row")?,
@@ -181,7 +187,7 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
             locate_adapter(image, MESSAGE_TYPES[1])?,
         ],
         listeners: locate_listeners(image)?,
-        click: locate_click(image)?,
+        click: locate_click(pool)?,
     })
 }
 
@@ -568,8 +574,9 @@ fn hookable(image: &Image, targets: &Targets) -> Result<(), String> {
         .map_err(|refusal| refusal.describe("ClickableRoles"))
 }
 
-pub fn install(image: &Image) -> String {
-    let targets = match locate(image) {
+pub fn install(pool: &BoxPool<'_>) -> String {
+    let image = pool.image;
+    let targets = match locate(pool) {
         Ok(targets) => targets,
         Err(err) => return err,
     };
@@ -721,7 +728,7 @@ mod tests {
             let mut pins = Pins::open(&image, "clickable_roles");
             let pill = unique(functions_referencing(&image, b"\rprofile-role-\xc0"), "role pill");
             let row = unique(functions_referencing(&image, b"member-group-host"), "member list row");
-            let click = locate_click(&image).ok();
+            let click = locate_click(&BoxPool::new(&image)).ok();
             pins.pin("pill", Some(at(pill.unwrap())));
             pins.pin("row", Some(at(row.unwrap())));
             pins.pin(

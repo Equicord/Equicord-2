@@ -1,6 +1,7 @@
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
+import { hiddenLabels } from "@utils/hiddenLabels";
 import { setContentWarnings } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -113,7 +114,9 @@ definePlugin({
 
     renderMessageAccessory({ message }) {
         if (flaggedWords.length && hasTriggerWord(message)) {
-            return { type: "content_warning", onClick: settings.store.onClick };
+            const labels = hiddenLabels();
+            const { onClick } = settings.store;
+            return { type: "content_warning", onClick, label: onClick ? labels.clickToReveal : labels.hoverToReveal };
         }
     },
 });

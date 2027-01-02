@@ -22,8 +22,8 @@ use crate::utils::ops::{Mem, Op, Target};
 
 use super::super::popover_bar;
 use super::super::{
-    HeaderDecorations, ROW_ID_SLOTS, RowIds, RowKind, accessory_index, extract_row_ids, node_control_id,
-    render_accessory_in, render_header_decorations, rendered_message_content, row_message_arc,
+    HeaderDecorations, RowIds, RowKind, accessory_index, extract_row_ids, node_control_id, render_accessory_in,
+    render_header_decorations, rendered_message_content, rendered_slot, row_message_arc,
 };
 use super::{
     instructions, locate_leyline_children, locate_leyline_native_view, locate_native_accessory_collection,
@@ -112,23 +112,31 @@ struct NativeVector {
 struct AccessoryView {
     entry: ExtensionEntry,
     row: RowIds,
+    slot: usize,
     controls: Rc<Cell<usize>>,
     places: RefCell<Vec<Option<&'static str>>>,
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+type RenderKeyed = fn(&Gpui, u64) -> Option<gpui::Div>;
+
 enum HostedContent {
-    Accessory(AccessoryView),
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    ProfileTabs(crate::plugin_api::profile_sections::tabs::Panel),
     FriendsToolbar,
+    IncomingCall(u64),
     InboxTabs,
     InboxPage,
-    IncomingCall(u64),
-    Decorations(HeaderDecorations),
-    TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
-    Icon(&'static str, f32, [f32; 4]),
     #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
     FileCopy(crate::patches::copy_file_contents::Preview, u64),
+    Accessory(AccessoryView),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    ProfileDraft(std::sync::Arc<crate::plugin_api::profile_sections::draft::Panel>),
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    ProfileTabs(crate::plugin_api::profile_sections::tabs::Panel),
+    Decorations(HeaderDecorations),
+    TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Keyed(u64, RenderKeyed),
+    Icon(&'static str, f32, [f32; 4]),
     #[cfg(any(
         all(target_arch = "x86_64", any(windows, target_os = "linux")),
         all(target_os = "macos", target_arch = "aarch64")
@@ -190,7 +198,8 @@ unsafe extern "C-unwind" fn eq_accessory_render(
     layout: *mut c_void,
     context: *mut c_void,
 ) -> *mut [u64; 4] {
-    let targets = TARGETS.get().unwrap();
+    // The hook is installed only after TARGETS is set, so this branch never runs.
+    let Some(targets) = TARGETS.get() else { return out };
     // SAFETY: the verified native null-renderer branch consumes LayoutArgs,
     // leaves None in the output, and never inspects the entity words.
     let empty = [0usize; 5];
@@ -225,7 +234,21 @@ unsafe extern "C-unwind" fn eq_accessory_render(
     let state = unsafe { &*(*view).content };
     let g = Gpui;
     let state = match state {
-        HostedContent::Accessory(state) => state,
+        HostedContent::IncomingCall(key) => {
+            let mut row = g.flex(g.div());
+            for entry in crate::plugin_api::incoming_call::actions(*key) {
+                let button = crate::components::settings::tabs::plugins::render_extension_node(
+                    &g,
+                    "incoming_call",
+                    &entry.owner,
+                    &entry.id,
+                    &entry.meta["node"],
+                );
+                row = g.child(row, button);
+            }
+            g.into_any(row, out.cast());
+            return out;
+        }
         HostedContent::InboxTabs => {
             use crate::plugin_api::inbox;
             let (tabs, selected) = inbox::tabs();
@@ -278,25 +301,29 @@ unsafe extern "C-unwind" fn eq_accessory_render(
             g.into_any(page, out.cast());
             return out;
         }
-        HostedContent::IncomingCall(key) => {
-            let mut row = g.flex(g.div());
-            for entry in crate::plugin_api::incoming_call::actions(*key) {
-                let button = crate::components::settings::tabs::plugins::render_extension_node(
-                    &g,
-                    "incoming_call",
-                    &entry.owner,
-                    &entry.id,
-                    &entry.meta["node"],
-                );
-                row = g.child(row, button);
-            }
-            g.into_any(row, out.cast());
-            return out;
-        }
         HostedContent::FriendsToolbar => {
             use crate::plugin_api::header_bar::{self, registry::Placement};
             let row = header_bar::render(&g, Placement::FriendsToolbar, || g.flex(g.div()));
             g.into_any(row.unwrap_or_else(|| g.div()), out.cast());
+            return out;
+        }
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        HostedContent::FileCopy(preview, scope) => {
+            let button = g.style(preview.render(&g, *scope), |style| {
+                if let Some(margin) = style.layout.margin {
+                    style.px::<1>(margin + 24, 16.0);
+                }
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            g.into_any(button, out.cast());
+            return out;
+        }
+        HostedContent::Accessory(state) => state,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        HostedContent::ProfileDraft(panel) => {
+            if let Some(content) = panel.render(&g) {
+                g.into_any(content, out.cast());
+            }
             return out;
         }
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -312,17 +339,6 @@ unsafe extern "C-unwind" fn eq_accessory_render(
         ))]
         HostedContent::Nickname(icons) => {
             g.into_any(crate::plugin_api::nickname_icons::render_icons(&g, icons), out.cast());
-            return out;
-        }
-        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
-        HostedContent::FileCopy(preview, scope) => {
-            let button = g.style(preview.render(&g, *scope), |style| {
-                if let Some(margin) = style.layout.margin {
-                    style.px::<1>(margin + 24, 16.0);
-                }
-                style.put(style.layout.mouse_cursor, 5u8);
-            });
-            g.into_any(button, out.cast());
             return out;
         }
         HostedContent::Icon(path, size, color) => {
@@ -350,6 +366,13 @@ unsafe extern "C-unwind" fn eq_accessory_render(
             g.into_any(crate::plugin_api::typing_tweaks::render(&g, segments), out.cast());
             return out;
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        HostedContent::Keyed(key, render) => {
+            if let Some(content) = render(&g, *key) {
+                g.into_any(content, out.cast());
+            }
+            return out;
+        }
     };
     let control = Cell::new(0);
     let next = || {
@@ -358,9 +381,8 @@ unsafe extern "C-unwind" fn eq_accessory_render(
         if let Some(place) = places.get(index) {
             return *place;
         }
-        let row_slot = state.row.message as usize % ROW_ID_SLOTS;
         let position = state.controls.replace(state.controls.get() + 1);
-        let place = node_control_id(row_slot, position);
+        let place = node_control_id(state.slot, position);
         places.push(place);
         place
     };
@@ -378,7 +400,7 @@ struct PreparedView {
 impl Drop for PreparedView {
     fn drop(&mut self) {
         if self.content.is_some() {
-            let targets = TARGETS.get().unwrap();
+            let Some(targets) = TARGETS.get() else { return };
             // SAFETY: this backing memory was never handed to the host.
             unsafe {
                 targets.release.free(
@@ -410,12 +432,15 @@ impl PreparedView {
     }
 
     fn append_to(mut self, mut node: usize, targets: &Targets) -> usize {
+        let Some(content) = self.content.take() else {
+            return node;
+        };
         let view = RcView {
             strong: 1,
             weak: 1,
             view: HostedView {
                 identity: self.identity,
-                content: Box::into_raw(self.content.take().unwrap()),
+                content: Box::into_raw(content),
             },
         };
         // SAFETY: the verified native child is a tag followed by its Rc data
@@ -452,11 +477,6 @@ pub(crate) fn append_icon(node: usize, path: &'static str, size: f32, color: [f3
     append_view(node, HostedContent::Icon(path, size, color))
 }
 
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
-pub(crate) fn append_file_copy(node: usize, file: crate::patches::copy_file_contents::Preview, scope: u64) -> usize {
-    append_view(node, HostedContent::FileCopy(file, scope))
-}
-
 fn prepare_view(content: HostedContent) -> Option<(PreparedView, &'static Targets)> {
     let targets = TARGETS.get()?;
     let workspace = std::num::NonZeroU64::new(crate::patches::open_channel::workspace_accessory_id())
@@ -475,6 +495,16 @@ fn append_view(node: usize, content: HostedContent) -> usize {
         return node;
     };
     view.append_to(node, targets)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn append_keyed_view(node: usize, key: u64, render: RenderKeyed) -> usize {
+    append_view(node, HostedContent::Keyed(key, render))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn append_profile_draft(node: usize, panel: crate::plugin_api::profile_sections::draft::Panel) -> usize {
+    append_view(node, HostedContent::ProfileDraft(std::sync::Arc::new(panel)))
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -521,60 +551,6 @@ pub(crate) fn hosts_views() -> bool {
     TARGETS.get().is_some()
 }
 
-pub(crate) extern "C-unwind" fn append_friends_toolbar(parent: usize, toolbar: usize) -> usize {
-    use crate::plugin_api::header_bar::{self, registry::Placement};
-
-    let append = header_bar::FRIENDS_APPEND.get().unwrap();
-    let visible = extensions::visible_for_slot("header_bar")
-        .iter()
-        .any(|entry| header_bar::placement_of(entry) == Placement::FriendsToolbar && entry.meta["visible"] != false);
-    let toolbar = if visible {
-        append_view(toolbar, HostedContent::FriendsToolbar)
-    } else {
-        toolbar
-    };
-    append(parent, toolbar)
-}
-
-pub(crate) extern "C-unwind" fn inbox_frame(header: usize, page: usize, theme: usize) -> usize {
-    use crate::plugin_api::inbox;
-
-    let &(frame, release) = inbox::ORIGINAL.get().unwrap();
-    if !gpui::is_ready() || !extensions::has_visible_slot("inbox_tab") {
-        return frame(header, page, theme);
-    }
-    let (tabs, active) = inbox::tabs();
-    if tabs.is_empty() {
-        return frame(header, page, theme);
-    }
-    if active.is_none() {
-        return frame(append_view(header, HostedContent::InboxTabs), page, theme);
-    }
-    let (Some((buttons, targets)), Some((content, _))) = (
-        prepare_view(HostedContent::InboxTabs),
-        prepare_view(HostedContent::InboxPage),
-    ) else {
-        return frame(header, page, theme);
-    };
-    // SAFETY: the frame call transfers both owned boxes. Only the replacements reach the original builder.
-    unsafe {
-        crate::patches::leyline::drop_node(release, header);
-        crate::patches::leyline::drop_node(release, page);
-    }
-    frame(buttons.into_node(targets), content.into_node(targets), theme)
-}
-
-pub(crate) extern "C-unwind" fn append_call_actions(node: usize, label: *const u8, len: usize, key: u64) -> usize {
-    use crate::plugin_api::incoming_call;
-
-    // SAFETY: the keyed builder consumes the action row and returns the owned box used by both buttons.
-    let row = unsafe { incoming_call::ORIGINAL.get().unwrap()(node, label, len, key) };
-    if row == 0 || key == 0 || !gpui::is_ready() || incoming_call::actions(key).is_empty() {
-        return row;
-    }
-    append_view(row, HostedContent::IncomingCall(key))
-}
-
 pub(crate) fn append_popover_buttons(node: usize, entries: Vec<ExtensionEntry>, row: RowIds) -> usize {
     append_view(node, HostedContent::Popover(entries, row))
 }
@@ -608,7 +584,7 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     if scope.controls.is_some() || capture.is_null() || !gpui::is_ready() {
         return;
     }
-    let targets = TARGETS.get().unwrap();
+    let Some(targets) = TARGETS.get() else { return };
     let Some(message_arc) = row_message_arc(scope.row) else {
         return;
     };
@@ -618,6 +594,7 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     if context.is_null() {
         return;
     }
+    // SAFETY: context is non-null and points at the body descriptor pointer in the capture.
     let body = unsafe { context.read() };
     if body.is_null() {
         return;
@@ -657,15 +634,18 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     });
     // Full-width siblings belong outside the indented native content column.
     resolved.retain(|child| {
-        child
-            .entry
-            .as_ref()
-            .is_none_or(|entry| !matches!(entry.meta["position"].as_str(), Some("beforeMessage" | "afterMessage")))
+        child.entry.as_ref().is_none_or(|entry| {
+            !matches!(entry.meta["position"].as_str(), Some("beforeMessage" | "afterMessage"))
+                && !message_accessories::drawn_in_header(entry, channel, message)
+        })
     });
     let total = resolved.iter().filter(|child| child.entry.is_some()).count();
     if total == 0 {
         return;
     }
+    let Some(slot) = rendered_slot(channel, message) else {
+        return;
+    };
 
     // SAFETY: the verified collector passes the visible native Vec<Rc<Box>>
     // by mutable reference at this offset and has finished filling it.
@@ -709,6 +689,7 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
             let content = AccessoryView {
                 entry,
                 row,
+                slot,
                 controls: Rc::clone(&controls),
                 places: RefCell::default(),
             };
@@ -1090,4 +1071,63 @@ fn locates_the_owned_native_accessory_carrier() {
         };
         prepare(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
     }
+}
+
+pub(crate) extern "C-unwind" fn append_friends_toolbar(parent: usize, toolbar: usize) -> usize {
+    use crate::plugin_api::header_bar::{self, registry::Placement};
+
+    let append = header_bar::FRIENDS_APPEND.get().unwrap();
+    let visible = extensions::visible_for_slot("header_bar")
+        .iter()
+        .any(|entry| header_bar::placement_of(entry) == Placement::FriendsToolbar && entry.meta["visible"] != false);
+    let toolbar = if visible {
+        append_view(toolbar, HostedContent::FriendsToolbar)
+    } else {
+        toolbar
+    };
+    append(parent, toolbar)
+}
+
+pub(crate) extern "C-unwind" fn inbox_frame(header: usize, page: usize, theme: usize) -> usize {
+    use crate::plugin_api::inbox;
+
+    let &(frame, release) = inbox::ORIGINAL.get().unwrap();
+    if !gpui::is_ready() || !extensions::has_visible_slot("inbox_tab") {
+        return frame(header, page, theme);
+    }
+    let (tabs, active) = inbox::tabs();
+    if tabs.is_empty() {
+        return frame(header, page, theme);
+    }
+    if active.is_none() {
+        return frame(append_view(header, HostedContent::InboxTabs), page, theme);
+    }
+    let (Some((buttons, targets)), Some((content, _))) = (
+        prepare_view(HostedContent::InboxTabs),
+        prepare_view(HostedContent::InboxPage),
+    ) else {
+        return frame(header, page, theme);
+    };
+    // SAFETY: the frame call transfers both owned boxes. Only the replacements reach the original builder.
+    unsafe {
+        crate::patches::leyline::drop_node(release, header);
+        crate::patches::leyline::drop_node(release, page);
+    }
+    frame(buttons.into_node(targets), content.into_node(targets), theme)
+}
+
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) fn append_file_copy(node: usize, file: crate::patches::copy_file_contents::Preview, scope: u64) -> usize {
+    append_view(node, HostedContent::FileCopy(file, scope))
+}
+
+pub(crate) extern "C-unwind" fn append_call_actions(node: usize, label: *const u8, len: usize, key: u64) -> usize {
+    use crate::plugin_api::incoming_call;
+
+    // SAFETY: the keyed builder consumes the action row and returns the owned box used by both buttons.
+    let row = unsafe { incoming_call::ORIGINAL.get().unwrap()(node, label, len, key) };
+    if row == 0 || key == 0 || !gpui::is_ready() || incoming_call::actions(key).is_empty() {
+        return row;
+    }
+    append_view(row, HostedContent::IncomingCall(key))
 }

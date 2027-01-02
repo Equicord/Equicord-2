@@ -845,13 +845,26 @@ pub fn list() -> Vec<Value> {
 }
 
 pub fn get(proto: &[u8], group: &str, name: &str) -> Option<Value> {
+    read_setting(proto, group, name, false)
+}
+
+// A missing group permits a legacy fallback. An explicitly empty group
+// replaces the older values, including all entries of a repeated field.
+pub(super) fn get_if_present(proto: &[u8], group: &str, name: &str) -> Option<Value> {
+    read_setting(proto, group, name, true)
+}
+
+fn read_setting(proto: &[u8], group: &str, name: &str, require_group: bool) -> Option<Value> {
     let (group, setting) = setting(group, name)?;
-    let payload: Vec<u8> = records(proto)
+    let mut groups = records(proto)
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|r| r.number == group.number && r.wire == 2)
-        .flat_map(|r| r.data.iter().copied())
-        .collect();
+        .peekable();
+    if require_group && groups.peek().is_none() {
+        return None;
+    }
+    let payload: Vec<u8> = groups.flat_map(|r| r.data.iter().copied()).collect();
     Some(value(setting, &records(&payload).unwrap_or_default()))
 }
 
@@ -874,6 +887,77 @@ pub fn set(proto: &[u8], group: &str, name: &str, value: &Value) -> Option<(Vec<
     Some((splice(&root, group.number, &patch), patch))
 }
 
+// This field must be present on the wire. The generic getter defaults
+// an omitted scalar to zero.
+pub(super) fn data_version(proto: &[u8]) -> Option<u32> {
+    let mut version = None;
+    for group in records(proto)?.into_iter().filter(|record| record.number == 1) {
+        if group.wire != 2 {
+            return None;
+        }
+        for record in records(group.data)?.into_iter().filter(|record| record.number == 3) {
+            if record.wire != 0 || record.data.len() > 5 {
+                return None;
+            }
+            version = Some(
+                u32::try_from({
+                    let mut data = record.data;
+                    varint(&mut data)?
+                })
+                .ok()?,
+            );
+        }
+    }
+    version
+}
+
+pub(super) fn group_bytes(proto: &[u8], group: &str) -> Option<Vec<u8>> {
+    let number = ROOT.iter().find(|field| field.name == group)?.number;
+    Some(
+        records(proto)?
+            .into_iter()
+            .filter(|record| record.number == number)
+            .flat_map(|record| record.raw.iter().copied())
+            .collect(),
+    )
+}
+
+// Folder edits replace the repeated rows using their JS projection. Group
+// fields outside those rows are already preserved by set().
+pub(super) fn folder_rows_match_schema(group: &[u8]) -> bool {
+    records(group).is_some_and(|groups| {
+        groups.iter().all(|group| {
+            group.wire == 2
+                && records(group.data)
+                    .is_some_and(|fields| fields.iter().filter(|field| field.number == 1).all(known_folder_row))
+        })
+    })
+}
+
+fn known_folder_row(row: &Record<'_>) -> bool {
+    row.wire == 2
+        && records(row.data).is_some_and(|row| {
+            row.iter().all(|field| match field.number {
+                1 => field.wire == 1 || (field.wire == 2 && field.data.len() % 8 == 0),
+                2..=4 => {
+                    let wire = if field.number == 3 { 2 } else { 0 };
+                    field.wire == 2
+                        && records(field.data)
+                            .is_some_and(|wrapper| wrapper.iter().all(|inner| inner.number == 1 && inner.wire == wire))
+                }
+                _ => false,
+            })
+        })
+}
+
+pub(super) fn restore_group(proto: &[u8], group: &str, applied: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
+    let number = ROOT.iter().find(|field| field.name == group)?.number;
+    if group_bytes(proto, group)?.as_slice() != applied {
+        return None;
+    }
+    Some(splice(&records(proto)?, number, previous))
+}
+
 pub fn merge(proto: &[u8], update: &[u8]) -> Option<Vec<u8>> {
     let changed = records(update)?;
     let mut out: Vec<u8> = records(proto)
@@ -891,6 +975,19 @@ mod tests {
     use serde_json::json;
 
     use super::{get, merge, put_len, put_varint, records, set};
+
+    #[test]
+    fn data_version_distinguishes_absence_and_explicit_zero() {
+        assert_eq!(super::data_version(&[]), None);
+        assert_eq!(super::data_version(&[0x0a, 0x00]), None);
+        assert_eq!(super::data_version(&[0x0a, 0x02, 0x18, 0x00]), Some(0));
+        assert_eq!(super::data_version(&[0x0a, 0x02, 0x18, 0x1f]), Some(31));
+        assert_eq!(super::data_version(&[0x0a, 0x02, 0x1a, 0x00]), None);
+        assert_eq!(
+            super::data_version(&[0x0a, 0x06, 0x18, 0x80, 0x80, 0x80, 0x80, 0x10]),
+            None
+        );
+    }
 
     fn int(number: u32, value: u64) -> Vec<u8> {
         let mut out = Vec::new();

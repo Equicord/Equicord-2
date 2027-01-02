@@ -94,20 +94,20 @@ fn button() -> Option<HeaderBarButton> {
 }
 
 fn toggle() {
-    let mut page = lock(&PAGE);
-    *page = if page.is_some() {
-        None
-    } else {
-        if settings_model::get_or(SHOW_PLUGINS, true) {
-            Gpui.prepare_text_input(SEARCH, "", "Search");
-        }
-        lock(&QUERY).clear();
-        Gpui.reset_menu_scroll(PLUGIN_ROWS);
-        Gpui.reset_menu_scroll(SECTION_ROWS);
-        Gpui.reset_menu_navigation();
-        crate::bridge::refresh_toolbox();
-        Some(Page::Home)
-    };
+    // Release PAGE before the native and bridge calls. They can redraw or move focus, and a
+    // redraw that reads PAGE again on this thread must not wait on a lock held here.
+    if lock(&PAGE).take().is_some() {
+        return;
+    }
+    if settings_model::get_or(SHOW_PLUGINS, true) {
+        Gpui.prepare_text_input(SEARCH, "", "Search");
+    }
+    lock(&QUERY).clear();
+    Gpui.reset_menu_scroll(PLUGIN_ROWS);
+    Gpui.reset_menu_scroll(SECTION_ROWS);
+    Gpui.reset_menu_navigation();
+    crate::bridge::refresh_toolbox();
+    *lock(&PAGE) = Some(Page::Home);
 }
 
 fn dismiss() {
@@ -621,4 +621,44 @@ fn menu(g: &Gpui) -> Div {
         }
     }
     g.child(panels, column(g, main, 0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // PAGE is process-wide, so one test walks the whole open and close cycle.
+    #[test]
+    fn the_button_follows_the_page_and_every_close_path_clears_it() {
+        dismiss();
+        let closed = button().expect("the toolbox button renders without a channel");
+        assert!(!closed.selected && closed.popout.is_none() && closed.tooltip.is_some());
+
+        toggle();
+        assert!(*lock(&PAGE) == Some(Page::Home));
+        let open = button().unwrap();
+        assert!(open.selected && open.popout.is_some() && open.tooltip.is_none());
+        assert!(open.on_dismiss.is_some());
+
+        toggle();
+        assert!(lock(&PAGE).is_none());
+
+        // Opening again after a close starts from Home with a clean query.
+        *lock(&QUERY) = "stale".into();
+        toggle();
+        assert!(*lock(&PAGE) == Some(Page::Home) && lock(&QUERY).is_empty());
+
+        // go only moves an open toolbox, and never reopens a closed one.
+        go(Page::Plugins);
+        assert!(*lock(&PAGE) == Some(Page::Plugins));
+        (button().unwrap().on_dismiss.unwrap())();
+        assert!(lock(&PAGE).is_none());
+        go(Page::Themes);
+        assert!(lock(&PAGE).is_none());
+
+        toggle();
+        assert!(dismiss_for_modal());
+        assert!(!dismiss_for_modal());
+        assert!(lock(&PAGE).is_none());
+    }
 }

@@ -49,7 +49,7 @@ pub(crate) fn open_short_link(url: &str) -> bool {
     if !settings_model::get_or("plugins.OpenInApp.enabled", false)
         || !service_enabled(service)
         || !platform::ready()
-        || !notifications::app_tasks_ready()
+        || !notifications::app_tasks_available()
     {
         return false;
     }

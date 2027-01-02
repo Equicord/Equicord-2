@@ -1,6 +1,6 @@
 // Native Equicord settings section, prepended to the sidebar's section table.
 
-mod footer;
+pub(crate) mod footer;
 pub mod tabs;
 
 use core::arch::global_asm;

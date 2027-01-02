@@ -1,18 +1,27 @@
+mod native;
 pub mod picker;
+
+pub(crate) use native::{UploadRead, clear_account, release_upload, take_chunk, take_native_args};
+#[cfg(all(test, feature = "quickjs"))]
+pub(crate) use native::{set_native_args, set_native_upload};
+#[cfg(test)]
+pub(crate) use native::{store_chunk, upload_path};
 
 // Cross-plugin slash command registry (mirrors original Equicord's src/api/Commands).
 // Each plugin executes its own command handler in its isolated QuickJS sandbox while
 // sharing metadata here so `/eqhelp` and `equicord.commands.list()` see all active commands.
 
-use std::path::PathBuf;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::api::RequestScope;
+
 #[derive(Clone, Debug)]
 pub struct CommandEntry {
+    registration: u64,
     pub owner: String,
     pub name: String,
     pub description: String,
@@ -51,8 +60,18 @@ pub fn generate_id() -> String {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn send_bot_message(channel_id: &str, message: &Value) -> Value {
+    send_bot_message_scoped(channel_id, message, RequestScope::account)
+}
+
 /// Shows a message only this client sees. `message` is its content or an object of message fields.
-pub fn send_bot_message(channel_id: &str, message: &Value) -> Value {
+pub(crate) fn send_bot_message_scoped(
+    channel_id: &str,
+    message: &Value,
+    preview_scope: impl FnOnce() -> RequestScope,
+) -> Value {
+    let account = RequestScope::account();
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -110,7 +129,7 @@ pub fn send_bot_message(channel_id: &str, message: &Value) -> Value {
         Value::Object(fields) => {
             for (key, value) in fields {
                 match key.as_str() {
-                    "title" => {}
+                    "title" | "channel_id" => {}
                     "author" => {
                         for (key, value) in value.as_object().into_iter().flatten() {
                             author[key.as_str()] = value.clone();
@@ -130,11 +149,31 @@ pub fn send_bot_message(channel_id: &str, message: &Value) -> Value {
         };
     }
 
-    let channel = full["channel_id"].as_str().unwrap_or_default();
-    let shown = !channel.is_empty()
-        && channel.bytes().all(|byte| byte.is_ascii_digit())
-        && crate::api::gateway::dispatch_local("MESSAGE_CREATE", &full.to_string()).is_ok();
-    if !shown {
+    // A generated ephemeral row presented as ourselves is a local preview.
+    // It cannot become the latest editable message or acknowledge a channel.
+    // Ordinary bot messages and reusable rows with caller-owned IDs still
+    // take the normal local gateway path.
+    const EPHEMERAL: u64 = 1 << 6;
+    let preview = message.get("id").is_none()
+        && full["flags"].as_u64().is_some_and(|flags| flags & EPHEMERAL != 0)
+        && message["author"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && crate::api::state::query("me", "", "")["id"].as_str() == Some(id));
+    let scope = if preview { preview_scope() } else { account.clone() };
+    let shown = !channel_id.is_empty()
+        && channel_id.bytes().all(|byte| byte.is_ascii_digit())
+        && account.active()
+        && crate::api::gateway::queue_bot_message(scope.clone(), &full, preview);
+    if !shown && account.active() && scope.active() {
+        if preview {
+            // Toasts are visible in every window. Never copy the draft or
+            // its embed into a fallback notification.
+            const ERROR: &str = "Unable to display message preview.";
+            let labels = super::localization::native_labels(&json!({"nav":[ERROR]}));
+            let text = labels[ERROR].as_str().unwrap_or(ERROR);
+            let _ = crate::plugins::natives::call("showToast", &json!([text, "warning"]));
+            return full;
+        }
         let embed = &full["embeds"][0];
         let text = full["content"]
             .as_str()
@@ -194,23 +233,6 @@ fn options(definition: &Value) -> Vec<CommandOption> {
 }
 
 static COMMANDS: RwLock<Vec<CommandEntry>> = RwLock::new(Vec::new());
-static NATIVE_ARGS: Mutex<Option<(String, Value)>> = Mutex::new(None);
-pub const MOST_UPLOADS: usize = 32;
-pub static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
-/// Files picked for ATTACHMENT options: upload id, the plugin whose command got it, path.
-pub static UPLOADS: Mutex<Vec<(u64, String, PathBuf)>> = Mutex::new(Vec::new());
-
-pub fn set_native_args(text: String, args: Value) {
-    *NATIVE_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, args));
-}
-
-pub fn take_native_args(content: &str) -> Option<String> {
-    let mut pending = NATIVE_ARGS.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.as_ref()?.0.trim() != content.trim() {
-        return None;
-    }
-    pending.take().map(|(_, args)| args.to_string())
-}
 static VERSION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -240,6 +262,10 @@ pub fn all_entries() -> Vec<CommandEntry> {
     sorted
 }
 
+fn entry(name: &str) -> Option<CommandEntry> {
+    COMMANDS.read().ok()?.iter().find(|entry| entry.name == name).cloned()
+}
+
 pub fn register(owner: &str, name: &str, definition: &Value) -> bool {
     let Ok(mut list) = COMMANDS.write() else {
         return false;
@@ -258,6 +284,7 @@ pub fn register(owner: &str, name: &str, definition: &Value) -> bool {
         })
     });
     list.push(CommandEntry {
+        registration: version().wrapping_add(1),
         owner: owner.to_owned(),
         name: name.to_owned(),
         description: definition["description"].as_str().unwrap_or_default().to_owned(),
@@ -268,24 +295,27 @@ pub fn register(owner: &str, name: &str, definition: &Value) -> bool {
     true
 }
 
-pub fn unregister(owner: &str, name: &str) {
-    if let Ok(mut list) = COMMANDS.write() {
-        let before = list.len();
-        list.retain(|e| !(e.owner == owner && e.name == name));
-        if list.len() != before {
-            VERSION.fetch_add(1, Ordering::Release);
+fn remove(owner: &str, name: Option<&str>) {
+    let Ok(mut list) = COMMANDS.write() else { return };
+    let before = list.len();
+    list.retain(|entry| {
+        if entry.owner != owner || name.is_some_and(|name| name != entry.name) {
+            return true;
         }
+        native::unregister(entry.registration);
+        false
+    });
+    if list.len() != before {
+        VERSION.fetch_add(1, Ordering::Release);
     }
 }
 
+pub fn unregister(owner: &str, name: &str) {
+    remove(owner, Some(name));
+}
+
 pub fn clear_owner(owner: &str) {
-    if let Ok(mut list) = COMMANDS.write() {
-        let before = list.len();
-        list.retain(|e| e.owner != owner);
-        if list.len() != before {
-            VERSION.fetch_add(1, Ordering::Release);
-        }
-    }
+    remove(owner, None);
 }
 
 pub fn list() -> Value {

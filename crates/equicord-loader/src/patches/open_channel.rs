@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::better_backreading as history;
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry};
-use crate::api::{settings_model, state};
+use crate::api::{RequestScope, settings_model, state};
 use crate::plugin_api::extensions;
 use crate::plugin_api::notifications;
 use crate::plugins::natives;
@@ -33,11 +33,11 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDLE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
 #[repr(C)]
-struct Vtable {
-    drop: usize,
-    size: usize,
-    align: usize,
-    call: [*const c_void; 3],
+pub(crate) struct Vtable {
+    pub(crate) drop: usize,
+    pub(crate) size: usize,
+    pub(crate) align: usize,
+    pub(crate) call: [*const c_void; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,73 +131,6 @@ fn locate(image: &Image) -> Result<Found, String> {
     })
 }
 
-fn locate_favorites(image: &Image) -> Result<usize, String> {
-    use flow::Value::{Argument, Constant};
-
-    let mut targets = Vec::new();
-    for route in functions_referencing(image, b"discord_desktop_workspace::models::RouteModel") {
-        for target in super::locate::caller_functions(image, route) {
-            let calls = image.branches_of(target, Callees::CALLS);
-            if calls.iter().filter(|(_, to)| *to == route).count() != 2 {
-                continue;
-            }
-            let Some((_, end)) = image.function_bounds(target) else {
-                continue;
-            };
-            let mut favorites = 0;
-            let mut show = false;
-            flow::walk::<()>(image, target, end, |ins, state| {
-                if matches!(ins.op, Op::Call(_)) && state.argument(0) == Argument(0) {
-                    if calls.contains(&(ins.at, route))
-                        && state.argument(1) == Constant(1)
-                        && state.argument(2) == Argument(3)
-                    {
-                        favorites += 1;
-                    } else if favorites == 1 && state.argument(2) == Argument(2) && state.argument(3) == Argument(3) {
-                        show = true;
-                    }
-                }
-                ControlFlow::Continue(())
-            });
-            if favorites != 2 || !show {
-                continue;
-            }
-            let mut direct = false;
-            let mut swapped = false;
-            for caller in super::locate::caller_functions(image, target) {
-                let Some((_, end)) = image.function_bounds(caller) else {
-                    continue;
-                };
-                flow::walk::<()>(image, caller, end, |ins, state| {
-                    if matches!(ins.op, Op::Call(_))
-                        && state.argument(0) == Argument(0)
-                        && state.argument(1) == Constant(0)
-                        && image
-                            .branches(ins.at, ins.next(), Callees::CALLS)
-                            .contains(&(ins.at, target))
-                    {
-                        match (state.argument(2), state.argument(3)) {
-                            (Argument(2), Argument(3)) => direct = true,
-                            (Argument(3), Argument(1)) => swapped = true,
-                            _ => {}
-                        }
-                    }
-                    ControlFlow::Continue(())
-                });
-                if direct && swapped {
-                    targets.push(target);
-                    break;
-                }
-            }
-        }
-    }
-    let [target] = targets[..] else {
-        return Err(format!("Favorites navigation not unique ({} matches)", targets.len()));
-    };
-    crate::utils::arguments::forwards(image, target, 4).map_err(|e| e.describe("Favorites navigation"))?;
-    Ok(target)
-}
-
 pub(crate) fn locate_update(image: &Image) -> Result<usize, String> {
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
     for site in image
@@ -251,8 +184,12 @@ pub(crate) fn update_entity() -> Option<usize> {
     Some(UPDATE.load(Ordering::Relaxed)).filter(|&update| update != 0)
 }
 
+pub(crate) fn workspace_handle() -> [u64; 4] {
+    *HANDLE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 pub(crate) fn workspace_accessory_id() -> u64 {
-    HANDLE.lock().unwrap_or_else(|error| error.into_inner())[0]
+    workspace_handle()[0]
 }
 
 fn selected([_, handle @ ..]: [u64; 5]) {
@@ -313,37 +250,65 @@ extern "C-unwind" fn show_detour(workspace: *mut c_void, channel: u64, tag: u64,
 type Update = extern "C-unwind" fn(*mut c_void, *const [u64; 4], *const u8, usize, *mut c_void, *const Vtable);
 
 // Phoenix panics when the entity is leased already, so call it from the top of the main thread.
-pub(crate) fn update<F: FnMut(*mut c_void, *mut c_void)>(app: *mut c_void, handle: [u64; 4], name: &str, run: F) {
-    unsafe extern "C-unwind" fn call<F: FnMut(*mut c_void, *mut c_void)>(
-        data: *mut ([u64; 4], F),
+pub(crate) fn update(app: *mut c_void, handle: [u64; 4], name: &str, mut run: impl FnMut(*mut c_void, *mut c_void)) {
+    update_erased(app, handle, name, |entity, _, app| {
+        let [id, counts, low, high] = handle;
+        let mut cx = [app as u64, id, counts, low, high];
+        run(entity, cx.as_mut_ptr().cast());
+    });
+}
+
+// A native, type-erased GPUI callback needs the original entity vtable so
+// it can check its type and construct its own Context during this lease.
+pub(crate) fn update_erased<F: FnMut(*mut c_void, *const c_void, *mut c_void)>(
+    app: *mut c_void,
+    handle: [u64; 4],
+    name: &str,
+    mut run: F,
+) {
+    unsafe extern "C-unwind" fn call<F: FnMut(*mut c_void, *const c_void, *mut c_void)>(
+        data: *mut F,
         entity: *mut c_void,
-        _vtable: *const c_void,
+        vtable: *const c_void,
         app: *mut c_void,
     ) {
-        // SAFETY: update() keeps its closure alive for the call and nothing else holds it.
-        let ([id, counts, low, high], run) = unsafe { &mut *data };
-        let mut cx = [app as u64, *id, *counts, *low, *high];
-        run(entity, cx.as_mut_ptr().cast());
+        // SAFETY: update_erased keeps its closure alive for this synchronous call.
+        unsafe { (*data)(entity, vtable, app) };
     }
     let vtable = Vtable {
         drop: 0,
-        size: size_of::<([u64; 4], F)>(),
-        align: align_of::<([u64; 4], F)>(),
+        size: size_of::<F>(),
+        align: align_of::<F>(),
         call: [call::<F> as *const c_void; 3],
     };
-    let mut data = (handle, run);
     // SAFETY: the type-erased App::update_entity takes the app, the entity, its type name and a boxed closure's data
     // and vtable. Phoenix handed out this handle, and the closure is only borrowed for the call.
     let update: Update = unsafe { std::mem::transmute(UPDATE.load(Ordering::Relaxed)) };
-    update(app, &handle, name.as_ptr(), name.len(), (&raw mut data).cast(), &vtable);
+    update(app, &handle, name.as_ptr(), name.len(), (&raw mut run).cast(), &vtable);
 }
 
 pub(crate) fn update_workspace(app: *mut c_void, run: impl FnMut(*mut c_void, *mut c_void)) {
-    let handle = *HANDLE.lock().unwrap_or_else(|err| err.into_inner());
+    let handle = workspace_handle();
     if handle[0] == 0 {
         return crate::log("open_channel: Phoenix has no workspace yet");
     }
     update(app, handle, WORKSPACE, run);
+}
+
+// A plugin can request navigation after the frame that dispatched its click.
+// Queuing alone leaves it waiting for the next input in an idle window.
+pub(super) fn queue_navigation(run: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
+    if !notifications::run_on_app(run) {
+        return false;
+    }
+    notifications::wake();
+    true
+}
+
+// The first workspace may mount between startup and the app task. Once a
+// window owns a request, never redirect it into a replacement workspace.
+pub(super) fn channel_request_active(scope: &RequestScope, queued: u64, current: u64) -> bool {
+    scope.active() && (queued == 0 || queued == current)
 }
 
 fn open(app: *mut c_void, target: Target) {
@@ -445,11 +410,22 @@ extern "C-unwind" fn select_detour(context: usize, channel: u64, a: usize, b: us
     type Select = extern "C-unwind" fn(usize, u64, usize, usize, u64, u64) -> usize;
     // SAFETY: selection_target checks the selection wrappers and all six arguments.
     let original: Select = unsafe { std::mem::transmute(SELECT.load(Ordering::Acquire)) };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    super::sidebar_chat::selected(channel);
+    // The cached channel may be selected again after Home or an account switch.
+    // SAFETY: select and the folder handlers take the same client as their first argument.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    unsafe {
+        super::better_folders::select_channel(context as *mut c_void, channel)
+    };
     if !extensions::is_snowflake(channel) || PREVIOUS.swap(channel, Ordering::Relaxed) == channel {
         return original(context, channel, a, b, tag, message);
     }
     // SAFETY: select and the folder handlers take the same client as their first argument.
-    unsafe { super::better_folders::select_channel(context as *mut c_void, channel) };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    unsafe {
+        super::better_folders::select_channel(context as *mut c_void, channel)
+    };
     if tag == 0
         && settings_model::get_or("plugins.BetterBackreading.enabled", false)
         && let Some((acked, latest)) = state::channel_message_bounds(channel)
@@ -497,9 +473,14 @@ pub fn install(image: &Image) -> String {
     // SAFETY: the target starts Workspace::show_channel and the detour forwards every argument it takes.
     match unsafe { Hook::install(found.show, show_detour as *const () as usize, &TRAMPOLINE) } {
         Ok(_) => {
-            natives::register("openChannel", |args| {
+            natives::register_scoped("openChannel", |args, scope| {
                 let target = parse(args)?;
-                Ok(Value::Bool(notifications::run_on_app(move |app| open(app, target))))
+                let workspace = workspace_accessory_id();
+                Ok(Value::Bool(queue_navigation(move |app| {
+                    if channel_request_active(&scope, workspace, workspace_accessory_id()) {
+                        open(app, target);
+                    }
+                })))
             });
             match locate_favorites(image).and_then(|target| {
                 // SAFETY: both workspace callers pass the checked mode, window and context in this order.
@@ -548,6 +529,20 @@ mod tests {
     }
 
     #[test]
+    fn queued_channel_navigation_cannot_follow_a_reloaded_owner_or_replacement_workspace() {
+        use super::{RequestScope, channel_request_active};
+        let owner = std::sync::Arc::new(());
+        let request = RequestScope::plugin(&owner);
+        assert!(channel_request_active(&request, 0, 42));
+        assert!(channel_request_active(&request, 42, 42));
+        assert!(!channel_request_active(&request, 42, 0));
+        assert!(!channel_request_active(&request, 42, 43));
+        drop(owner);
+        assert!(!channel_request_active(&request, 42, 42));
+        assert!(!channel_request_active(&request, 0, 42));
+    }
+
+    #[test]
     fn locates_the_navigation() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
@@ -569,6 +564,48 @@ mod tests {
             pins.address("open_channel_link", found.open);
             pins.address("update_entity", found.update);
         }
+    }
+
+    // A forum card whose post is not under the selected forum first moves the
+    // main workspace to the post's parent (`forums/src/nav/thread_open.rs:62`).
+    // That goes through a shared navigation helper into the same show_channel
+    // `openChannel` hooks, so opening a forum parent needs no other route.
+    // Only checked on Windows so far.
+    #[test]
+    fn forum_cards_open_their_parent_through_show_channel() {
+        use crate::utils::image::Callees;
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let found = super::locate(&image).expect("navigation");
+        let [(card, _)] = image.functions_at_column(b"nav/thread_open.rs", 28)[..] else {
+            panic!("forum thread opener not unique");
+        };
+        let reaches = |from: usize, depth: usize| {
+            let mut level = vec![from];
+            for _ in 0..depth {
+                level = level
+                    .into_iter()
+                    .flat_map(|function| image.callees(function, Callees::CALLS))
+                    .collect();
+                if level.contains(&found.show) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut helpers: Vec<usize> = image
+            .callees(card, Callees::CALLS)
+            .into_iter()
+            .filter(|&helper| reaches(helper, 2))
+            .collect();
+        helpers.sort_unstable();
+        helpers.dedup();
+        let [helper] = helpers[..] else {
+            panic!("parent navigation helpers: {helpers:x?}");
+        };
+        // The helper is the workspace's general channel navigation, not a forum-only path.
+        assert!(super::caller_functions(&image, helper).len() > 10, "{helper:#x}");
     }
 
     #[test]
@@ -627,4 +664,71 @@ mod tests {
             Err("openChannel: argument 2 is not a Discord id".to_owned())
         );
     }
+}
+
+fn locate_favorites(image: &Image) -> Result<usize, String> {
+    use flow::Value::{Argument, Constant};
+
+    let mut targets = Vec::new();
+    for route in functions_referencing(image, b"discord_desktop_workspace::models::RouteModel") {
+        for target in super::locate::caller_functions(image, route) {
+            let calls = image.branches_of(target, Callees::CALLS);
+            if calls.iter().filter(|(_, to)| *to == route).count() != 2 {
+                continue;
+            }
+            let Some((_, end)) = image.function_bounds(target) else {
+                continue;
+            };
+            let mut favorites = 0;
+            let mut show = false;
+            flow::walk::<()>(image, target, end, |ins, state| {
+                if matches!(ins.op, Op::Call(_)) && state.argument(0) == Argument(0) {
+                    if calls.contains(&(ins.at, route))
+                        && state.argument(1) == Constant(1)
+                        && state.argument(2) == Argument(3)
+                    {
+                        favorites += 1;
+                    } else if favorites == 1 && state.argument(2) == Argument(2) && state.argument(3) == Argument(3) {
+                        show = true;
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            if favorites != 2 || !show {
+                continue;
+            }
+            let mut direct = false;
+            let mut swapped = false;
+            for caller in super::locate::caller_functions(image, target) {
+                let Some((_, end)) = image.function_bounds(caller) else {
+                    continue;
+                };
+                flow::walk::<()>(image, caller, end, |ins, state| {
+                    if matches!(ins.op, Op::Call(_))
+                        && state.argument(0) == Argument(0)
+                        && state.argument(1) == Constant(0)
+                        && image
+                            .branches(ins.at, ins.next(), Callees::CALLS)
+                            .contains(&(ins.at, target))
+                    {
+                        match (state.argument(2), state.argument(3)) {
+                            (Argument(2), Argument(3)) => direct = true,
+                            (Argument(3), Argument(1)) => swapped = true,
+                            _ => {}
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                if direct && swapped {
+                    targets.push(target);
+                    break;
+                }
+            }
+        }
+    }
+    let [target] = targets[..] else {
+        return Err(format!("Favorites navigation not unique ({} matches)", targets.len()));
+    };
+    crate::utils::arguments::forwards(image, target, 4).map_err(|e| e.describe("Favorites navigation"))?;
+    Ok(target)
 }

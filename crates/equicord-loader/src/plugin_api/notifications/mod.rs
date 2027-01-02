@@ -3,13 +3,19 @@
 
 pub mod card;
 pub mod desktop;
+mod desktop_actions;
+
+pub(crate) fn release_owner(name: &str) {
+    desktop_actions::release_owner(name);
+    card::retire(Some(name));
+}
 
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -94,8 +100,8 @@ pub(crate) fn window_under_pointer() -> *mut c_void {
     }
 }
 
-// A mouse leave makes GPUI update its window, which flushes, so queued work does not wait out an idle spell. Not sent
-// to a window under the cursor, whose hover it would drop.
+// A mouse leave makes GPUI flush even when idle. Under the pointer, ask
+// for a normal frame so running an app task does not drop a hovered control.
 #[cfg(windows)]
 pub fn wake() {
     unsafe extern "system" {
@@ -110,8 +116,13 @@ pub fn wake() {
         // SAFETY: EnumWindows passes a live window, the rest only fill the locals.
         unsafe {
             GetWindowThreadProcessId(window, &mut process);
-            if process == std::process::id() && IsWindowVisible(window) != 0 && window_under_pointer() != window {
-                PostMessageW(window, WM_MOUSELEAVE, 0, 0);
+            if process == std::process::id() && IsWindowVisible(window) != 0 {
+                if window_under_pointer() != window {
+                    PostMessageW(window, WM_MOUSELEAVE, 0, 0);
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    crate::components::gpui::surface_hooks::request_draw(window as usize);
+                }
             }
         }
         1
@@ -132,13 +143,13 @@ pub enum AppRefusal {
     Full,
 }
 
-pub(crate) fn app_tasks_ready() -> bool {
+pub(crate) fn app_tasks_available() -> bool {
     TRAMPOLINE.load(Ordering::Acquire) != 0
 }
 
 // Runs task on the main thread with &mut App when effects next flush.
 pub fn on_app(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
-    if !app_tasks_ready() {
+    if !app_tasks_available() {
         return Err(AppRefusal::NotHooked);
     }
     queue_task(&mut TASKS.lock().unwrap_or_else(|err| err.into_inner()), task)?;
@@ -155,7 +166,7 @@ fn queue_task(tasks: &mut Vec<fn(*mut c_void)>, task: fn(*mut c_void)) -> Result
 }
 
 pub fn run_on_app(task: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
-    if !app_tasks_ready() {
+    if !app_tasks_available() {
         return false;
     }
     APP_TASKS
@@ -164,6 +175,47 @@ pub fn run_on_app(task: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
         .push(Box::new(task));
     PENDING.store(true, Ordering::Release);
     true
+}
+
+// A retained list may have no more updates after the last owner unloads.
+// Use the closure queue for its invalidation, independently of the bounded
+// function queue. Each list contributes at most one pending task.
+pub(super) struct ListRedraw {
+    pending: AtomicBool,
+    draw: fn(*mut c_void),
+}
+
+impl ListRedraw {
+    pub(super) const fn new(draw: fn(*mut c_void)) -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            draw,
+        }
+    }
+
+    pub(super) fn request(&'static self) {
+        if self.enqueue(|| run_on_app(move |app| self.flush(app))) {
+            wake();
+        }
+    }
+
+    fn enqueue(&self, submit: impl FnOnce() -> bool) -> bool {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if submit() {
+            return true;
+        }
+        self.pending.store(false, Ordering::Release);
+        false
+    }
+
+    fn flush(&self, app: *mut c_void) {
+        // Accept updates caused by drawing. The callback reads the current
+        // owners and view IDs, never a snapshot from before an account swap.
+        self.pending.store(false, Ordering::Release);
+        (self.draw)(app);
+    }
 }
 
 const LOG_KEY: &str = "notification-log";
@@ -229,7 +281,7 @@ const MOST_TOAST_BYTES: usize = 512;
 
 pub fn show_with_kind(text: impl Into<String>, kind: u8) {
     let mut text = text.into();
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+    if !app_tasks_available() {
         return log(&format!("notification[{kind}]: {text}"));
     }
     if text.len() > MOST_TOAST_BYTES {
@@ -280,29 +332,13 @@ fn aspect(bytes: &[u8]) -> Option<f32> {
     (width > 0 && height > 0).then(|| height as f32 / width as f32)
 }
 
-fn icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    use image::{ImageFormat, ImageReader, Limits};
-    use std::io::Cursor;
-
-    if bytes.len() > 1 << 20 {
-        return None;
-    }
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Ico);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(256);
-    limits.max_image_height = Some(256);
-    limits.max_alloc = Some(4 << 20);
-    reader.limits(limits);
-    let image = reader.decode().ok()?;
-    let mut output = Cursor::new(Vec::new());
-    image.write_to(&mut output, ImageFormat::Png).ok()?;
-    Some(output.into_inner())
-}
+const MOST_IMAGES: usize = 256;
+const MOST_IMAGE_DOWNLOADS: usize = 8;
+type ImageAsset = (&'static str, f32);
 
 // Blocks on the download, so only off the main thread.
 pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
-    static ASSETS: Mutex<Option<HashMap<String, (&'static str, f32)>>> = Mutex::new(None);
-    const MOST: usize = 256;
+    static ASSETS: Mutex<Option<HashMap<String, ImageAsset>>> = Mutex::new(None);
     let cached = ASSETS
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -312,10 +348,7 @@ pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     if cached.is_some() {
         return cached;
     }
-    let mut bytes = crate::api::rest::download_https(url)?;
-    if bytes.starts_with(&[0, 0, 1, 0]) {
-        bytes = icon_png(&bytes)?;
-    }
+    let bytes = crate::api::rest::download_https(url)?;
     let extension = match bytes.as_slice() {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, ..] => "jpg",
@@ -325,7 +358,10 @@ pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     };
     let mut assets = ASSETS.lock().unwrap_or_else(|err| err.into_inner());
     let assets = assets.get_or_insert_default();
-    if assets.len() >= MOST {
+    if let Some(&asset) = assets.get(url) {
+        return Some(asset);
+    }
+    if assets.len() >= MOST_IMAGES {
         return None;
     }
     let path = interned_asset(&format!("equicord/notification/{}.{extension}", assets.len())).ok()?;
@@ -335,34 +371,67 @@ pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     Some(asset)
 }
 
-pub fn loaded_image(url: &str) -> Option<(&'static str, f32)> {
-    type Loaded = Option<(&'static str, f32)>;
-    static REQUESTED: Mutex<Option<HashMap<String, Loaded>>> = Mutex::new(None);
-    let mut requested = REQUESTED.lock().unwrap_or_else(|err| err.into_inner());
-    let requested = requested.get_or_insert_default();
-    if let Some(&asset) = requested.get(url) {
-        return asset;
+#[derive(Default)]
+struct ImageRequests {
+    entries: HashMap<String, Option<ImageAsset>>,
+    active: usize,
+    deferred: bool,
+}
+
+impl ImageRequests {
+    fn start(&mut self, url: &str) -> bool {
+        // Reserve space for failures too. A failed URL stays known so a
+        // redraw cannot start another download of the same broken image.
+        if self.entries.len() >= 2 * MOST_IMAGES || self.entries.contains_key(url) {
+            return false;
+        }
+        if self.active >= MOST_IMAGE_DOWNLOADS {
+            self.deferred = true;
+            return false;
+        }
+        self.active += 1;
+        self.entries.insert(url.to_owned(), None);
+        true
     }
-    requested.insert(url.to_owned(), None);
-    let url = url.to_owned();
-    std::thread::spawn(move || {
-        let Some(asset) = image_asset(&url) else {
+
+    fn finish(&mut self, url: &str, asset: Option<ImageAsset>) -> bool {
+        self.active -= 1;
+        if let Some(entry) = self.entries.get_mut(url) {
+            *entry = asset;
+        }
+        std::mem::take(&mut self.deferred) || asset.is_some()
+    }
+}
+
+pub fn loaded_image(url: &str) -> Option<(&'static str, f32)> {
+    static REQUESTED: LazyLock<Mutex<ImageRequests>> = LazyLock::new(Mutex::default);
+    if !url.starts_with("https://") || url.len() > 8192 {
+        return None;
+    }
+    let requests = || REQUESTED.lock().unwrap_or_else(|err| err.into_inner());
+    {
+        let mut requested = requests();
+        if !requested.start(url) {
+            return requested.entries.get(url).copied().flatten();
+        }
+    }
+    let source = url.to_owned();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let asset = image_asset(&source);
+        if !requests().finish(&source, asset) {
             return;
-        };
-        let avatar = url.starts_with("https://cdn.discordapp.com/avatars/");
-        REQUESTED
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get_or_insert_default()
-            .insert(url, Some(asset));
+        }
         // Reaction bars cache their own view, so a workspace redraw alone
         // leaves the fallback initials visible until the next pointer event.
-        if avatar {
+        if asset.is_some() && source.starts_with("https://cdn.discordapp.com/avatars/") {
             crate::plugin_api::message_decorations::request_redraw();
         }
         crate::components::gpui::redraw_workspace();
         let _ = crate::components::gpui::redraw_view();
     });
+    if worker.is_err() {
+        requests().finish(url, None);
+    }
     None
 }
 
@@ -371,6 +440,21 @@ pub fn show_rich(data: &Value) -> Option<u64> {
 }
 
 pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
+    route(data, click, None)
+}
+
+pub(crate) fn active_ids(owner: &str) -> Vec<u64> {
+    let mut ids = card::active_ids(owner);
+    desktop_actions::extend_active(owner, &mut ids);
+    ids
+}
+
+pub(crate) fn show_for(owner: &str, data: &Value) -> Option<u64> {
+    route(data, card::Click::Plugin, Some(owner))
+}
+
+fn route(data: &Value, click: card::Click, owner: Option<&str>) -> Option<u64> {
+    let account = crate::api::state::account_generation();
     let (title, body) = match data.as_str() {
         Some(text) => ("Equicord", text),
         None => (
@@ -386,7 +470,6 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
         corner: match data["toast"]["position"].as_str() {
             Some("top-left") => card::Corner::TopLeft,
             Some("top-right") => card::Corner::TopRight,
-            Some("bottom-center") => card::Corner::BottomCenter,
             Some("bottom-right") => card::Corner::BottomRight,
             _ => card::Corner::BottomLeft,
         },
@@ -409,14 +492,17 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
             _ => !card::focused(),
         };
     if native {
-        desktop::show(
+        if !desktop::show(
             id,
             title,
             body,
             icon.map(str::to_owned),
             image.map(str::to_owned),
             click,
-        );
+            owner,
+        ) {
+            return None;
+        }
         if !card::focused() {
             card::miss();
         }
@@ -432,6 +518,8 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
         return Some(id);
     }
     let card = card::Card {
+        account,
+        owner: owner.map(card::owner),
         id,
         title: if toast.is_some() {
             title.to_owned()
@@ -462,6 +550,7 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
         });
         return Some(id);
     }
+    card::loading(&card);
     std::thread::spawn(move || {
         card::push(card::Card {
             icon: icon.as_deref().and_then(image_asset).map(|(path, _)| path),
@@ -594,18 +683,27 @@ mod tests {
     use crate::utils::pins::Pins;
 
     #[test]
-    fn favicon_keeps_alpha_and_rejects_incomplete_icons() {
-        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-
-        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([23, 37, 51, 128])));
-        let mut ico = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut ico, ImageFormat::Ico).unwrap();
-        let bytes = ico.into_inner();
-        let png = super::icon_png(&bytes).unwrap();
-        assert_eq!(super::aspect(&png), Some(1.0));
-        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), image.to_rgba8());
-        assert!(super::icon_png(&bytes[..16]).is_none());
-        assert!(super::icon_png(&vec![0; (1 << 20) + 1]).is_none());
+    fn image_requests_bound_failed_urls_and_retry_only_deferred_work() {
+        use super::{ImageRequests, MOST_IMAGE_DOWNLOADS, MOST_IMAGES};
+        let mut images = ImageRequests::default();
+        for i in 0..MOST_IMAGE_DOWNLOADS {
+            assert!(images.start(&i.to_string()));
+        }
+        assert!(!images.start("waiting"));
+        assert!(images.finish("0", None));
+        assert!(!images.start("0"));
+        assert!(!images.start("1"));
+        assert!(images.start("waiting"));
+        assert!(images.finish("waiting", Some(("folder.png", 1.0))));
+        for i in MOST_IMAGE_DOWNLOADS + 1..2 * MOST_IMAGES {
+            let url = i.to_string();
+            assert!(images.start(&url));
+            assert!(!images.finish(&url, None));
+        }
+        assert!(!images.start("overflow"));
+        assert!(images.finish("1", Some(("avatar.png", 1.0))));
+        assert_eq!(images.entries["1"], Some(("avatar.png", 1.0)));
+        assert_eq!(images.entries["waiting"], Some(("folder.png", 1.0)));
     }
 
     #[test]
@@ -623,6 +721,33 @@ mod tests {
     }
 
     fn nothing(_app: *mut core::ffi::c_void) {}
+
+    #[test]
+    fn retained_list_redraws_coalesce_independently_of_a_full_function_queue() {
+        let mut functions = Vec::new();
+        for _ in 0..super::MOST_TASKS {
+            super::queue_task(&mut functions, nothing).unwrap();
+        }
+        let rows = super::ListRedraw::new(nothing);
+        let rail = super::ListRedraw::new(nothing);
+        let mut queued = Vec::new();
+        assert!(!rows.enqueue(|| false));
+        for list in [&rows, &rail] {
+            assert!(list.enqueue(|| {
+                queued.push(list);
+                true
+            }));
+            for _ in 0..256 {
+                assert!(!list.enqueue(|| panic!("duplicate list redraw")));
+            }
+        }
+        assert_eq!(super::queue_task(&mut functions, nothing), Err(super::AppRefusal::Full));
+        assert_eq!(queued.len(), 2);
+        for list in queued {
+            list.flush(std::ptr::null_mut());
+            assert!(list.enqueue(|| true));
+        }
+    }
 
     #[test]
     fn a_full_queue_refuses_the_next_task_and_keeps_the_rest() {

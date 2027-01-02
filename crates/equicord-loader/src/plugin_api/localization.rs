@@ -1,4 +1,4 @@
-//! Read labels from the running client's locale assets. Never persist translated strings.
+//! Read plain labels from the running client's locale assets. Never persist translated strings.
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -6,16 +6,6 @@ use crate::utils::image::Image;
 use serde_json::Value;
 
 type Directory = HashMap<String, (usize, usize)>;
-
-pub(super) const ACCOUNT_LABELS: [&str; 7] = [
-    "Switch Accounts",
-    "Add custom status",
-    "Edit custom status",
-    "Online",
-    "Idle",
-    "Do Not Disturb",
-    "Invisible",
-];
 
 // Locate the same path/index directory used by the native asset loader. Different
 // assets can share a payload, so follow the stored index rather than the row number.
@@ -88,32 +78,6 @@ fn lookup(image: &Image, dir: &Directory, locale: &str, request: &Value) -> Valu
     Value::Object(result)
 }
 
-fn placeholders(mut text: &str) -> Option<Vec<&str>> {
-    let mut fields = Vec::new();
-    while let Some(index) = text.find(['{', '}', '$']) {
-        text = &text[index..];
-        let (name, end) = if let Some(field) = text.strip_prefix('{') {
-            (field, '}')
-        } else if let Some(field) = text.strip_prefix("$[](") {
-            (field, ')')
-        } else if text.starts_with('$') {
-            text = &text[1..];
-            continue;
-        } else {
-            return None;
-        };
-        let (field, rest) = name.split_once(end)?;
-        let id = field.strip_suffix(", number").unwrap_or(field);
-        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            return None;
-        }
-        fields.push(&text[..text.len() - rest.len()]);
-        text = rest;
-    }
-    fields.sort_unstable();
-    Some(fields)
-}
-
 fn labels<'a>(source: &'a str, target: &'a str, wanted: &std::collections::HashSet<&str>) -> Vec<(&'a str, &'a str)> {
     if source.matches('\0').count() != target.matches('\0').count() {
         return Vec::new();
@@ -121,8 +85,7 @@ fn labels<'a>(source: &'a str, target: &'a str, wanted: &std::collections::HashS
     source
         .split('\0')
         .zip(target.split('\0'))
-        .filter(|(key, text)| wanted.contains(key) && !text.is_empty())
-        .filter(|(key, text)| placeholders(key).is_some_and(|fields| placeholders(text) == Some(fields)))
+        .filter(|(key, text)| wanted.contains(key) && !text.is_empty() && !text.contains(['{', '}']))
         .collect()
 }
 
@@ -144,77 +107,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_require_the_same_placeholders() {
-        let source = "{username} has $[](countdown) left";
-        let wanted = [source, "Save", "{days, number}d"].into_iter().collect();
-        let target = "$[](countdown) for {username}";
-        assert_eq!(labels(source, target, &wanted), [(source, target)]);
-        assert_eq!(labels("Save", "Speichern", &wanted), [("Save", "Speichern")]);
-        for text in [
-            "{username}",
-            "$[](timer) for {username}",
-            "$[](countdown) {username} {username}",
-            "$[](countdown) {username",
-            "$[](countdown) {username, plural, one {#} other {#}}",
-        ] {
-            assert!(labels(source, text, &wanted).is_empty(), "{text}");
-        }
-        assert!(labels("Save", "{count}", &wanted).is_empty());
-        assert!(labels("Save\0Cancel", "Speichern", &wanted).is_empty());
+    fn locale_slots_preserve_empty_positions_and_reject_incompatible_data() {
+        let wanted = ["Delete", "Reset"].into_iter().collect();
+        assert_eq!(
+            labels("A\0Delete\0Reset", "\0Entfernen\0", &wanted),
+            [("Delete", "Entfernen")]
+        );
+        assert!(labels("Delete\0Reset", "Reset", &wanted).is_empty());
+        assert!(labels("Delete", "{count}", &wanted).is_empty());
     }
 
     #[test]
-    fn account_menu_labels_are_distinct_in_each_locale() {
-        let request = serde_json::json!({"common": ACCOUNT_LABELS});
-        for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
+    fn locale_slots_match_phoenix_assets() {
+        let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let dir = directory(&image).unwrap();
+        let request = serde_json::json!({"common":["Copy Message Link", "Delete"], "shared":["Deleted"]});
+        for key in dir.keys() {
+            let Some(locale) = key.strip_prefix("common/") else {
                 continue;
             };
-            let dir = directory(&image).unwrap_or_else(|| panic!("{fixture}"));
-            for language in dir.keys().filter_map(|path| path.strip_prefix("common/")) {
-                let labels = lookup(&image, &dir, language, &request);
-                let distinct: std::collections::HashSet<_> = labels.as_object().unwrap().values().collect();
-                assert_eq!(distinct.len(), ACCOUNT_LABELS.len(), "{fixture} {language} {labels}");
-            }
+            let values = lookup(&image, &dir, locale, &request);
+            assert!(values["Delete"].is_string(), "{locale}");
+            assert!(values["Deleted"].is_string(), "{locale}");
         }
-    }
-
-    #[test]
-    fn reads_typing_labels_from_locale_assets() {
-        let request = serde_json::json!({"chat": [
-            "**{a}** is typing...", "**{a}** and **{b}** are typing...",
-            "**{a}**, **{b}** and **{c}** are typing...", "**Several people** are typing..."
-        ]});
-        for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
-                continue;
-            };
-            let dir = directory(&image).unwrap_or_else(|| panic!("{fixture}"));
-            assert!(dir.contains_key("chat/en-GB"));
-            for language in dir.keys().filter_map(|path| path.strip_prefix("chat/")) {
-                let labels = lookup(&image, &dir, language, &request);
-                assert_eq!(labels.as_object().unwrap().len(), 4, "{fixture} {language} {labels}");
-            }
-        }
-    }
-
-    #[test]
-    fn reads_timeout_labels_from_locale_assets() {
-        let tooltip = "{username} has $[](countdown) remaining in time-out.";
-        let request = serde_json::json!({
-            "nav": [tooltip],
-            "common": ["{days, number}d", "{hours, number}h", "{minutes, number}m", "{seconds, number}s"]
-        });
-        for fixture in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
-            let Some((_memory, image)) = crate::utils::image::testing::load(fixture) else {
-                continue;
-            };
-            let dir = directory(&image).unwrap_or_else(|| panic!("{fixture}"));
-            for language in ["de", "fr", "ja"] {
-                let labels = lookup(&image, &dir, language, &request);
-                assert_eq!(labels.as_object().unwrap().len(), 5, "{fixture} {language} {labels}");
-                assert_ne!(labels[tooltip], tooltip);
-            }
-        }
+        let de = lookup(&image, &dir, "de", &request);
+        assert_eq!(de["Copy Message Link"], "Nachrichtenlink kopieren");
     }
 }

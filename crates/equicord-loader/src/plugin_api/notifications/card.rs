@@ -1,8 +1,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
@@ -61,6 +61,8 @@ pub struct Toast {
 
 #[derive(Clone)]
 pub struct Card {
+    pub(super) account: u64,
+    pub(super) owner: Option<Weak<str>>,
     pub id: u64,
     pub title: String,
     pub body: String,
@@ -74,19 +76,44 @@ pub struct Card {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ToastTimer(Option<Instant>);
+enum ToastTimer {
+    #[default]
+    Waiting,
+    Running(Instant),
+    Paused(Duration),
+}
 
 impl ToastTimer {
     fn elapsed(self, now: Instant) -> Duration {
-        self.0.map_or(Duration::ZERO, |start| now.duration_since(start))
+        match self {
+            Self::Waiting => Duration::ZERO,
+            Self::Running(start) => now.duration_since(start),
+            Self::Paused(elapsed) => elapsed,
+        }
     }
 
     fn shown(&mut self, now: Instant) {
-        self.0.get_or_insert(now);
+        if matches!(self, Self::Waiting) {
+            *self = Self::Running(now);
+        }
+    }
+
+    fn set_hovered(&mut self, now: Instant, hovered: bool) {
+        match (*self, hovered) {
+            (Self::Running(start), true) => *self = Self::Paused(now.duration_since(start)),
+            (Self::Paused(elapsed), false) => *self = Self::Running(now - elapsed),
+            _ => {}
+        }
+    }
+
+    fn expired(self, now: Instant, limit: Duration) -> bool {
+        !limit.is_zero() && matches!(self, Self::Running(_)) && self.elapsed(now) >= limit
     }
 }
 
 struct State {
+    owners: Vec<Arc<str>>,
+    loading: Vec<(u64, Weak<str>)>,
     cards: VecDeque<Card>,
     toasts: Vec<(Card, ToastTimer)>,
     elapsed: Duration,
@@ -96,6 +123,8 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
+    owners: Vec::new(),
+    loading: Vec::new(),
     cards: VecDeque::new(),
     toasts: Vec::new(),
     elapsed: Duration::ZERO,
@@ -113,16 +142,94 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+// Image downloads can finish after stop and even after a plugin restarts
+// under the same name. Only the current registration owns a strong reference.
+pub(super) fn owner(name: &str) -> Weak<str> {
+    let mut state = state();
+    if let Some(owner) = state.owners.iter().find(|owner| owner.as_ref() == name) {
+        return Arc::downgrade(owner);
+    }
+    let owner = Arc::<str>::from(name);
+    let token = Arc::downgrade(&owner);
+    state.owners.push(owner);
+    token
+}
+
+fn current(card: &Card) -> bool {
+    card.account == crate::api::state::account_generation()
+        && card.owner.as_ref().is_none_or(|owner| owner.strong_count() > 0)
+}
+
+// The image worker owns the card until push moves it into the visible queue.
+pub(super) fn loading(card: &Card) {
+    if let Some(owner) = &card.owner {
+        state().loading.push((card.id, owner.clone()));
+    }
+}
+
+pub(super) fn active_ids(owner: &str) -> Vec<u64> {
+    let state = state();
+    state
+        .cards
+        .iter()
+        .chain(state.toasts.iter().map(|(card, _)| card))
+        .filter(|card| current(card) && card.owner.as_ref().and_then(Weak::upgrade).as_deref() == Some(owner))
+        .map(|card| card.id)
+        .chain(
+            state
+                .loading
+                .iter()
+                .filter_map(|(id, token)| (token.upgrade().as_deref() == Some(owner)).then_some(*id)),
+        )
+        .collect()
+}
+
+pub(crate) fn retire(owner: Option<&str>) {
+    let mut state = state();
+    if let Some(name) = owner {
+        state.owners.retain(|entry| entry.as_ref() != name);
+    } else {
+        state.owners.clear();
+        state.missed = 0;
+    }
+    let count = state.cards.len() + state.toasts.len();
+    if state.cards.front().is_some_and(|card| !current(card)) {
+        state.drawn = false;
+        state.elapsed = Duration::ZERO;
+        HOVERED.store(false, Ordering::Relaxed);
+    }
+    state.cards.retain(current);
+    state.toasts.retain(|(card, _)| current(card));
+    if count == state.cards.len() + state.toasts.len() {
+        return;
+    }
+    let hovered = TOAST_HOVERED.load(Ordering::Relaxed);
+    if !state.toasts.iter().any(|(card, _)| card.id == hovered) {
+        TOAST_HOVERED.store(0, Ordering::Relaxed);
+    }
+    drop(state);
+    redraw();
+}
+
 #[cfg(windows)]
 pub fn focused() -> bool {
+    foreground_window().is_some()
+}
+
+#[cfg(windows)]
+pub(crate) fn foreground_window() -> Option<usize> {
     unsafe extern "system" {
         fn GetForegroundWindow() -> *mut c_void;
         fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
     }
     let mut process = 0;
     // SAFETY: GetForegroundWindow may return null, which GetWindowThreadProcessId tolerates.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
+    let window = unsafe {
+        let window = GetForegroundWindow();
+        GetWindowThreadProcessId(window, &mut process);
+        window
+    };
+    (process == std::process::id()).then_some(window as usize)
 }
 
 #[cfg(not(windows))]
@@ -143,12 +250,18 @@ fn timeout() -> Duration {
     Duration::from_millis(millis.unwrap_or(DEFAULT_TIMEOUT))
 }
 
-fn emit(event: &str, id: u64) {
-    crate::bridge::dispatch_event(event, json!({ "id": id }));
+fn emit(event: &str, id: u64, account: u64) {
+    crate::bridge::dispatch_account_event(event, json!({ "id": id }), account);
 }
 
 pub fn push(card: Card) {
     let mut state = state();
+    if let Some(index) = state.loading.iter().position(|(id, _)| *id == card.id) {
+        state.loading.swap_remove(index);
+    }
+    if !current(&card) {
+        return;
+    }
     let mut dropped = Vec::new();
     if let Some(toast) = card.toast {
         state.toasts.push((card, ToastTimer::default()));
@@ -174,7 +287,7 @@ pub fn push(card: Card) {
     tick(&mut state);
     drop(state);
     for card in dropped {
-        emit(CLOSE_EVENT, card.id);
+        emit(CLOSE_EVENT, card.id, card.account);
     }
     redraw();
     super::wake();
@@ -201,7 +314,11 @@ fn close(id: u64, context_menu: bool) -> Option<Card> {
     if let Some(at) = state.toasts.iter().position(|(card, _)| card.id == id) {
         let (card, _) = state.toasts.remove(at);
         drop(state);
-        crate::bridge::dispatch_event(CLOSE_EVENT, json!({ "id": id, "contextMenu": context_menu }));
+        crate::bridge::dispatch_account_event(
+            CLOSE_EVENT,
+            json!({ "id": id, "contextMenu": context_menu }),
+            card.account,
+        );
         redraw();
         return Some(card);
     }
@@ -217,7 +334,11 @@ fn close(id: u64, context_menu: bool) -> Option<Card> {
         tick(&mut state);
     }
     drop(state);
-    crate::bridge::dispatch_event(CLOSE_EVENT, json!({ "id": card.id, "contextMenu": context_menu }));
+    crate::bridge::dispatch_account_event(
+        CLOSE_EVENT,
+        json!({ "id": card.id, "contextMenu": context_menu }),
+        card.account,
+    );
     redraw();
     Some(card)
 }
@@ -259,33 +380,35 @@ fn tick(state: &mut State) {
             let passed = last.elapsed();
             last = Instant::now();
             let mut state = self::state();
-            let hovered = TOAST_HOVERED.load(Ordering::Relaxed);
             let mut expired = Vec::new();
+            let mut repaint = false;
             let now = Instant::now();
-            state.toasts.retain_mut(|(card, timer)| {
+            state.toasts.retain(|(card, timer)| {
+                if matches!(timer, ToastTimer::Waiting) {
+                    repaint = true;
+                    return true;
+                }
+                if card.permanent || matches!(timer, ToastTimer::Paused(_)) {
+                    return true;
+                }
                 let limit = card.toast.and_then(|toast| toast.timeout).unwrap_or_else(timeout);
-                if card.id == hovered {
-                    timer.0 = timer.0.map(|_| now);
+                repaint |= !limit.is_zero();
+                if !timer.expired(now, limit) {
                     return true;
                 }
-                if card.permanent || limit.is_zero() {
-                    return true;
-                }
-                if timer.elapsed(now) < limit {
-                    return true;
-                }
-                expired.push(card.id);
+                expired.push((card.id, card.account));
                 false
             });
-            if !state.toasts.is_empty() || !expired.is_empty() {
+            if repaint {
                 drop(state);
-                for id in expired {
-                    emit(CLOSE_EVENT, id);
+                for (id, account) in expired {
+                    emit(CLOSE_EVENT, id, account);
                 }
                 redraw();
                 state = self::state();
             }
             if state.missed > 0 && focused() {
+                let account = crate::api::state::account_generation();
                 let missed = std::mem::take(&mut state.missed);
                 drop(state);
                 let style = settings_model::value("notifications.useNative");
@@ -294,6 +417,8 @@ fn tick(state: &mut State) {
                     && style.as_ref().and_then(|v| v.as_str()) == Some("never")
                 {
                     push(Card {
+                        account,
+                        owner: None,
                         id: super::next_id(),
                         title: "WHILE YOU WERE AWAY".to_owned(),
                         body: format!("{missed} notifications received"),
@@ -316,10 +441,16 @@ fn tick(state: &mut State) {
                 continue;
             };
             let (id, permanent) = (card.id, card.permanent);
-            let limit = timeout();
-            if !state.drawn || permanent || limit.is_zero() || HOVERED.load(Ordering::Relaxed) {
+            if !state.drawn {
                 drop(state);
                 redraw();
+                continue;
+            }
+            if permanent || HOVERED.load(Ordering::Relaxed) {
+                continue;
+            }
+            let limit = timeout();
+            if limit.is_zero() {
                 continue;
             }
             state.elapsed += passed;
@@ -341,8 +472,11 @@ fn on_click(id: [u64; 2], _app: *mut c_void) {
         return;
     };
     drop(state);
+    if !current(&card) {
+        return;
+    }
     match card.click {
-        Click::Plugin => emit(CLICK_EVENT, card.id),
+        Click::Plugin => emit(CLICK_EVENT, card.id, card.account),
         Click::Log => crate::components::settings::tabs::equicord::open_notification_log(),
         Click::Restart => crate::patches::relaunch::request(),
     }
@@ -361,7 +495,12 @@ fn on_hover(_hovered: bool, _app: *mut c_void) {
     redraw();
 }
 
-fn on_toast_hover(_id: u64, _hovered: bool, _app: *mut c_void) {
+fn on_toast_hover(id: u64, hovered: bool, _app: *mut c_void) {
+    let now = Instant::now();
+    // Entering a neighbouring toast can replace the hovered ID without a separate leave event.
+    for (card, timer) in &mut state().toasts {
+        timer.set_hovered(now, hovered && card.id == id);
+    }
     redraw();
 }
 
@@ -588,7 +727,9 @@ pub fn overlay() -> Vec<[u64; 4]> {
             shown.extend(
                 toasts
                     .iter()
-                    .filter(|(card, timer)| timer.0.is_none() && card.toast.is_some_and(|toast| toast.corner == corner))
+                    .filter(|(card, timer)| {
+                        matches!(timer, ToastTimer::Waiting) && card.toast.is_some_and(|toast| toast.corner == corner)
+                    })
                     .map(|(card, _)| card.id),
             );
         }
@@ -617,6 +758,58 @@ mod tests {
     use crate::utils::pins::{Offset, Pins};
 
     #[test]
+    fn notification_cards_revoke_pending_images_on_unload_and_account_change() {
+        use super::*;
+
+        let _guard = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        crate::api::state::reset();
+        let make = |id, name| Card {
+            id,
+            account: crate::api::state::account_generation(),
+            owner: Some(owner(name)),
+            title: String::new(),
+            body: String::new(),
+            icon: None,
+            image: None,
+            color: None,
+            permanent: true,
+            dismiss_on_click: true,
+            click: Click::Plugin,
+            toast: None,
+        };
+        let pending = make(1, "First");
+        loading(&pending);
+        push(make(2, "First"));
+        push(make(3, "Second"));
+        push(Card {
+            toast: Some(Toast {
+                corner: Corner::TopRight,
+                opacity: 1.,
+                timeout: None,
+                limit: 3,
+            }),
+            ..make(4, "First")
+        });
+        assert_eq!(active_ids("First"), [2, 4, 1]);
+        assert_eq!(active_ids("Second"), [3]);
+        state().drawn = true;
+        retire(Some("First"));
+        assert!(!state().drawn);
+        assert!(state().toasts.is_empty());
+        let replacement = make(5, "First");
+        assert!(active_ids("First").is_empty());
+        push(pending);
+        assert!(state().loading.is_empty());
+        push(replacement.clone());
+        assert_eq!(state().cards.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 5]);
+        crate::api::state::reset();
+        push(replacement);
+        assert!(state().cards.is_empty());
+    }
+
+    #[test]
     fn a_toast_starts_timing_on_its_first_frame() {
         use std::time::{Duration, Instant};
 
@@ -626,6 +819,44 @@ mod tests {
         timer.shown(first);
         timer.shown(first + Duration::from_secs(1));
         assert_eq!(timer.elapsed(first + Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn hovering_a_toast_preserves_its_remaining_timeout_and_progress() {
+        use std::time::{Duration, Instant};
+
+        let mut timer = super::ToastTimer::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let limit = Duration::from_secs(5);
+        timer.shown(start);
+        timer.set_hovered(at(2), true);
+        timer.shown(at(3));
+        timer.set_hovered(at(4), true);
+        assert_eq!(timer.elapsed(at(7)), Duration::from_secs(2));
+        assert!(!timer.expired(at(7), limit));
+        timer.set_hovered(at(7), false);
+        timer.set_hovered(at(8), false);
+        assert!(!timer.expired(at(9), limit));
+        assert!(timer.expired(at(10), limit));
+        assert!(!timer.expired(at(10), Duration::ZERO));
+    }
+
+    #[test]
+    fn moving_between_toasts_resumes_only_the_previous_timer() {
+        use std::time::{Duration, Instant};
+
+        let mut timers = [super::ToastTimer::default(); 2];
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for timer in &mut timers {
+            timer.shown(start);
+        }
+        timers[0].set_hovered(at(1), true);
+        timers[0].set_hovered(at(3), false);
+        timers[1].set_hovered(at(3), true);
+        assert!(timers[0].expired(at(6), Duration::from_secs(4)));
+        assert_eq!(timers[1].elapsed(at(6)), Duration::from_secs(3));
     }
 
     #[test]

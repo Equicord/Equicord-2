@@ -4,7 +4,9 @@
 // table and `collect_built_in_commands`.
 
 use crate::utils::intern::Interner;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +26,8 @@ const BUILT_IN_STRIDE: usize = 0x58;
 const COMMAND_SIZES: [usize; 2] = [0x238, 0xa0];
 const FIRST_EQUICORD_ID: u8 = 32;
 const MAX_EQUICORD_COMMANDS: usize = 220;
+const MAX_OPTIONS: usize = 25;
+const MAX_VALUE_BYTES: usize = 64 << 10;
 const STRING: u8 = 3;
 const ATTACHMENT: u8 = 11;
 const UNKNOWN_COMMAND: usize = 0x11;
@@ -98,6 +102,7 @@ struct BuiltInIterHead {
 struct CachedTable {
     version: u64,
     commands: Arc<Vec<BuiltInCommand>>,
+    attachments: bool,
 }
 
 static CACHED: Mutex<Option<CachedTable>> = Mutex::new(None);
@@ -109,14 +114,25 @@ const MOST_OPTION_SETS: usize = 256;
 static COMMAND_TEXTS: Interner = Interner::new("command names", MOST_COMMAND_TEXTS, MOST_COMMAND_TEXT_BYTES);
 
 // Choices are offered as STRING, Phoenix reads choice sets from its own tables.
-/// The options Phoenix shows for `entry`, or `None` when they do not all fit, so a command never loses one.
-fn options_of(entry: &commands::CommandEntry) -> Option<&'static [BuiltInOption]> {
-    static SETS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-    static OPTIONS: Mutex<Option<std::collections::HashMap<String, &'static [BuiltInOption]>>> = Mutex::new(None);
-    let mut shown: Vec<(&str, String, bool, u8)> = match entry.options.first() {
+fn shown_options(entry: &commands::CommandEntry, attachments: bool) -> Option<Vec<(&str, String, bool, u8)>> {
+    if entry.options.len() > MAX_OPTIONS {
+        return None;
+    }
+    let mut names = HashSet::new();
+    if entry
+        .options
+        .iter()
+        .any(|option| !is_valid_command_name(&option.name) || !names.insert(&option.name))
+    {
+        return None;
+    }
+    match entry.options.first() {
         Some(first) if first.kind == commands::SUB_COMMAND => {
+            if !entry.options.iter().all(|option| option.kind == commands::SUB_COMMAND) {
+                return None;
+            }
             let names: Vec<&str> = entry.options.iter().map(|option| option.name.as_str()).collect();
-            vec![("subcommand", names.join(", "), true, STRING)]
+            Some(vec![("subcommand", names.join(", "), true, STRING)])
         }
         Some(_) => entry
             .options
@@ -124,18 +140,25 @@ fn options_of(entry: &commands::CommandEntry) -> Option<&'static [BuiltInOption]
             .map(|option| {
                 let kind = match option.kind {
                     4..=10 if !option.choices => option.kind,
-                    ATTACHMENT if CONVERT_TRAMP.load(Ordering::Acquire) != 0 => ATTACHMENT,
-                    _ => STRING,
+                    ATTACHMENT if attachments => ATTACHMENT,
+                    3..=10 => STRING,
+                    _ => return None,
                 };
-                (option.name.as_str(), option.description.clone(), option.required, kind)
+                Some((option.name.as_str(), option.description.clone(), option.required, kind))
             })
             .collect(),
         None if entry.usage.trim() != format!("/{}", entry.name) => {
-            vec![("args", entry.usage.trim().to_owned(), false, STRING)]
+            Some(vec![("args", entry.usage.trim().to_owned(), false, STRING)])
         }
-        None => Vec::new(),
-    };
-    shown.retain(|(name, _, _, _)| is_valid_command_name(name));
+        None => Some(Vec::new()),
+    }
+}
+
+/// Never turn a file option into a free-text path if the native converter was unavailable.
+fn options_of(entry: &commands::CommandEntry) -> Option<&'static [BuiltInOption]> {
+    static SETS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+    static OPTIONS: Mutex<Option<std::collections::HashMap<String, &'static [BuiltInOption]>>> = Mutex::new(None);
+    let shown = shown_options(entry, CONVERT_TRAMP.load(Ordering::Acquire) != 0)?;
     let key = format!("{shown:?}");
     let mut guard = OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
@@ -185,9 +208,11 @@ fn is_valid_command_name(name: &str) -> bool {
 
 fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInCommand>>> {
     let ver = commands::version();
+    let attachments = CONVERT_TRAMP.load(Ordering::Acquire) != 0;
     if let Ok(guard) = CACHED.lock()
         && let Some(ref cached) = *guard
         && cached.version == ver
+        && cached.attachments == attachments
     {
         return Some(cached.commands.clone());
     }
@@ -220,7 +245,10 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
             continue;
         }
         let (Ok(name), Some(opts)) = (COMMAND_TEXTS.get(&cmd.name), options_of(&cmd)) else {
-            log(&format!("commands: /{} is left out, its texts do not fit", cmd.name));
+            log(&format!(
+                "commands: /{} is left out, its text or options are unsupported",
+                cmd.name
+            ));
             continue;
         };
         existing_names.insert(cmd.name.clone());
@@ -251,6 +279,7 @@ fn combined_table(orig_start: usize, orig_end: usize) -> Option<Arc<Vec<BuiltInC
     if let Ok(mut guard) = CACHED.lock() {
         *guard = Some(CachedTable {
             version: ver,
+            attachments,
             commands: arc.clone(),
         });
     }
@@ -381,72 +410,138 @@ extern "C" fn eq_rewrite_command_post(ptr: *const u8, len: usize, out: *mut [usi
     }));
 }
 
-fn native_args(name: *const u8, name_len: usize, options: *const [usize; 3]) -> Option<(String, serde_json::Value)> {
-    if name.is_null() || options.is_null() || name_len > 64 {
+// The option builder moves the converter's String into the executor's TypedOption.
+// Keep just the allocation identity and a fingerprint on this thread until that call.
+// A STRING submitted under an old command schema must never become a local upload.
+#[derive(PartialEq)]
+struct Converted {
+    address: usize,
+    fingerprint: u64,
+    account: u64,
+    version: u64,
+}
+
+impl Converted {
+    fn new(address: usize, path: &str) -> Self {
+        let mut hash = DefaultHasher::new();
+        path.hash(&mut hash);
+        Self {
+            address,
+            fingerprint: hash.finish(),
+            account: crate::api::state::account_generation(),
+            version: commands::version(),
+        }
+    }
+}
+
+thread_local! {
+    static CONVERTED: RefCell<Vec<Converted>> = const { RefCell::new(Vec::new()) };
+}
+
+fn native_args(name: *const u8, name_len: usize, options: *const [usize; 3]) -> Option<commands::native::Pending> {
+    let converted = CONVERTED.take();
+    let attachments = CONVERT_TRAMP.load(Ordering::Acquire) != 0;
+    read_args(name, name_len, options, &converted, attachments)
+}
+
+fn read_args(
+    name: *const u8,
+    name_len: usize,
+    options: *const [usize; 3],
+    converted: &[Converted],
+    attachments: bool,
+) -> Option<commands::native::Pending> {
+    if name.is_null() || options.is_null() || !options.is_aligned() || name_len == 0 || name_len > 32 {
         return None;
     }
     // SAFETY: the executor's command name is a UTF-8 slice of `name_len` bytes.
     let name = std::str::from_utf8(unsafe { std::slice::from_raw_parts(name, name_len) }).ok()?;
-    if !commands::has_command(name) {
+    let entry = commands::entry(name)?;
+    let shown = shown_options(&entry, attachments)?;
+    let mut pending = commands::native::Pending::new(&entry);
+
+    // SAFETY: the executor receives &Vec<TypedOption> (capacity, pointer, length).
+    let [capacity, ptr, len] = unsafe { *options };
+    let ptr = ptr as *const [usize; 6];
+    if len > capacity || len > shown.len() || len != 0 && (ptr.is_null() || !ptr.is_aligned()) {
         return None;
     }
-    // SAFETY: `options` is the executor's `&Vec<TypedOption>` (cap, ptr, len), elements of 0x30 bytes:
-    // name String at +0 and the value at +0x18, a String or `1 << 63` plus the variant (integer, number, boolean, user,
-    // channel, role, mentionable) with the payload at +0x20.
-    let [_, ptr, len] = unsafe { *options };
-    let elements = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr as *const [usize; 6], len) }
-    };
-    let text =
-        |ptr: usize, len: usize| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)) };
-    let entry = commands::all_entries().into_iter().find(|entry| entry.name == name)?;
-    let attachments: Vec<&str> = entry
-        .options
-        .iter()
-        .filter(|option| option.kind == ATTACHMENT)
-        .map(|option| option.name.as_str())
-        .collect();
-    let mut full = format!("/{name}");
-    let mut args = Vec::with_capacity(elements.len());
-    for &[_, name_ptr, name_len, tag, payload, string_len] in elements {
-        let option = text(name_ptr, name_len);
-        let mut arg = serde_json::json!({ "name": option });
-        let value = match tag.checked_sub(NICHE) {
-            None if attachments.iter().any(|attachment| *attachment == option) => {
-                let path = std::path::PathBuf::from(&*text(payload, string_len));
-                let filename = path
-                    .file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                let id = commands::NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed) + 1;
-                arg["upload"] = serde_json::json!({
-                    "id": id,
-                    "filename": filename,
-                    "size": std::fs::metadata(&path).map_or(0, |meta| meta.len()),
-                });
-                let mut uploads = commands::UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-                if uploads.len() >= commands::MOST_UPLOADS {
-                    uploads.remove(0);
-                }
-                uploads.push((id, entry.owner.clone(), path));
-                serde_json::json!(filename)
+    // SAFETY: each 48-byte option starts with a String followed by either a second String or
+    // a niche tag and its payload. Read just the initialized fields for each variant.
+    let mut seen = HashSet::new();
+    for i in 0..len {
+        let fields = unsafe { ptr.add(i).cast::<usize>() };
+        let word = |index: usize| unsafe { *fields.add(index) };
+        let string = |index, limit| {
+            let capacity = word(index);
+            let text = word(index + 1) as *const u8;
+            let len = word(index + 2);
+            if len > limit || len > capacity || text.is_null() {
+                return None;
             }
-            None => serde_json::json!(text(payload, string_len)),
-            Some(0) => serde_json::json!(payload as i64),
-            Some(1) => serde_json::json!(f64::from_bits(payload as u64)),
-            Some(2) => serde_json::json!(payload as u8 != 0),
-            Some(3..=6) => serde_json::json!(payload.to_string()),
-            Some(_) => return None,
+            // SAFETY: the selected String is live for the duration of the executor call.
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
         };
-        full = match &value {
-            serde_json::Value::String(value) => format!("{full} {value}"),
-            value => format!("{full} {value}"),
+        let name = string(0, 32)?;
+        let &(_, _, _, kind) = shown.iter().find(|(option, ..)| *option == name)?;
+        if !seen.insert(name) {
+            return None;
+        }
+        let mut arg = serde_json::json!({ "name": name });
+        let tag = word(3).checked_sub(NICHE);
+        let value = match (tag, kind) {
+            (None, STRING | ATTACHMENT) => {
+                let text = string(3, MAX_VALUE_BYTES)?;
+                let picked = converted.iter().find(|file| file.address == word(4));
+                if kind == ATTACHMENT {
+                    if picked? != &Converted::new(word(4), text) {
+                        return None;
+                    }
+                    let path = std::path::PathBuf::from(text);
+                    if !path.is_absolute() {
+                        return None;
+                    }
+                    let filename = path.file_name()?.to_str()?.to_owned();
+                    let id = pending.file(path);
+                    arg["upload"] = serde_json::json!({ "id": id, "filename": filename });
+                    serde_json::json!(filename)
+                } else if picked.is_none() {
+                    serde_json::json!(text)
+                } else {
+                    return None;
+                }
+            }
+            (Some(0), 4) => serde_json::json!(word(4) as i64),
+            (Some(1), 10) => {
+                let value = f64::from_bits(word(4) as u64);
+                if !value.is_finite() {
+                    return None;
+                }
+                serde_json::json!(value)
+            }
+            // Only the first byte of the boolean payload is initialized.
+            (Some(2), 5) => serde_json::json!(unsafe { *fields.add(4).cast::<u8>() } != 0),
+            (Some(tag @ 3..=6), 6..=9) if tag + 3 == usize::from(kind) => serde_json::json!(word(4).to_string()),
+            _ => return None,
         };
+        pending.text.push(' ');
+        match &value {
+            serde_json::Value::String(text) => pending.text.push_str(text),
+            other => pending.text.push_str(&other.to_string()),
+        }
+        if pending.text.len() > MAX_VALUE_BYTES {
+            return None;
+        }
         arg["value"] = value;
-        args.push(arg);
+        pending.args.push(arg);
     }
-    Some((full, serde_json::Value::Array(args)))
+    if shown
+        .iter()
+        .any(|(name, _, required, _)| *required && !seen.contains(name))
+    {
+        return None;
+    }
+    Some(pending)
 }
 
 type Execute = extern "C-unwind" fn(*mut [usize; 10], usize, usize, *const u8, usize, usize, *const [usize; 3]);
@@ -466,16 +561,38 @@ extern "C-unwind" fn execute_detour(
     // SAFETY: set before the entry is patched.
     let original: Execute = unsafe { std::mem::transmute(EXECUTE_TRAMP.load(Ordering::Acquire)) };
     original(out, ctx, other, name, name_len, state, options);
-    // SAFETY: `out` is the executor's result: an error tag at word 0, or `-2` and the action at word 1.
-    let Some((full, args)) = native.filter(|_| unsafe { (*out)[0] } == UNKNOWN_COMMAND) else {
+    // SAFETY: the executor initialized its 10-word result slot. Only the tag is inspected on error.
+    if let Some(pending) = native
+        && crate::patches::gateway::allocator() != 0
+    {
+        unsafe { finish_command(out, pending, phoenix_string) };
+    }
+}
+
+/// SAFETY: out points at Phoenix's live result slot and alloc must return Phoenix-owned text.
+unsafe fn finish_command(
+    out: *mut [usize; 10],
+    pending: commands::native::Pending,
+    alloc: impl FnOnce(&str) -> Option<(usize, usize)>,
+) {
+    // SAFETY: UNKNOWN_COMMAND owns nothing. Preserve every native success and other error.
+    if unsafe { (*out)[0] } != UNKNOWN_COMMAND {
         return;
-    };
-    let Some((cap, text)) = phoenix_string(&full) else {
+    }
+    let len = pending.text.len();
+    let mut allocation = None;
+    let published = pending.publish(|full| {
+        allocation = Some(alloc(full)?);
+        Some(())
+    });
+    let Some((cap, text)) = allocation else { return };
+    if published.is_none() {
+        // SAFETY: the registration changed during allocation. The string was never transferred.
+        unsafe { crate::patches::gateway::free(text, cap) };
         return;
-    };
-    // SAFETY: `UNKNOWN_COMMAND` owns nothing, so the slot is overwritten with the send text action.
-    unsafe { *out = [usize::MAX - 1, 0, cap, text, full.len(), 0, 0, 0, 0, 0] };
-    commands::set_native_args(full, args);
+    }
+    // SAFETY: the result slot is live and Phoenix will consume the allocated string.
+    unsafe { *out = [usize::MAX - 1, 0, cap, text, len, 0, 0, 0, 0, 0] };
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -533,7 +650,10 @@ extern "C-unwind" fn convert_detour(
     // SAFETY: `option` is Phoenix's option descriptor with its kind byte at `KIND_OFFSET`, `ptr..ptr+len` the typed
     // UTF-8 value.
     let path = unsafe {
-        (!option.is_null() && !ptr.is_null() && *option.add(KIND_OFFSET.load(Ordering::Relaxed)) == ATTACHMENT)
+        (!option.is_null()
+            && !ptr.is_null()
+            && len <= MAX_VALUE_BYTES
+            && *option.add(KIND_OFFSET.load(Ordering::Relaxed)) == ATTACHMENT)
             .then(|| std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).ok())
             .flatten()
             .map(str::trim)
@@ -542,6 +662,12 @@ extern "C-unwind" fn convert_detour(
     if let Some(path) = path
         && let Some((cap, copy)) = phoenix_string(path)
     {
+        CONVERTED.with_borrow_mut(|files| {
+            if files.len() >= MAX_OPTIONS {
+                files.remove(0);
+            }
+            files.push(Converted::new(copy, path));
+        });
         // SAFETY: `out` is the converter's result slot, `-2` and a String is Ok(String).
         unsafe { *out = [usize::MAX - 1, cap, copy, path.len()] };
         return out;
@@ -1036,6 +1162,118 @@ mod tests {
     use super::*;
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins};
+
+    #[test]
+    fn typed_picker_requires_real_attachment_conversion_and_preserves_native_results() {
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let name = "test_pickfile";
+        let owner = "TestPicker";
+        let definition = serde_json::json!({"options":[{"name":"file","type":11,"required":true}]});
+        assert!(commands::register(owner, name, &definition));
+        let entry = commands::entry(name).unwrap();
+        assert!(shown_options(&entry, false).is_none());
+        assert_eq!(shown_options(&entry, true).unwrap()[0].3, ATTACHMENT);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let text = path.to_str().unwrap();
+        let field = [
+            4,
+            b"file".as_ptr() as usize,
+            4,
+            text.len(),
+            text.as_ptr() as usize,
+            text.len(),
+        ];
+        let header = [1, field.as_ptr() as usize, 1];
+        let parse = |converted: &[Converted]| read_args(name.as_ptr(), name.len(), &header, converted, true);
+        assert!(parse(&[]).is_none());
+        assert!(parse(&[Converted::new(field[4], "other")]).is_none());
+        let selected = [Converted::new(field[4], text)];
+        let read = || parse(&selected).unwrap();
+        let contents = "/test_pickfile Cargo.toml";
+        assert_eq!(read().text, contents);
+        for tag in [usize::MAX - 1, UNKNOWN_COMMAND + 1, UNKNOWN_COMMAND] {
+            let mut out = [tag; 10];
+            let pending = read();
+            let id = pending.args[0]["upload"]["id"].as_u64().unwrap() as u32;
+            // SAFETY: the test slot is valid. Failing allocation leaves it untouched.
+            unsafe {
+                finish_command(&mut out, pending, |_| {
+                    assert_eq!(tag, UNKNOWN_COMMAND);
+                    None
+                })
+            };
+            assert_eq!(out, [tag; 10]);
+            assert!(commands::take_native_args(owner, contents).is_none());
+            assert!(commands::upload_path(owner, id).is_none());
+        }
+        let pending = read();
+        let id = pending.args[0]["upload"]["id"].as_u64().unwrap() as u32;
+        pending.publish(|_| Some(())).unwrap();
+        assert!(commands::upload_path(owner, id).is_none());
+        assert!(commands::take_native_args("Other", contents).is_none());
+        let args = commands::take_native_args(owner, contents).unwrap();
+        assert!(!args.contains("equicord-loader"));
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args[0]["value"], "Cargo.toml");
+        assert_eq!(args[0]["upload"]["size"], path.metadata().unwrap().len());
+        assert!(commands::take_native_args(owner, contents).is_none());
+        assert_eq!(commands::upload_path(owner, id).as_deref(), Some(path.as_path()));
+        assert!(commands::upload_path("Other", id).is_none());
+        assert!(commands::store_chunk(owner, id, 5, vec![1, 2]).is_some());
+        let stale = read();
+        commands::clear_owner(owner);
+        assert!(commands::register(owner, name, &definition));
+        assert!(stale.publish(|_| Some(())).is_none());
+        assert!(commands::upload_path(owner, id).is_none());
+        assert!(commands::take_chunk(owner, 5).is_empty());
+        assert!(commands::store_chunk(owner, id, 5, vec![1, 2]).is_none());
+        assert!(parse(&selected).is_none());
+        commands::clear_owner(owner);
+    }
+
+    #[test]
+    fn typed_picker_rejects_malformed_options_before_dereferencing_values() {
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let name = "test_typed";
+        let owner = "TypedOptions";
+        let opts = serde_json::json!({"options":[{"name":"arg","type":3,"required":true},{"name":"count","type":4}]});
+        assert!(commands::register(owner, name, &opts));
+        let parse = |header: [usize; 3]| read_args(name.as_ptr(), name.len(), &header, &[], true);
+        let text = [3, b"arg".as_ptr() as usize, 3, 4, b"text".as_ptr() as usize, 4];
+        let ptr = text.as_ptr() as usize;
+        assert!(parse([0, 0, 0]).is_none());
+        assert!(parse([0, ptr, 1]).is_none());
+        assert!(parse([1, 0, 1]).is_none());
+        assert!(parse([1, ptr + 1, 1]).is_none());
+        assert!(parse([3, ptr, 3]).is_none());
+        for (index, bad) in [
+            (0, 2),
+            (1, 0),
+            (2, 33),
+            (3, 1),
+            (3, NICHE),
+            (4, 0),
+            (5, MAX_VALUE_BYTES + 1),
+        ] {
+            let mut malformed = text;
+            malformed[index] = bad;
+            assert!(parse([1, malformed.as_ptr() as usize, 1]).is_none());
+        }
+        let duplicate = [text, text];
+        assert!(parse([2, duplicate.as_ptr() as usize, 2]).is_none());
+        let good = [text, [5, b"count".as_ptr() as usize, 5, NICHE, 42, 0]];
+        let pending = parse([2, good.as_ptr() as usize, 2]).unwrap();
+        assert_eq!(pending.text, "/test_typed text 42");
+        assert_eq!(pending.args[1]["value"], 42);
+        pending.publish(|_| Some(())).unwrap();
+        assert!(commands::take_native_args(owner, "/test_typed changed").is_none());
+        assert!(commands::take_native_args(owner, "/test_typed text 42").is_none());
+        commands::clear_owner(owner);
+    }
 
     #[test]
     fn locates_builtin_slash_command_collector() {

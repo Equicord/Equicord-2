@@ -7,6 +7,8 @@ import { definePluginSettings, Settings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, RelationshipStore, SelectedChannelStore, UserStore, VoiceActions } from "@api/Stores";
 import { getLegacyUserSetting, getUserSettingLazy, updateUserSettings } from "@api/UserSettings";
+import { canSetStreamQuality, getStreamOf, setStreamQuality } from "@api/Voice";
+import { canStartVoiceRecording, getVoiceRecorderPhase, toggleVoiceRecording } from "@api/VoiceRecording";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
@@ -59,6 +61,12 @@ function openSettingsPage(title: string) {
     if (!openEquicordSettings?.(title)) showToast?.("Could not open " + title + ".", "danger");
 }
 
+const streamQualities: [string, { frameRate?: number; resolution?: number; }][] = [
+    ["15 FPS", { frameRate: 15 }], ["30 FPS", { frameRate: 30 }], ["60 FPS", { frameRate: 60 }],
+    ["720p", { resolution: 720 }], ["1080p", { resolution: 1080 }], ["1440p", { resolution: 1440 }],
+    ["Source resolution", { resolution: 0 }],
+];
+let pendingQuality: { channelId: string; label: string; } | undefined;
 const statuses = [["online", "Online"], ["idle", "Idle"], ["dnd", "Do Not Disturb"], ["invisible", "Invisible"]];
 const themes = [["light", "Light"], ["darker", "Ash"], ["dark", "Dark"], ["midnight", "Onyx"]];
 let palette: Equicord.CustomModalHandle | undefined;
@@ -221,6 +229,46 @@ function onKeyDown(event: KeyboardEvent) {
         };
     }
     if (openChannel) items.push(dmCommand(false));
+    const recordIn = canStartVoiceRecording() ? SelectedChannelStore.getChannelId() : null;
+    if (recordIn) {
+        const recording = getVoiceRecorderPhase(recordIn) === "recording";
+        items.push({
+            id: "discord.voiceRecording",
+            section: "Discord",
+            label: recording ? "Stop Voice Message Recording" : "Record Voice Message",
+            keywords: "voice message record microphone audio",
+            run() {
+                closePalette();
+                // Phoenix records in the focused chat input, so run after the palette returns focus.
+                setTimeout(() => {
+                    if (!toggleVoiceRecording(recordIn)) showToast?.("Focus the chat input to record a voice message.", "danger");
+                }, 0);
+            },
+        });
+    }
+    const me = UserStore.getCurrentUser()?.id;
+    const stream = me && canSetStreamQuality() ? getStreamOf(me) : null;
+    if (stream) {
+        items.push({
+            id: "discord.streamQuality",
+            section: "Discord",
+            label: "Set Stream Quality",
+            keywords: "stream screenshare go live fps frame rate resolution quality",
+            page: () => ({
+                placeholder: "Search stream qualities...",
+                items: streamQualities.map(([label, quality]) => ({
+                    label,
+                    run() {
+                        if (!setStreamQuality(stream.channelId, quality)) {
+                            showToast?.("You are not streaming here.", "danger");
+                            return;
+                        }
+                        pendingQuality = { channelId: stream.channelId, label };
+                    },
+                })),
+            }),
+        });
+    }
     items.push(
         { id: "discord.toggleMute", section: "Discord", label: "Toggle Mute", keywords: "mute microphone voice", run: VoiceActions.toggleSelfMute },
         { id: "discord.toggleDeafen", section: "Discord", label: "Toggle Deafen", keywords: "deafen audio voice", run: VoiceActions.toggleSelfDeaf },
@@ -797,5 +845,15 @@ definePlugin({
     stop() {
         removeKeyListener("keydown", onKeyDown);
         closePalette();
+        pendingQuality = undefined;
+    },
+    gateway: {
+        "equicord:stream-quality"(result: { channelId: string; applied: boolean; }) {
+            if (!pendingQuality || result.channelId !== pendingQuality.channelId) return;
+            const { label } = pendingQuality;
+            pendingQuality = undefined;
+            showToast?.(result.applied ? "Stream set to " + label + "." : "Discord does not offer " + label + " for this stream.",
+                result.applied ? "success" : "danger");
+        },
     },
 });

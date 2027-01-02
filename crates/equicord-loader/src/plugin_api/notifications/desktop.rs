@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 
 use super::card::{CLICK_EVENT, CLOSE_EVENT, Click};
+use super::desktop_actions as actions;
 use crate::api::SharedString;
 use crate::components::gpui;
 use crate::log;
@@ -31,7 +32,6 @@ static SESSION: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static CLOSED: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: Mutex<Vec<Desktop>> = Mutex::new(Vec::new());
-static CLICKS: Mutex<Vec<(u64, Click)>> = Mutex::new(Vec::new());
 
 struct Desktop {
     id: u64,
@@ -84,19 +84,12 @@ const RESPONSE_TAG: usize = 0x30;
 #[cfg(target_os = "macos")]
 type Response = extern "C-unwind" fn(*mut u8);
 
-fn ours(tag: &[u8]) -> Option<(u64, Click)> {
-    let id = core::str::from_utf8(tag)
-        .ok()?
-        .strip_prefix("equicord-")?
-        .parse::<u64>()
-        .ok()?;
-    let clicks = CLICKS.lock().unwrap_or_else(|err| err.into_inner());
-    clicks.iter().find(|&&(known, _)| known == id).copied()
-}
-
 fn clicked(tag: &[u8]) {
-    match ours(tag) {
-        Some((id, Click::Plugin)) => crate::bridge::dispatch_event(CLICK_EVENT, json!({ "id": id })),
+    let account = crate::api::state::account_generation();
+    match actions::take(tag) {
+        Some((id, Click::Plugin)) => {
+            crate::bridge::dispatch_account_event(CLICK_EVENT, json!({ "id": id, "desktop": true }), account)
+        }
         Some((_, Click::Log)) => crate::components::settings::tabs::equicord::open_notification_log(),
         Some((_, Click::Restart)) => crate::patches::relaunch::request(),
         None => {}
@@ -104,26 +97,64 @@ fn clicked(tag: &[u8]) {
 }
 
 fn closed(tag: &[u8]) {
-    if let Some((id, _)) = ours(tag) {
-        crate::bridge::dispatch_event(CLOSE_EVENT, json!({ "id": id }));
+    let account = crate::api::state::account_generation();
+    if let Some((id, Click::Plugin)) = actions::take(tag) {
+        crate::bridge::dispatch_account_event(CLOSE_EVENT, json!({ "id": id, "desktop": true }), account);
     }
+}
+
+#[cfg(windows)]
+fn activate(launch: &[u8]) {
+    clicked(launch.split(|&byte| byte == b'|').next().unwrap_or_default());
 }
 
 #[cfg(windows)]
 extern "C-unwind" fn toast_clicked(launch: *const u8, len: usize, reply: *mut c_void) {
     // SAFETY: Phoenix passes the launch argument as a valid &str.
     let text = unsafe { core::slice::from_raw_parts(launch, len) };
-    clicked(text.split(|&byte| byte == b'|').next().unwrap_or_default());
+    activate(text);
     // SAFETY: set before the entry is patched.
     let original: ToastClick = unsafe { transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     original(launch, len, reply);
 }
 
 #[cfg(windows)]
-extern "system" fn toast_dismissed(delegate: *const u8, toast: *mut c_void, args: *mut c_void) -> i32 {
-    if let Ok(tag) = unsafe { SharedString::bytes_at(delegate.add(8), 64) } {
+unsafe fn timed_out(args: *mut c_void) -> bool {
+    type GetReason = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+    if args.is_null() {
+        return false;
+    }
+    // SAFETY: this delegate receives IToastDismissedEventArgs. The Windows
+    // SDK places get_Reason immediately after the six IInspectable slots.
+    // Phoenix reads the same slot before comparing ToastDismissalReason.
+    unsafe {
+        let table = args.cast::<*const usize>().read();
+        if table.is_null() || table.add(6).read() == 0 {
+            return false;
+        }
+        let get_reason: GetReason = transmute(table.add(6).read());
+        let mut reason = -1;
+        get_reason(args, &raw mut reason) >= 0 && reason == 2
+    }
+}
+
+#[cfg(windows)]
+unsafe fn dismiss(delegate: *const u8, args: *mut c_void) {
+    // A faded banner can still be activated from Notification Center.
+    // SAFETY: the checked delegate captures its tag after the vtable pointer.
+    if let Ok(tag) = unsafe { SharedString::bytes_at(delegate.add(8), 64) }
+        && tag.len() == 16
+        && tag.starts_with(b"eq")
+        && !unsafe { timed_out(args) }
+    {
         closed(tag);
     }
+}
+
+#[cfg(windows)]
+extern "system" fn toast_dismissed(delegate: *const u8, toast: *mut c_void, args: *mut c_void) -> i32 {
+    // SAFETY: locate_dismiss checks the delegate's captured tag and reason getter.
+    unsafe { dismiss(delegate, args) };
     let original: ToastDismissed = unsafe { transmute(CLOSED.load(Ordering::Acquire)) };
     original(delegate, toast, args)
 }
@@ -173,7 +204,7 @@ fn smol(text: &str) -> Option<[u8; 24]> {
 }
 
 // What Phoenix's own restricted hours warning passes: no header, actions, reply or deep link.
-fn notification(desktop: &Desktop) -> Option<[u8; NOTIFICATION]> {
+fn notification(desktop: &Desktop, tag: &str) -> Option<[u8; NOTIFICATION]> {
     let mut out = [0; NOTIFICATION];
     for vec in [0x10, 0x28] {
         out[vec + 8] = 8;
@@ -184,7 +215,7 @@ fn notification(desktop: &Desktop) -> Option<[u8; NOTIFICATION]> {
     for none in [0xd8, 0xf0, 0x108, 0x120, 0x138, 0x150, 0x198] {
         out[none - SHIFT] = 0xff;
     }
-    out[TAG..TAG + 24].copy_from_slice(&smol(&format!("equicord-{}", desktop.id))?);
+    out[TAG..TAG + 24].copy_from_slice(&smol(tag)?);
     out[TITLE..TITLE + 24].copy_from_slice(&smol(&desktop.title)?);
     out[BODY..BODY + 24].copy_from_slice(&smol(&desktop.body)?);
     Some(out)
@@ -196,12 +227,17 @@ fn show_queued(app: *mut c_void) {
     let session: extern "C-unwind" fn(*mut c_void) -> *const u8 = unsafe { transmute(SESSION.load(Ordering::Relaxed)) };
     let session = session(app);
     if session.is_null() {
+        for desktop in queued {
+            actions::forget(desktop.id);
+        }
         return log("notifications: nobody is signed in, a desktop notification was dropped");
     }
     // SAFETY: located as os_notifications::show, whose arguments Show spells out.
     let show: Show = unsafe { transmute(SHOW.load(Ordering::Relaxed)) };
     for desktop in queued {
-        let Some(mut notification) = notification(&desktop) else {
+        let Some(tag) = actions::tag(desktop.id) else { continue };
+        let Some(mut notification) = notification(&desktop, &tag) else {
+            actions::forget(desktop.id);
             log(&format!(
                 "notifications: Phoenix's allocator had no memory for the text of desktop notification {}, it was dropped",
                 desktop.id
@@ -244,7 +280,7 @@ pub fn watch_focus(app: *mut c_void) {
 }
 
 pub fn available() -> bool {
-    SHOW.load(Ordering::Relaxed) != 0
+    SHOW.load(Ordering::Acquire) != 0 && super::app_tasks_available()
 }
 
 fn combine(icon: &[u8], picture: &[u8]) -> Option<Vec<u8>> {
@@ -270,19 +306,49 @@ fn combine(icon: &[u8], picture: &[u8]) -> Option<Vec<u8>> {
     Some(bytes.into_inner())
 }
 
-pub fn show(id: u64, title: &str, body: &str, icon: Option<String>, image: Option<String>, click: Click) {
-    {
-        let mut clicks = CLICKS.lock().unwrap_or_else(|err| err.into_inner());
-        if clicks.len() >= 128 {
-            clicks.remove(0);
-        }
-        clicks.push((id, click));
+fn enqueue(desktop: Desktop) -> bool {
+    let mut queue = QUEUE.lock().unwrap_or_else(|err| err.into_inner());
+    let first = queue.is_empty();
+    if queue.len() >= 128 || first && super::on_app(show_queued).is_err() {
+        actions::forget(desktop.id);
+        return false;
+    }
+    queue.push(desktop);
+    drop(queue);
+    if first {
+        super::wake();
+    }
+    true
+}
+
+pub(super) fn show(
+    id: u64,
+    title: &str,
+    body: &str,
+    icon: Option<String>,
+    image: Option<String>,
+    click: Click,
+    owner: Option<&str>,
+) -> bool {
+    if !actions::register(id, owner, click) {
+        return false;
     }
     let title: String = title.chars().take(200).collect();
     let body: String = body.chars().take(2000).collect();
-    std::thread::spawn(move || {
+    if icon.is_none() && image.is_none() {
+        return enqueue(Desktop {
+            id,
+            title,
+            body,
+            icon: None,
+        });
+    }
+    let worker = std::thread::Builder::new().spawn(move || {
         let icon = icon.as_deref().and_then(crate::api::rest::download_https);
         let picture = image.as_deref().and_then(crate::api::rest::download_https);
+        if actions::tag(id).is_none() {
+            return;
+        }
         let bytes = match (icon, picture) {
             (Some(icon), Some(picture)) => combine(&icon, &picture).or(Some(icon)),
             (icon, picture) => icon.or(picture),
@@ -295,17 +361,15 @@ pub fn show(id: u64, title: &str, body: &str, icon: Option<String>, image: Optio
             std::fs::write(&path, bytes).ok()?;
             Some(path)
         });
-        QUEUE
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(Desktop { id, title, body, icon });
-        if let Err(refusal) = super::on_app(show_queued) {
-            log(&format!(
-                "notifications: a desktop notification was dropped: {refusal:?}"
-            ));
+        if !enqueue(Desktop { id, title, body, icon }) {
+            log("notifications: desktop queue unavailable");
         }
-        super::wake();
     });
+    if worker.is_err() {
+        actions::forget(id);
+        return false;
+    }
+    true
 }
 
 // Friend request alert -> os_notifications::show -> post, which logs at column 42 of os_notifications/mod.rs. Linux
@@ -360,6 +424,42 @@ fn locate_click(image: &Image) -> Result<usize, String> {
     }
 }
 
+fn reads_dismiss_reason(image: &Image, invoke: usize) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+    let body = |entry| {
+        let (start, end) = image.function_bounds(entry)?;
+        let bytes = image.read(start, end - start)?;
+        Some(
+            Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let [reason, ..] = image.callees(invoke, Callees::CALLS)[..] else {
+        return false;
+    };
+    let (Some(getter), Some(handler)) = (body(reason), body(invoke)) else {
+        return false;
+    };
+    let read = getter.windows(3).any(|row| {
+        row.iter()
+            .all(|i| i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Memory)
+            && row[0].memory_base() == Register::RDX
+            && row[1].memory_base() == row[0].op0_register()
+            && row[2].memory_base() == row[1].op0_register()
+            && row[2].memory_displacement64() == 6 * 8
+    });
+    read && handler
+        .iter()
+        .any(|i| i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::RDI && i.memory_displacement64() == 8)
+        && handler.iter().any(|i| {
+            i.mnemonic() == Mnemonic::Cmp
+                && i.op0_register() == Register::EAX
+                && i.op1_kind() == OpKind::Immediate8to32
+                && i.immediate8to32() == 2
+        })
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn locate_dismiss(image: &Image, click: usize) -> Result<usize, String> {
     const DISMISSED_IID: u32 = 0x61c2_402f;
@@ -405,7 +505,8 @@ fn locate_dismiss(image: &Image, click: usize) -> Result<usize, String> {
     found.sort_unstable();
     found.dedup();
     match found[..] {
-        [invoke] => Ok(invoke),
+        [invoke] if reads_dismiss_reason(image, invoke) => Ok(invoke),
+        [_] => Err("toast dismiss tag or reason changed".into()),
         _ => Err(format!("toast dismiss handler not unique ({} matches)", found.len())),
     }
 }
@@ -564,7 +665,6 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("desktop notifications: {err}"),
     };
     SESSION.store(session, Ordering::Relaxed);
-    SHOW.store(show, Ordering::Relaxed);
     #[cfg(windows)]
     let handlers = locate_click(image).and_then(|click| Ok((click, locate_dismiss(image, click)?)));
     #[cfg(target_os = "linux")]
@@ -590,7 +690,51 @@ pub fn install(image: &Image) -> String {
     if let Err((at, err)) = hooked {
         return format!("desktop notifications at {show:#x}, callback hook at {at:#x} failed: {err}");
     }
+    SHOW.store(show, Ordering::Release);
     format!("desktop notifications at {show:#x}, clicks at {click:#x}, closes at {close:#x}")
+}
+
+// The bridge fixture uses Phoenix's inline notification layout and a local
+// WinRT argument object. Never register or display a real Windows toast.
+#[cfg(all(test, windows))]
+pub(crate) fn test_toast(owner: &str, id: u64) -> (impl Fn(), impl Fn(i32)) {
+    #[repr(C)]
+    struct Args {
+        table: *const usize,
+        reason: i32,
+    }
+
+    unsafe extern "system" fn get_reason(args: *mut c_void, out: *mut i32) -> i32 {
+        // SAFETY: the dismiss closure provides its local Args and output.
+        unsafe { out.write((*args.cast::<Args>()).reason) };
+        0
+    }
+
+    assert!(actions::register(id, Some(owner), Click::Plugin));
+    let desktop = Desktop {
+        id,
+        title: "Title".into(),
+        body: "Body".into(),
+        icon: None,
+    };
+    let data = notification(&desktop, &actions::tag(id).unwrap()).unwrap();
+    // SAFETY: notification wrote a live, inline SharedString at TAG.
+    let tag = unsafe { SharedString::bytes_at(data[TAG..].as_ptr(), 64) }.unwrap();
+    let launch = [tag, b"|test"].concat();
+    let mut delegate = [0u8; 32];
+    delegate[8..].copy_from_slice(&data[TAG..TAG + 24]);
+    let click = move || activate(&launch);
+    let dismissed = move |reason| {
+        let mut table = [0usize; 7];
+        table[6] = get_reason as *const () as usize;
+        let mut args = Args {
+            table: table.as_ptr(),
+            reason,
+        };
+        // SAFETY: the local delegate contains a copy of the same inline tag.
+        unsafe { dismiss(delegate.as_ptr(), (&raw mut args).cast()) };
+    };
+    (click, dismissed)
 }
 
 #[cfg(test)]
@@ -633,7 +777,7 @@ mod tests {
             body: long.to_owned(),
             icon: None,
         };
-        assert!(notification(&desktop).is_none());
+        assert!(notification(&desktop, "eq0123456789abcd").is_none());
     }
 
     #[test]

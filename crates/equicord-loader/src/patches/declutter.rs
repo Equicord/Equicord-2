@@ -361,9 +361,20 @@ fn apply_decorations() {
     }
 }
 
-static REBUILD_ENTRIES: AtomicBool = AtomicBool::new(false);
+static REBUILD_ENTRIES: OnceLock<AtomicBool> = OnceLock::new();
 type CheckEntries = unsafe extern "C-unwind" fn(usize, usize) -> u8;
 static CHECK_ENTRIES: OnceLock<CheckEntries> = OnceLock::new();
+
+pub(crate) fn channel_refresh_ready() -> bool {
+    REBUILD_ENTRIES.get().is_some()
+}
+
+/// Coalesce changes to native rows until Phoenix next checks the retained list.
+pub(crate) fn invalidate_channel_entries() {
+    if let Some(rebuild) = REBUILD_ENTRIES.get() {
+        rebuild.store(true, Ordering::Release);
+    }
+}
 
 // Walk from the boost entry builder to the retained list that decides whether
 // to reuse its entries. The model and the retained rows belong to this caller.
@@ -466,8 +477,10 @@ unsafe extern "C-unwind" fn check_entries(model: usize, key: usize) -> u8 {
     // SAFETY: the checked direct call passes the model and key and tests AL.
     let original = CHECK_ENTRIES.get().expect("channel entry check installed");
     let reusable = unsafe { original(model, key) };
-    // Only force a cache miss on the next check after a setting change.
-    if REBUILD_ENTRIES.load(Ordering::Acquire) && REBUILD_ENTRIES.swap(false, Ordering::AcqRel) {
+    if let Some(rebuild) = REBUILD_ENTRIES.get()
+        && rebuild.load(Ordering::Acquire)
+        && rebuild.swap(false, Ordering::AcqRel)
+    {
         return 0;
     }
     reusable
@@ -479,7 +492,9 @@ fn install_channel_refresh(image: &Image, mask: usize) -> Result<(), String> {
         // SAFETY: the two matching calls load RCX and RDX and consume a byte in AL.
         let check = unsafe { std::mem::transmute::<usize, CheckEntries>(original) };
         CHECK_ENTRIES.set(check).map_err(|_| "channel check already registered")
-    })
+    })?;
+    REBUILD_ENTRIES.get_or_init(AtomicBool::default);
+    Ok(())
 }
 
 fn apply_boost() {
@@ -489,8 +504,8 @@ fn apply_boost() {
     // SAFETY: only the verified test's single-byte mask changes. Zero takes the normal absent-row branch.
     if !unsafe { crate::utils::sys::write_code(site, &[u8::from(!hide)]) } {
         crate::log("Declutter: could not update boost goal visibility");
-    } else if CHECK_ENTRIES.get().is_some() {
-        REBUILD_ENTRIES.store(true, Ordering::Release);
+    } else {
+        invalidate_channel_entries();
     }
 }
 
@@ -882,6 +897,40 @@ fn declutter_requires_matching_warning_checks() {
     code[i].set_immediate8(2);
     code[i].set_memory_base(Register::RSP);
     assert!(warning_checks(&code).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn retained_channel_refresh_tracks_provider_and_row_visibility() {
+    use crate::api::settings_model::tests::LOCK;
+    use crate::plugin_api::member_list_decorators::{self as rows, Row};
+    use serde_json::json;
+
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rebuild = REBUILD_ENTRIES.get_or_init(AtomicBool::default);
+    assert!(channel_refresh_ready());
+    let pending = || rebuild.swap(false, Ordering::AcqRel);
+    let channel = 123456789012345678;
+    let answer = |items| {
+        let mut request = Row::Channel { channel }.request();
+        request["decorators"] = json!([{ "identifier": "count", "items": items }]);
+        rows::answer("Retained", &request);
+    };
+    pending();
+    rows::register("Retained", &json!({ "identifier": "count", "onlyIn": "channels" })).unwrap();
+    assert!(pending());
+    assert!(rows::for_row(Row::Channel { channel }).is_empty());
+    answer(json!([]));
+    assert!(!pending());
+    answer(json!([{ "text": "1" }]));
+    assert!(pending());
+    answer(json!([{ "text": "2" }]));
+    assert!(!pending());
+    answer(json!([]));
+    assert!(pending());
+    rows::clear_owner("Retained");
+    assert!(pending());
+    assert!(!pending());
 }
 
 #[cfg(test)]

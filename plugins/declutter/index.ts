@@ -208,7 +208,10 @@ function updateStyles() {
             rules.push(`${parent} #mana-tracked-hover, ${parent} #el[data-native-hover-content] ` + hiddenTag);
         }
     }
-    if (options.removeNameplate) rules.push("#member-list #el[data-native-absolute] { height: 0px; }");
+    if (options.removeNameplate) {
+        // Hover can paint the absolute plate even when its layout height is zero.
+        rules.push("#member-list #el[data-native-absolute] { height: 0px; visibility: hidden; opacity: 0; pointer-events: none; }");
+    }
     if (options.removeOwnNameplate) rules.push("#account-row > #el[data-native-absolute] { height: 0px; }");
     if (options.removeAvatarDecoration && !isPluginEnabled("Decor")) rules.push("#decoration-sprite { opacity: 0; }");
     if (options.alwaysShowUsername) {

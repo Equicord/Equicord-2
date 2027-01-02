@@ -113,22 +113,19 @@ function getOwnActivityButtons(userId: string): OwnActivityButton[] {
     return out;
 }
 
-async function fetchStandingMeta(): Promise<StandingMeta> {
-    try {
-        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
-        const stateCode = Number(res.body?.account_standing?.state ?? 100);
-        return STANDING_CONFIG[stateCode] ?? STANDING_CONFIG[100];
-    } catch {
-        return STANDING_UNAVAILABLE;
-    }
+async function fetchStanding() {
+    const { body } = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
+    const meta = STANDING_CONFIG[Number(body?.account_standing?.state)] ?? STANDING_UNAVAILABLE;
+    const violations: { is_expired?: boolean }[] = Array.isArray(body?.classifications) ? body.classifications : [];
+    return { meta, violations };
 }
 
 async function refreshStanding(): Promise<void> {
     if (!settings.store.accountStandingButton) return;
     const request = ++standingRequest;
     standing = STANDING_UNAVAILABLE;
-    const meta = await fetchStandingMeta();
-    if (request === standingRequest) standing = meta;
+    const result = await fetchStanding().catch(() => undefined);
+    if (request === standingRequest && result) standing = result.meta;
 }
 
 async function openAccountStanding(): Promise<void> {
@@ -137,28 +134,27 @@ async function openAccountStanding(): Promise<void> {
     const request = standingRequest;
 
     try {
-        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
-        const stateCode = Number(res.body?.account_standing?.state ?? 100);
-        const cfg = STANDING_CONFIG[stateCode] ?? { label: `State ${stateCode}`, icon: "icons/Warning.svg", color: "default" as const };
-        if (request === standingRequest) standing = cfg;
-        const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
+        const { meta, violations } = await fetchStanding();
+        if (request !== standingRequest) return;
+        standing = meta;
         const activeViolations = violations.filter(v => !v?.is_expired).length;
 
         showAlert(
             "Account Standing",
             [
                 `Account: ${displayName}`,
-                `Standing: ${cfg.label}`,
+                meta === STANDING_UNAVAILABLE ? meta.label : `Standing: ${meta.label}`,
                 `Active violations: ${activeViolations} (${violations.length} total recorded)`,
             ].join("\n"),
         );
         return;
     } catch {
-        // Fallback to basic account info if Safety Hub endpoint is unavailable
+        if (request !== standingRequest) return;
     }
 
     try {
         const res = await RestAPI.get<Record<string, any>>({ url: "/users/@me" });
+        if (request !== standingRequest) return;
         const user = res.body || me || {};
         showAlert(
             "Account Standing",

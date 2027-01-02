@@ -29641,10 +29641,11 @@ fn equi_tweaks_opens_account_standing_before_falling_back_to_the_summary() {
             }},
             RestAPI:{...equicord.RestAPI,get:async () => {
                 equicord.storage.set("requests", ++requests);
-                return {body:{account_standing:{state:100}}};
+                return {body: requests === 1 ? {account_standing:{state:100}} : {}};
             }},
-            ui:{...equicord.ui,modals:{...equicord.ui.modals,alert(title) {
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,alert(title, body) {
                 equicord.storage.set("summary", title);
+                equicord.storage.set("body", body);
             }}}
         });
         "#,
@@ -29660,6 +29661,8 @@ fn equi_tweaks_opens_account_standing_before_falling_back_to_the_summary() {
     rig.click("header_bar", plugin, plugin, json!({}));
     assert_eq!(rig.storage(plugin)["requests"], 2);
     assert_eq!(rig.storage(plugin)["summary"], "Account Standing");
+    let summary = rig.storage(plugin);
+    assert!(summary["body"].as_str().unwrap().contains("Standing unavailable"));
     rig.disable(plugin);
     settings_model::set("plugins.EquiTweaks.accountStandingButton", false);
 }
@@ -29785,9 +29788,9 @@ fn equi_tweaks_refetches_account_standing_on_ready_and_ignores_older_replies() {
         &[
             r#"
             const requests = [];
-            equicord.gateway.on("test:standing", ({index, state}) => state
-                ? requests[index].resolve({body: {account_standing: {state}}})
-                : requests[index].reject(new Error("offline")));
+            equicord.gateway.on("test:standing", ({index, state, offline}) => offline
+                ? requests[index].reject(new Error("offline"))
+                : requests[index].resolve({body: state ? {account_standing: {state}} : {}}));
             ((equicord) => {
             "#,
             code,
@@ -29816,6 +29819,12 @@ fn equi_tweaks_refetches_account_standing_on_ready_and_ignores_older_replies() {
     assert_eq!(tooltip(&mut rig), "Very limited");
     rig.after("READY", "{}");
     rig.after("test:standing", r#"{"index":2}"#);
+    assert_eq!(tooltip(&mut rig), "Standing unavailable");
+    rig.after("READY", "{}");
+    rig.after("test:standing", r#"{"index":3,"state":999}"#);
+    assert_eq!(tooltip(&mut rig), "Standing unavailable");
+    rig.after("READY", "{}");
+    rig.after("test:standing", r#"{"index":4,"offline":true}"#);
     assert_eq!(tooltip(&mut rig), "Standing unavailable");
     rig.disable(plugin);
     settings_model::remove(key);

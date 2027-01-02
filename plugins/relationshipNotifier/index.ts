@@ -122,9 +122,9 @@ function notify(text: string, userId?: string, iconUrl?: string) {
 
 async function notifyUser(id: string, name: string | undefined, text: (name: string) => string) {
     if (name) return notify(text(name), id);
-    const account = me;
+    const current = generation;
     const user = await RestAPI.get(`/users/${id}`).then(res => res.body).catch(() => undefined);
-    if (me !== account) return;
+    if (current !== generation) return;
     notify(text(user?.username ?? id), id, user?.avatar ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png` : undefined);
 }
 
@@ -240,7 +240,7 @@ async function syncAndRunChecks(ready?: Ready) {
             const removed: string[] = (oldFriends?.friends ?? Object.keys(legacy?.friends ?? {})).filter((id: string) => !(id in lists.friends));
             for (const id of removed) {
                 await notifyUser(id, getCachedUser(id)?.username ?? legacy?.friends[id], name => `You are no longer friends with ${name}.`);
-                if (me !== userId) return;
+                if (current !== generation) return;
             }
         }
         if (settings.store.friendRequestCancels) {
@@ -248,7 +248,7 @@ async function syncAndRunChecks(ready?: Ready) {
             for (const id of oldFriends?.requests ?? Object.keys(legacy?.requests ?? {})) {
                 if (kept.has(id)) continue;
                 await notifyUser(id, getCachedUser(id)?.username ?? legacy?.requests[id], name => `Friend request from ${name} has been revoked.`);
-                if (me !== userId) return;
+                if (current !== generation) return;
             }
         }
     } catch (e) {

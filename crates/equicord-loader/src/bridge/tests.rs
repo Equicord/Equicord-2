@@ -5896,6 +5896,10 @@ fn relationship_notifier_fetches_removed_users_it_has_no_name_for() {
     rig.pump();
     assert_eq!(drain()[0]["body"], "A friend request from thororen has been removed.");
     rig.after("RELATIONSHIP_REMOVE", r#"{"id":"3","type":1}"#);
+    rig.after("READY", &ready.to_string());
+    rig.pump();
+    assert!(drain().is_empty());
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"3","type":1}"#);
     rig.after(
         "READY",
         r#"{"user":{"id":"6"},"guilds":[],"private_channels":[],"relationships":[]}"#,

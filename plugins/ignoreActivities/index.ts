@@ -25,6 +25,8 @@ interface IgnoredActivity {
 
 const IDS_KEY = "idsList";
 let active = false;
+let outgoing: Record<string, any>[] | null = null;
+let resent: Record<string, any>[] | null = null;
 let removeMenu: (() => void) | null = null;
 
 function getIdsRaw(): string {
@@ -93,6 +95,13 @@ function isActivityIgnored(act: Record<string, any>): boolean {
 
 function filterActivities(presence: Record<string, any>): boolean {
     if (!Array.isArray(presence?.activities)) return false;
+    const own = resent;
+    resent = null;
+    const isOwn = own?.length === presence.activities.length && own.every((activity, index) => {
+        const sent = presence.activities[index];
+        return activity.name === sent.name && activity.type === sent.type && activityId(activity) === activityId(sent);
+    });
+    if (!isOwn) outgoing = presence.activities;
     const kept = presence.activities.filter((activity: Record<string, any>) => !isActivityIgnored(activity));
     if (kept.length === presence.activities.length) return false;
     presence.activities = kept;
@@ -103,16 +112,18 @@ function recalculateActivities(): void {
     if (!active) return;
     const st = PresenceStore.getStatus();
     const status = st?.status || "online";
-    const filtered = (Array.isArray(st?.activities) ? st.activities : []).filter(a => !isActivityIgnored(a));
+    const activities = (outgoing ?? (Array.isArray(st?.activities) ? st.activities : [])).filter(a => !isActivityIgnored(a));
+    resent = activities;
     try {
         sendGatewayPayload(3, {
             status,
             since: status === "idle" ? Date.now() : null,
-            activities: filtered,
+            activities,
             afk: status === "idle",
         });
     } catch {
         // Gateway may not be connected yet.
+        resent = null;
     }
 }
 
@@ -297,6 +308,8 @@ definePlugin({
 
     stop() {
         active = false;
+        outgoing = null;
+        resent = null;
         removeMenu?.();
         removeMenu = null;
     },

@@ -21235,15 +21235,30 @@ fn ignore_activities_toggles_current_apps_and_keeps_the_restore_action() {
     let menu = rig.render_ui(plugin, "idsList").unwrap().to_string();
     assert!(menu.contains("unignore:game:Local Game"));
     rig.ui_action(plugin, "idsList", "unignore:game:Local Game", None);
+    let restored = rig.storage(plugin)["visible"].clone();
+    assert_eq!(
+        restored,
+        json!([{"type":0,"name":"Local Game"}, {"type":0,"name":"Puzzle"}, {"type":2,"name":"Puzzle"}])
+    );
+    let resent = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"status":"idle","activities":restored}});
+    if let Some(Verdict::Replace(out)) = rig.before("equicord:out:PRESENCE_UPDATE", &resent.to_string()) {
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["d"], resent["d"]);
+    }
     assert!(
         !rig.render_ui(plugin, "idsList")
             .unwrap()
             .to_string()
-            .contains("game:Local Game")
+            .contains("unignore:game:Local Game")
     );
     assert!(menu.contains("unignore:111") && menu.contains("Puzzle"));
     rig.ui_action(plugin, "idsList", "unignore:111", None);
-    assert!(!rig.render_ui(plugin, "idsList").unwrap().to_string().contains("Puzzle"));
+    assert!(
+        !rig.render_ui(plugin, "idsList")
+            .unwrap()
+            .to_string()
+            .contains("unignore:")
+    );
+    assert_eq!(rig.storage(plugin)["visible"], initial["d"]["presence"]["activities"]);
 }
 
 #[test]

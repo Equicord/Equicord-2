@@ -419,10 +419,17 @@ extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Elemen
     // SAFETY: the renderer and caller both move a four-word AnyElement through the hidden output pointer.
     let original: Render = unsafe { std::mem::transmute(layout.render) };
     let mut result = original(player, window, cx);
+    // SAFETY: the caller still owns the rendered player and its element.
+    unsafe { after_render(player, cx, &mut result.0) };
+    result
+}
+
+pub(crate) unsafe fn after_render(player: *mut u8, cx: usize, result: &mut [u64; 4]) {
+    let Some(layout) = LAYOUT.get() else { return };
     let track = crate::api::gateway::has_after(EVENT);
     let button = crate::api::gateway::has_after(TRANSCRIBE) && gpui::is_ready();
     if !track && !button {
-        return result;
+        return;
     }
     // SAFETY: the view and its pause handler read these fields on the same borrowed player.
     let (id, mut playing, mut position) = unsafe {
@@ -433,7 +440,7 @@ extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Elemen
         )
     };
     if id == 0 {
-        return result;
+        return;
     }
     let channel = crate::plugin_api::extensions::live_context().channel_id;
     if button && channel != 0 {
@@ -458,11 +465,11 @@ extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Elemen
             style.put(style.layout.align_items, 4u8);
             style.px::<2>(style.layout.gap, 4.0);
         });
-        let row = g.push_any(row, result.0);
-        g.into_any(g.child(row, action), result.0.as_mut_ptr().cast());
+        let row = g.push_any(row, *result);
+        g.into_any(g.child(row, action), result.as_mut_ptr().cast());
     }
     if !track || !position.is_finite() || position < 0.0 {
-        return result;
+        return;
     }
     let request = Restore::take(&mut RESTORE.lock().unwrap_or_else(|e| e.into_inner()), channel, id);
     let restored = request.is_some();
@@ -477,13 +484,13 @@ extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Elemen
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if playing {
         if !restored && last.is_some_and(|(message, time)| message == id && (time - position).abs() < 0.1) {
-            return result;
+            return;
         }
         *last = Some((id, position));
     } else if restored || last.is_some_and(|(message, _)| message == id) {
         *last = None;
     } else {
-        return result;
+        return;
     }
     drop(last);
     let rate = layout.rate.map(|(read, offset)| {
@@ -497,11 +504,15 @@ extern "C-unwind" fn render(player: *mut u8, window: usize, cx: usize) -> Elemen
         EVENT,
         json!({"messageId":id.to_string(),"channelId":channel.to_string(),"playing":playing,"position":position,"rate":rate,"restored":restored}),
     );
-    result
 }
 
 pub fn install(image: &Image) -> String {
-    let Some(layout) = locate(image) else {
+    let layout = locate(image);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let shared = crate::plugin_api::voice_playback::install(image);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let shared: Option<(usize, usize)> = None;
+    let Some(layout) = layout else {
         return "voice playback: player not found".into();
     };
     let site = layout.site;
@@ -509,9 +520,20 @@ pub fn install(image: &Image) -> String {
         .rate
         .zip(layout.controls)
         .and_then(|((read, _), (toggle, _))| rate::Rate::locate(image, read, toggle));
-    match crate::utils::hook::replace_direct_call(image, site, layout.render, render as *const () as usize, || {
-        LAYOUT.set(layout).map_err(|_| "voice player already installed")
-    }) {
+    // Both features observe the same player. Only one may replace its render call.
+    let installed = if let Some(target) = shared {
+        if target != (site, layout.render) {
+            return "voice playback: player render mismatch".into();
+        }
+        LAYOUT
+            .set(layout)
+            .map_err(|_| "voice player already installed".to_owned())
+    } else {
+        crate::utils::hook::replace_direct_call(image, site, layout.render, render as *const () as usize, || {
+            LAYOUT.set(layout).map_err(|_| "voice player already installed")
+        })
+    };
+    match installed {
         Ok(()) => {
             crate::plugins::natives::register("hasVoicePlayerButton", |_| {
                 Ok(serde_json::Value::Bool(gpui::is_ready()))

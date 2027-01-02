@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
@@ -59,67 +60,132 @@ pub(super) fn x86_code(image: &Image, start: usize, end: usize) -> Vec<Instructi
         .collect()
 }
 
-pub(super) fn box_pool_make_mut(image: &Image) -> Option<(usize, Vec<usize>)> {
-    image
-        .functions_at_column(b"leyline/src/box_pool.rs", 47)
-        .into_iter()
-        .map(|(start, _)| (start, image.callers(start)))
-        .max_by_key(|(start, callers)| (callers.len(), *start))
+/// An attach-local lookup shared by the two leyline click users. Keep the full set of callers
+/// when the primary field is ambiguous so the permissions locator can try its own proof.
+pub(crate) struct BoxPool<'a> {
+    pub(super) image: &'a Image,
+    click: OnceCell<Option<BoxPoolClick>>,
 }
 
-pub(super) fn box_pool_click_field(
-    image: &Image,
-    make_mut: usize,
-    callers: &[usize],
-) -> Result<usize, Vec<(usize, usize)>> {
-    let mut fields: HashMap<usize, usize> = HashMap::new();
-    for &site in callers {
-        let mut field = None;
-        let mut mutable = if image.arm64 { None } else { Some(make_mut) };
-        // Linux can load the message's vtable before the call.
-        let start = if image.arm64 {
-            site
-        } else {
-            image.function_start(site).unwrap_or(site)
-        };
-        let stored = flow::walk(image, start, site + 0x60, |insn, state| {
-            if insn.at < site {
-                return ControlFlow::Continue(());
+pub(super) struct BoxPoolClick {
+    pub(super) make_mut: usize,
+    pub(super) callers: Vec<usize>,
+    pub(super) field: Result<usize, Vec<(usize, usize)>>,
+}
+
+impl<'a> BoxPool<'a> {
+    pub(crate) fn new(image: &'a Image) -> Self {
+        Self {
+            image,
+            click: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn click(&self) -> Option<&BoxPoolClick> {
+        self.click
+            .get_or_init(|| {
+                let (make_mut, callers) = self
+                    .image
+                    .functions_at_column(b"leyline/src/box_pool.rs", 47)
+                    .into_iter()
+                    .map(|(start, _)| (start, self.image.callers(start)))
+                    .max_by_key(|(start, callers)| (callers.len(), *start))?;
+                let field = box_pool_click_field(self.image, make_mut, &callers);
+                Some(BoxPoolClick {
+                    make_mut,
+                    callers,
+                    field,
+                })
+            })
+            .as_ref()
+    }
+}
+
+const CLICK_WINDOW: usize = 0x60;
+
+struct ClickSite {
+    at: usize,
+    mutable: Option<usize>,
+    field: Option<i64>,
+    matched: bool,
+}
+
+impl ClickSite {
+    fn visit(&mut self, arm64: bool, make_mut: usize, insn: &ops::Insn, state: &flow::State) {
+        match insn.op {
+            Op::Call(Target::Direct(callee)) if arm64 && state.argument(0) == Value::Returned(Some(make_mut)) => {
+                self.mutable = Some(callee);
             }
-            if let Op::Call(Target::Direct(callee)) = insn.op
-                && image.arm64
-                && state.argument(0) == Value::Returned(Some(make_mut))
-            {
-                mutable = Some(callee);
-            }
-            let (Op::Load { mem, size, .. } | Op::Store { mem, size, .. }) = insn.op else {
-                return ControlFlow::Continue(());
-            };
-            match (insn.op, field) {
-                (Op::Load { pair: None, .. }, None) => {
-                    if let Value::Loaded {
-                        from: Holder::Returned(Some(callee)),
-                        offset,
-                        ..
-                    } = state.load(mem, 0, size)
-                        && Some(callee) == mutable
-                    {
-                        field = Some(offset);
-                    }
-                }
-                (Op::Store { src, size: 8, .. }, Some(field))
-                    if field > 0
-                        && mem.accessed() == field + 8
-                        && (image.arm64 || matches!(state.operand(src), Value::Address(_))) =>
+            Op::Load {
+                pair: None, mem, size, ..
+            } if self.field.is_none() => {
+                if let Value::Loaded {
+                    from: Holder::Returned(Some(callee)),
+                    offset,
+                    ..
+                } = state.load(mem, 0, size)
+                    && Some(callee) == self.mutable
                 {
-                    return ControlFlow::Break(field as usize);
+                    self.field = Some(offset);
                 }
-                _ => {}
+            }
+            Op::Store { src, mem, size: 8, .. }
+                if self.field.is_some_and(|field| field > 0 && mem.accessed() == field + 8)
+                    && (arm64 || matches!(state.operand(src), Value::Address(_))) =>
+            {
+                self.matched = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn box_pool_click_field(image: &Image, make_mut: usize, callers: &[usize]) -> Result<usize, Vec<(usize, usize)>> {
+    let mut groups: BTreeMap<usize, Vec<ClickSite>> = BTreeMap::new();
+    for &at in callers {
+        // Linux may load the vtable before make_mut. ARM64 starts each proof at its own call.
+        let start = if image.arm64 {
+            at
+        } else {
+            image.function_start(at).unwrap_or(at)
+        };
+        if image.read(start, at - start + CLICK_WINDOW).is_some() {
+            groups.entry(start).or_default().push(ClickSite {
+                at,
+                mutable: (!image.arm64).then_some(make_mut),
+                field: None,
+                matched: false,
+            });
+        }
+    }
+    let mut fields: HashMap<usize, usize> = HashMap::new();
+    for (start, mut sites) in groups {
+        // Walk a shared prefix once. Even overlapping windows must keep independent first loads,
+        // full instructions within their own bounds, and at most one vote per call.
+        sites.sort_unstable_by_key(|site| site.at);
+        let end = sites.last().unwrap().at + CLICK_WINDOW;
+        let mut first = 0;
+        flow::walk::<()>(image, start, end, |insn, state| {
+            while first < sites.len() && (sites[first].matched || sites[first].at + CLICK_WINDOW < insn.next()) {
+                first += 1;
+            }
+            if first == sites.len() {
+                return ControlFlow::Break(());
+            }
+            for site in &mut sites[first..] {
+                if site.at > insn.at {
+                    break;
+                }
+                if !site.matched {
+                    site.visit(image.arm64, make_mut, insn, state);
+                }
             }
             ControlFlow::Continue(())
         });
-        if let Some(field) = stored {
-            *fields.entry(field).or_default() += 1;
+        for site in sites {
+            if let Some(field) = site.field.filter(|_| site.matched) {
+                *fields.entry(field as usize).or_default() += 1;
+            }
         }
     }
     let mut counted: Vec<(usize, usize)> = fields.into_iter().map(|(field, count)| (count, field)).collect();
@@ -252,4 +318,64 @@ pub(super) fn last_external_b(image: &Image, func: usize) -> Option<usize> {
         Op::Jump(Target::Direct(target)) if !(s..e).contains(&target) => Some(target),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A single x64 function with one shared vtable load before multiple make_mut calls.
+    fn click_fields(calls: &[(usize, u8)], stores: &[(usize, u8)]) -> Result<usize, Vec<(usize, usize)>> {
+        const FUNCTION: usize = 0x180;
+        const MAKE_MUT: usize = 0x300;
+        let mut code = [0u8; 0x380];
+        code[..2].copy_from_slice(b"MZ");
+        code[0x3c] = 0x40;
+        code[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // PE exception directory with one RUNTIME_FUNCTION entry.
+        code[0xe0..0xe4].copy_from_slice(&0x100u32.to_le_bytes());
+        code[0xe4] = 12;
+        code[0x100..0x104].copy_from_slice(&(FUNCTION as u32).to_le_bytes());
+        code[0x104..0x108].copy_from_slice(&(MAKE_MUT as u32).to_le_bytes());
+        code[FUNCTION..MAKE_MUT].fill(0x90);
+        // ASM: lea rbx,[rip]
+        code[FUNCTION..FUNCTION + 7].copy_from_slice(&[0x48, 0x8d, 0x1d, 0, 0, 0, 0]);
+        for &(offset, field) in calls {
+            let at = FUNCTION + offset;
+            // ASM: call make_mut, mov rcx,[rax+field]
+            code[at] = 0xe8;
+            code[at + 1..at + 5].copy_from_slice(&((MAKE_MUT - at - 5) as i32).to_le_bytes());
+            code[at + 5..at + 9].copy_from_slice(&[0x48, 0x8b, 0x48, field]);
+        }
+        for &(offset, field) in stores {
+            let at = FUNCTION + offset;
+            // ASM: mov [rax+field+8],rbx
+            code[at..at + 4].copy_from_slice(&[0x48, 0x89, 0x58, field + 8]);
+        }
+        let image = Image::loaded(code.as_ptr() as usize, code.len());
+        let sites = calls
+            .iter()
+            .map(|&(at, _)| image.base + FUNCTION + at)
+            .collect::<Vec<_>>();
+        box_pool_click_field(&image, image.base + MAKE_MUT, &sites)
+    }
+
+    #[test]
+    fn box_pool_overlapping_calls_keep_independent_loads_and_one_vote_per_site() {
+        let calls = [(40, 32), (10, 16)];
+        let stores = [(52, 16), (56, 32), (60, 16), (64, 16)];
+        assert_eq!(click_fields(&calls, &stores), Err(vec![(1, 16), (1, 32)]));
+        let calls = [(40, 32), (10, 16), (20, 16), (30, 16)];
+        assert_eq!(click_fields(&calls, &stores), Ok(16));
+        assert_eq!(click_fields(&calls, &[(52, 48)]), Err(vec![]));
+    }
+
+    #[test]
+    fn box_pool_counts_only_complete_stores_in_each_calls_own_window() {
+        let calls = [(10, 16), (25, 16)];
+        let end = 10 + CLICK_WINDOW;
+        assert_eq!(click_fields(&calls, &[(end - 4, 16)]), Err(vec![(2, 16)]));
+        assert_eq!(click_fields(&calls, &[(end - 3, 16)]), Err(vec![(1, 16)]));
+        assert_eq!(click_fields(&calls, &[(end, 16)]), Err(vec![(1, 16)]));
+    }
 }

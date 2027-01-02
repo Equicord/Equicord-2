@@ -145,8 +145,11 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         return;
     }
     for _ in 0..gateway::LOCAL_QUEUE {
-        let Some(gateway::LocalFrame { bytes, updated_message }) =
-            catch_unwind(gateway::next_local_frame).ok().flatten()
+        let Some(gateway::LocalFrame {
+            bytes,
+            native_only,
+            updated_message,
+        }) = catch_unwind(gateway::next_local_frame).ok().flatten()
         else {
             break;
         };
@@ -155,8 +158,9 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         // The wire size and flag the slice wrappers pass for a frame read off the socket.
         let wire = [0, 0, 0, bytes.len(), 1];
         let out = scratch.as_mut_ptr().cast();
-        if updated_message.is_some() {
-            // The updater already changed the plugin cache. Deliver only to Phoenix.
+        if native_only {
+            // Patches are already reflected in the plugin cache. A local
+            // draft preview must never enter it or notify message listeners.
             // SAFETY: the trampoline was set before the frame and session tick detours were installed.
             let original: Handle = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
             original(out, session, &frame, wire.as_ptr(), now, events);
@@ -236,7 +240,7 @@ pub fn allocator() -> usize {
 
 // Allocates a Phoenix-owned `String` (`[cap, ptr, len]`) using Phoenix's global allocator.
 // SAFETY: `PHOENIX_ALLOC` must be initialized to Phoenix's `__rust_alloc(size, align)`.
-pub(super) unsafe fn alloc_phoenix_string(text: &str) -> Option<[usize; 3]> {
+pub(crate) unsafe fn alloc_phoenix_string(text: &str) -> Option<[usize; 3]> {
     let alloc_addr = PHOENIX_ALLOC.load(Ordering::Acquire);
     if alloc_addr == 0 || text.is_empty() {
         return None;
@@ -273,7 +277,7 @@ unsafe fn drain_into_events(events: *mut u8) {
         return;
     }
     let push: EventsPush = std::mem::transmute(push_addr);
-    for wire in gateway::drain_queued_sends() {
+    for wire in gateway::queued_sends() {
         if let Some([cap, ptr, len]) = alloc_phoenix_string(&wire) {
             let action = [ACTION_SEND_TAG, cap, ptr, len, 0, 0, 0, 0, 0];
             push(events, &action);
@@ -287,7 +291,7 @@ unsafe fn drain_into_push_fg(queue: *mut u8, original: PushFg) {
     if queue.is_null() || !gateway::has_queued_sends() {
         return;
     }
-    for wire in gateway::drain_queued_sends() {
+    for wire in gateway::queued_sends() {
         if let Some(mut raw) = alloc_phoenix_string(&wire) {
             original(queue, &mut raw);
         }
@@ -351,7 +355,7 @@ pub fn send_queued() {
     // SAFETY: set from the hooked `send_command`, whose detour matches this ABI.
     let send: SendCommand = unsafe { std::mem::transmute(send) };
     let handle = [channel, 0, 0, 0];
-    for wire in gateway::drain_queued_sends() {
+    for wire in gateway::queued_sends() {
         // SAFETY: the channel is kept alive by the reference `send_detour` took.
         if let Some(mut command) = unsafe { raw_command(&wire) }
             && !send(&handle, &mut command)

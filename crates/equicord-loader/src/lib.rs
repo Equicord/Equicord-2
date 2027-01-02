@@ -270,7 +270,6 @@ fn on_attach() {
         status.push(patches::no_rpc::install(host));
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         status.push(patches::no_system_badge::install(host));
-        status.push(patches::volume_booster::install(host));
         status.push(patches::block_krisp::install(host));
         status.push(patches::unlocked_avatar_zoom::install(host));
         status.push(patches::full_vc_pfp::install(host));
@@ -284,8 +283,9 @@ fn on_attach() {
         status.push(patches::better_folders::install(host));
         status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
-        status.push(patches::instant_screenshare::install(host));
         status.push(patches::invite_defaults::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::instant_screenshare::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::better_gif_picker::install(host));
@@ -337,10 +337,11 @@ fn on_attach() {
         status.push(patches::no_reply_mention::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
-        status.push(patches::clickable_roles::install(host));
+        let box_pool = patches::locate::BoxPool::new(host);
+        status.push(patches::clickable_roles::install(&box_pool));
         status.push(crate::plugin_api::member_list_decorators::rows::install(host));
         status.push(patches::alt_krisp_switch::install(host));
-        status.push(patches::advanced_permissions::install(host));
+        status.push(patches::advanced_permissions::install(&box_pool));
         status.push(patches::always_expand_profiles::install(host));
         status.push(patches::always_expand_roles::install(host));
         status.extend(patches::always_trust::install(host));
@@ -349,22 +350,35 @@ fn on_attach() {
         status.push(crate::plugin_api::self_voice::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::vc_panel_settings::install(host));
+        // The voice panel locates the native percentage conversion by its original clamp.
+        status.push(patches::volume_booster::install(host));
         status.push(crate::plugin_api::speaking::install(host));
         status.push(crate::plugin_api::messages_loaded::install(host));
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
-        status.push(patches::voice_messages_in_background::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whos_watching::install(host));
         status.push(patches::notification_title::install(host));
         status.push(patches::one_ping_per_dm::install(host));
         status.push(patches::open_channel::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::sidebar_chat::install(host));
         status.push(patches::authorize_page::install(host));
         status.push(patches::account_panel_server_profile::install(host));
         status.push(crate::plugin_api::streamer_mode::install(host));
+        // Reads the account key helper streamer mode located.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::vc_panel_settings::audio::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(crate::plugin_api::call_controls::install(host));
         status.push(crate::plugin_api::relative_time::install(host));
         status.push(crate::plugin_api::composer::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::settings_navigation::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(crate::plugin_api::video_playback::install(host));
+        status.push(patches::voice_messages_in_background::install(host));
         status.push(crate::plugin_api::self_video::install(host));
         status.push(patches::anonymise_file_names::install(host));
         status.push(patches::auto_zipper::install(host));
@@ -391,9 +405,18 @@ fn on_attach() {
     if let Some(image) = host.as_ref() {
         status.push(crate::plugin_api::server_list::install_rail_fit(image));
     }
+    // Profile staging validates App::update_entity before settings hooks it for modal capture.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::profile_sections::draft::install(image));
+    }
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(image) = host.as_ref() {
+        status.push(patches::quick_switcher::install(image));
+    }
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     if let Some(image) = host.as_ref() {
         let gpui = crate::plugin_api::profile_sections::tabs::install(image);
@@ -414,6 +437,7 @@ fn on_attach() {
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::profile_sections::theme::install(image));
         status.push(components::gpui::surface_hooks::install_draw(image));
         status.push(match components::gpui::surface_hooks::install_surface_styles(image) {
             Ok(()) => "surface classes: native style resolver installed".to_owned(),

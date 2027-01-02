@@ -606,7 +606,9 @@ impl fmt::Display for Uncached {
 }
 
 const ANSWERS_MAGIC: &[u8; 5] = b"EQLA\x01";
-const ANSWERS_MAX: usize = 8192;
+// A full Stable startup already needs more than 8192 queries. Even a
+// single missing reference can rebuild an entire instruction index.
+const ANSWERS_MAX: usize = 16_384;
 const ANSWER_NEEDLE_MAX: usize = 4096;
 const RESOLVED_PROOFS_MAX: usize = 64;
 const RESOLVED_WORDS_MAX: usize = 256;
@@ -3061,6 +3063,27 @@ impl Image {
         }
     }
 
+    /// Read the PE32+ guard dispatch slot without following its loader-resolved target.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn pe_guard_dispatch_slot(&self) -> Option<usize> {
+        let pe = self.base.checked_add(self.read_uint(self.base + 0x3c, 4)?)?;
+        if self.read(pe, 4)? != b"PE\0\0" || self.read(pe + 24, 2)? != [0x0b, 0x02] {
+            return None;
+        }
+        let directory = pe + 24 + 112 + 10 * 8;
+        let rva = self.read_uint(directory, 4)?;
+        if rva == 0 || self.read_uint(directory + 4, 4)? < 0x80 {
+            return None;
+        }
+        let config = self.base.checked_add(rva)?;
+        if self.read_uint(config, 4)? < 0x80 {
+            return None;
+        }
+        let slot = self.read_uint(config + 0x78, 8)?;
+        self.read(slot, 8)?;
+        Some(slot)
+    }
+
     pub fn slot(&self, slot: usize, rule: Slots) -> Option<usize> {
         let raw = u64::from_le_bytes(self.read(slot, 8)?.try_into().ok()?);
         let target = raw as usize;
@@ -4344,14 +4367,17 @@ mod tests {
     }
 
     #[test]
-    fn saved_answers_round_trip_past_four_thousand_entries() {
+    fn saved_answers_keep_late_queries_and_stay_bounded() {
         let mut memory = amd64_image(0x2100);
         let image = loaded(&mut memory);
-        for i in 0..=4096u32 {
-            image.remember(super::Query::Find(i.to_le_bytes().to_vec()), &[]);
+        let query = |i: u32| super::Query::Find(i.to_le_bytes().to_vec());
+        for i in 0..=super::ANSWERS_MAX as u32 {
+            image.remember(query(i), &[]);
         }
         let saved = image.snapshot().unwrap();
-        assert_eq!(image.restore(&saved), Ok(4097));
+        assert_eq!(image.restore(&saved), Ok(super::ANSWERS_MAX));
+        assert_eq!(image.recall(&query(8192)), Some(Vec::new()));
+        assert!(image.recall(&query(super::ANSWERS_MAX as u32)).is_none());
     }
 
     #[test]

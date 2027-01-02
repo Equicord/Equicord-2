@@ -259,19 +259,6 @@ fn load() -> BTreeMap<String, Value> {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(mut values) => {
                 merge_message_logger(&mut values);
-                if !values.keys().any(|key| key.starts_with("plugins.BetterYouTubeEmbeds."))
-                    && ["plugins.FixYoutubeEmbeds.enabled", "plugins.YoutubeAdblock.enabled"]
-                        .iter()
-                        .any(|key| values.get(*key) == Some(&Value::Bool(true)))
-                {
-                    let descriptions =
-                        values.get("plugins.FixYoutubeEmbeds.youtubeDescription") == Some(&Value::Bool(true));
-                    values.insert("plugins.BetterYouTubeEmbeds.enabled".into(), Value::Bool(true));
-                    values.insert(
-                        "plugins.BetterYouTubeEmbeds.youtubeDescription".into(),
-                        Value::Bool(descriptions),
-                    );
-                }
                 return values;
             }
             Err(err) => {
@@ -721,6 +708,32 @@ pub(crate) mod tests {
             assert!(import(&unsafe_json, keys()).is_err(), "{name}");
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn message_logger_merges_legacy_settings_once() {
+        let mut temporary = BTreeMap::from([("plugins.MessageLogger.enabled".to_owned(), Value::Bool(true))]);
+        merge_message_logger(&mut temporary);
+        assert_eq!(temporary["plugins.MessageLogger.saveMessages"], false);
+        let mut values = BTreeMap::from([
+            ("plugins.MessageLogger.ignoreUsers".to_owned(), Value::from("1,2")),
+            ("plugins.MessageLoggerEnhanced.enabled".to_owned(), Value::Bool(true)),
+            (
+                "plugins.MessageLoggerEnhanced.blacklistedIds".to_owned(),
+                Value::from("2,3"),
+            ),
+            (
+                "plugins.MessageLoggerEnhanced.saveMessages".to_owned(),
+                Value::Bool(false),
+            ),
+        ]);
+        merge_message_logger(&mut values);
+        assert_eq!(values["plugins.MessageLogger.enabled"], true);
+        assert_eq!(values["plugins.MessageLogger.saveMessages"], false);
+        assert_eq!(values["plugins.MessageLogger.blacklistedIds"], "1,2,3");
+        let first = values.clone();
+        merge_message_logger(&mut values);
+        assert_eq!(values, first);
     }
 
     #[test]

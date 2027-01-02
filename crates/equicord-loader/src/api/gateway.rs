@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, value::RawValue};
 
+use super::RequestScope;
 use crate::log;
 
 pub enum Verdict {
@@ -48,9 +49,28 @@ struct Entry {
 static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
 static ENTRIES_COUNT: AtomicUsize = AtomicUsize::new(0);
 static OUTBOUND_COUNT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const MESSAGE_CLICK: &str = "equicord:message-click";
+static MESSAGE_CLICK_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const MESSAGE_SELECTION: &str = "equicord:message-selection";
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MESSAGE_SELECTION_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) const REPLY_PREVIEW_HOVER: &str = "equicord:reply-preview-hover";
+#[cfg(all(windows, target_arch = "x86_64"))]
+static REPLY_PREVIEW_LISTENERS: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) const FORWARD_PREVIEW_HOVER: &str = "equicord:forward-preview-hover";
+#[cfg(all(windows, target_arch = "x86_64"))]
+static FORWARD_PREVIEW_LISTENERS: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) const INLINE_LINK_HOVER: &str = "equicord:inline-link-hover";
+#[cfg(all(windows, target_arch = "x86_64"))]
+static INLINE_LINK_LISTENERS: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static KEY_LISTENERS: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static OUTBOUND_PENDING: AtomicBool = AtomicBool::new(false);
-static OUTBOUND_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static OUTBOUND_QUEUE: Mutex<VecDeque<(RequestScope, String)>> = Mutex::new(VecDeque::new());
 const MAX_QUEUED_SENDS: usize = 64;
 
 pub fn has_queued_sends() -> bool {
@@ -58,24 +78,163 @@ pub fn has_queued_sends() -> bool {
 }
 
 pub fn enqueue_send(op: u8, d: &serde_json::Value) -> Result<(), String> {
-    let wire = serde_json::json!({ "op": op, "d": d }).to_string();
-    let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= MAX_QUEUED_SENDS {
-        q.pop_front();
+    enqueue_scoped(op, d, RequestScope::account())
+}
+
+pub(crate) fn discard_stale_sends() {
+    if has_queued_sends() {
+        let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|(scope, _)| scope.active());
+        OUTBOUND_PENDING.store(!q.is_empty(), Ordering::Release);
     }
-    q.push_back(wire);
-    OUTBOUND_PENDING.store(true, Ordering::Release);
-    drop(q);
+    if has_local_frames()
+        && let Ok(mut queue) = LOCAL.lock()
+    {
+        queue.retain(|(scope, _)| scope.active());
+        LOCAL_PENDING.store(!queue.is_empty(), Ordering::Release);
+    }
+}
+
+pub(crate) fn enqueue_scoped(op: u8, d: &serde_json::Value, scope: RequestScope) -> Result<(), String> {
+    let wire = serde_json::json!({ "op": op, "d": d }).to_string();
+    queue_send(scope, wire)?;
     crate::patches::gateway::send_queued();
     Ok(())
 }
 
-pub fn drain_queued_sends() -> Vec<String> {
-    if !OUTBOUND_PENDING.swap(false, Ordering::AcqRel) {
-        return Vec::new();
-    }
+fn queue_send(scope: RequestScope, wire: String) -> Result<(), String> {
     let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.drain(..).collect()
+    if !scope.active() {
+        return Err("the gateway request has expired".into());
+    }
+    if q.len() >= MAX_QUEUED_SENDS {
+        q.retain(|(scope, _)| scope.active());
+        if q.len() >= MAX_QUEUED_SENDS {
+            return Err(format!("{MAX_QUEUED_SENDS} gateway frames are already waiting"));
+        }
+    }
+    q.push_back((scope, wire));
+    OUTBOUND_PENDING.store(true, Ordering::Release);
+    Ok(())
+}
+
+// Hand off a batch without holding the queue lock across native calls.
+// Check each lease as its frame is requested. An earlier native call may
+// have retired the rest of this plugin's frames or changed the account.
+pub(crate) fn queued_sends() -> impl Iterator<Item = String> {
+    let batch = if has_queued_sends() {
+        let mut q = OUTBOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        OUTBOUND_PENDING.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    } else {
+        VecDeque::new()
+    };
+    batch
+        .into_iter()
+        .filter_map(|(scope, wire)| scope.active().then_some(wire))
+}
+
+#[cfg(test)]
+pub fn drain_queued_sends() -> Vec<String> {
+    queued_sends().collect()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observes_keys() -> bool {
+    KEY_LISTENERS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observes_reply_previews() -> bool {
+    REPLY_PREVIEW_LISTENERS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observes_forward_previews() -> bool {
+    FORWARD_PREVIEW_LISTENERS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observes_inline_links() -> bool {
+    INLINE_LINK_LISTENERS.load(Ordering::Acquire)
+}
+
+pub(crate) fn observes_message_clicks() -> bool {
+    MESSAGE_CLICK_LISTENERS.load(Ordering::Acquire) != 0
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn observes_message_selections() -> bool {
+    MESSAGE_SELECTION_LISTENERS.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn observes_message_presses() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if observes_message_selections() {
+        return true;
+    }
+    observes_message_clicks()
+}
+
+fn publish_subscriptions(entries: std::sync::RwLockWriteGuard<'_, Vec<Entry>>) {
+    ENTRIES_COUNT.store(entries.len(), Ordering::Release);
+    let out = entries.iter().filter(|e| e.event.starts_with("equicord:out:")).count();
+    OUTBOUND_COUNT.store(out, Ordering::Release);
+    let clicks = entries.iter().filter(|e| e.event == MESSAGE_CLICK).count();
+    let previous = MESSAGE_CLICK_LISTENERS.swap(clicks, Ordering::AcqRel);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (before, after) = {
+        KEY_LISTENERS.store(
+            entries
+                .iter()
+                .any(|entry| matches!(entry.event.as_str(), "equicord:keydown" | "equicord:keyup")),
+            Ordering::Release,
+        );
+        let selections = entries
+            .iter()
+            .filter(|entry| matches!(entry.handler, Handler::After(_)) && entry.event == MESSAGE_SELECTION)
+            .count();
+        let prior = MESSAGE_SELECTION_LISTENERS.swap(selections, Ordering::AcqRel);
+        if previous != clicks || prior != selections {
+            crate::plugin_api::message_decorations::press::invalidate();
+        }
+        (previous + prior, clicks + selections)
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let (before, after) = (previous, clicks);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (previews_changed, forwards_changed, links_changed) = {
+        let changed = |event: &str, listeners: &AtomicBool| {
+            let active = entries
+                .iter()
+                .any(|entry| matches!(entry.handler, Handler::After(_)) && entry.event == event);
+            listeners.swap(active, Ordering::AcqRel) != active
+        };
+        (
+            changed(REPLY_PREVIEW_HOVER, &REPLY_PREVIEW_LISTENERS),
+            changed(FORWARD_PREVIEW_HOVER, &FORWARD_PREVIEW_LISTENERS),
+            changed(INLINE_LINK_HOVER, &INLINE_LINK_LISTENERS),
+        )
+    };
+    // Install or release native listeners on rows already in view. Do
+    // not hold the gateway registry while scheduling a GPUI redraw.
+    drop(entries);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if previews_changed || forwards_changed || links_changed {
+        if previews_changed {
+            crate::components::gpui::surface_hooks::clear_reply_hover();
+        }
+        if forwards_changed {
+            crate::components::gpui::surface_hooks::clear_forward_hover();
+        }
+        if links_changed {
+            crate::components::gpui::surface_hooks::clear_link_hover();
+        }
+        crate::plugin_api::message_decorations::request_redraw();
+    }
+    if (before == 0) != (after == 0) {
+        crate::plugin_api::message_decorations::request_redraw();
+    }
 }
 
 fn add(owner: Owner, event: &str, handler: Handler) -> u64 {
@@ -87,9 +246,7 @@ fn add(owner: Owner, event: &str, handler: Handler) -> u64 {
             event: event.to_owned(),
             handler,
         });
-        ENTRIES_COUNT.store(entries.len(), Ordering::Release);
-        let out = entries.iter().filter(|e| e.event.starts_with("equicord:out:")).count();
-        OUTBOUND_COUNT.store(out, Ordering::Release);
+        publish_subscriptions(entries);
     }
     id
 }
@@ -105,9 +262,7 @@ pub fn after(owner: Owner, event: &str, handler: impl Fn(&str, &str) + Send + Sy
 pub fn remove(id: u64) {
     if let Ok(mut entries) = ENTRIES.write() {
         entries.retain(|entry| entry.id != id);
-        ENTRIES_COUNT.store(entries.len(), Ordering::Release);
-        let out = entries.iter().filter(|e| e.event.starts_with("equicord:out:")).count();
-        OUTBOUND_COUNT.store(out, Ordering::Release);
+        publish_subscriptions(entries);
     }
 }
 
@@ -199,41 +354,25 @@ pub const LOCAL_EVENTS: [&str; 11] = [
     "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
-const DISPLAY_QUEUE: usize = 600;
-
-pub(crate) enum PatchMode {
-    Display,
-    Cached,
-    Refresh,
-}
 
 enum LocalEvent {
     Gateway(&'static str, String),
+    Preview {
+        id: u64,
+        data: String,
+    },
     MessagePatch {
         channel_id: String,
         message_id: String,
         guild_id: Option<String>,
         fields: Map<String, Value>,
-        mode: PatchMode,
+        refresh_accessories: bool,
     },
-}
-
-impl LocalEvent {
-    fn display_target(&self) -> Option<(&str, &str)> {
-        match self {
-            Self::MessagePatch {
-                channel_id,
-                message_id,
-                mode: PatchMode::Display,
-                ..
-            } => Some((channel_id, message_id)),
-            _ => None,
-        }
-    }
 }
 
 pub(crate) struct LocalFrame {
     pub(crate) bytes: Vec<u8>,
+    pub(crate) native_only: bool,
     pub(crate) updated_message: Option<LocalMessageUpdate>,
 }
 
@@ -243,9 +382,36 @@ pub(crate) struct LocalMessageUpdate {
     pub(crate) refresh_accessories: bool,
 }
 
-static LOCAL: Mutex<VecDeque<LocalEvent>> = Mutex::new(VecDeque::new());
+static LOCAL: Mutex<VecDeque<(RequestScope, LocalEvent)>> = Mutex::new(VecDeque::new());
 static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
+
+// Phoenix can retain a native-only row past plugin unload, account changes
+// and local deletes. Keep only the generated IDs for the process lifetime.
+// The 512 KiB cap refuses new previews while protecting every retained row.
+const MAX_PREVIEWS: usize = 65_536;
+static PRIVATE_PREVIEWS: RwLock<Vec<u64>> = RwLock::new(Vec::new());
+static FIRST_PREVIEW: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn private_preview(message: u64) -> bool {
+    message >= FIRST_PREVIEW.load(Ordering::Acquire)
+        && PRIVATE_PREVIEWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .binary_search(&message)
+            .is_ok()
+}
+
+fn remember_preview(ids: &mut Vec<u64>, message: u64) -> bool {
+    let Err(index) = ids.binary_search(&message) else {
+        return true;
+    };
+    if ids.len() >= MAX_PREVIEWS {
+        return false;
+    }
+    ids.insert(index, message);
+    true
+}
 
 pub fn enable_local() {
     LOCAL_READY.store(true, Ordering::Release);
@@ -263,36 +429,61 @@ pub fn has_local_frames() -> bool {
     LOCAL_PENDING.load(Ordering::Acquire)
 }
 
+// Account changes retire queued rows and local events without disabling the
+// installed transport. Plugin shutdown alone can still perform local cleanup.
+pub(crate) fn clear_account() {
+    discard_stale_sends();
+}
+
 pub fn dispatch_local(event: &str, data: &str) -> Result<(), String> {
+    let scope = RequestScope::account();
     let Some(event) = LOCAL_EVENTS.into_iter().find(|known| *known == event) else {
         return Err(format!("{event} cannot be dispatched locally"));
     };
     if !serde_json::from_str::<&RawValue>(data).is_ok_and(|raw| raw.get().starts_with('{')) {
         return Err("the data must be a JSON object".to_owned());
     }
-    enqueue_local_event(LocalEvent::Gateway(event, data.to_owned()))
+    enqueue_local_event(scope, LocalEvent::Gateway(event, data.to_owned()))
 }
 
-fn enqueue_local_event(event: LocalEvent) -> Result<(), String> {
+pub(crate) fn queue_bot_message(scope: RequestScope, message: &Value, preview: bool) -> bool {
+    let event = if preview {
+        let Some(id) = message["id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .filter(|&id| crate::plugin_api::extensions::is_snowflake(id))
+        else {
+            return false;
+        };
+        LocalEvent::Preview {
+            id,
+            data: message.to_string(),
+        }
+    } else {
+        LocalEvent::Gateway("MESSAGE_CREATE", message.to_string())
+    };
+    enqueue_local_event(scope, event).is_ok()
+}
+
+fn enqueue_local_event(scope: RequestScope, event: LocalEvent) -> Result<(), String> {
     let mut local = LOCAL.lock().map_err(|_| "local events are not available".to_owned())?;
-    if !LOCAL_READY.load(Ordering::Acquire) {
+    if !LOCAL_READY.load(Ordering::Acquire) || !scope.active() {
         return Err("local events are not available".to_owned());
     }
-    let display = event.display_target();
-    if let Some(target) = display {
-        local.retain(|queued| queued.display_target() != Some(target));
+    if local.len() >= LOCAL_QUEUE {
+        local.retain(|(queued, _)| queued.active());
+        if local.len() >= LOCAL_QUEUE {
+            return Err(format!("{LOCAL_QUEUE} local events are already waiting"));
+        }
     }
-    let limit = if display.is_some() { DISPLAY_QUEUE } else { LOCAL_QUEUE };
-    if local.len() >= limit
-        && local
-            .iter()
-            .filter(|e| e.display_target().is_some() == display.is_some())
-            .count()
-            >= limit
-    {
-        return Err(format!("{limit} local events are already waiting"));
+    if let LocalEvent::Preview { id, .. } = &event {
+        let mut ids = PRIVATE_PREVIEWS.write().unwrap_or_else(|e| e.into_inner());
+        if !remember_preview(&mut ids, *id) {
+            return Err("the local preview limit was reached".to_owned());
+        }
+        FIRST_PREVIEW.fetch_min(*id, Ordering::Release);
     }
-    local.push_back(event);
+    local.push_back((scope, event));
     LOCAL_PENDING.store(true, Ordering::Release);
     Ok(())
 }
@@ -306,8 +497,9 @@ pub fn queue_message_patch(
     message_id: &str,
     guild_id: Option<&str>,
     fields: &Map<String, Value>,
-    mode: PatchMode,
+    refresh_accessories: bool,
 ) -> bool {
+    let scope = RequestScope::account();
     if !LOCAL_READY.load(Ordering::Acquire)
         || ![channel_id, message_id]
             .into_iter()
@@ -321,13 +513,16 @@ pub fn queue_message_patch(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     !fields.is_empty()
-        && enqueue_local_event(LocalEvent::MessagePatch {
-            channel_id: channel_id.to_owned(),
-            message_id: message_id.to_owned(),
-            guild_id: guild_id.map(str::to_owned),
-            fields,
-            mode,
-        })
+        && enqueue_local_event(
+            scope,
+            LocalEvent::MessagePatch {
+                channel_id: channel_id.to_owned(),
+                message_id: message_id.to_owned(),
+                guild_id: guild_id.map(str::to_owned),
+                fields,
+                refresh_accessories,
+            },
+        )
         .is_ok()
 }
 
@@ -338,7 +533,7 @@ pub fn supersede_message_patch(channel_id: &str, message_id: &str, newer: Option
         return;
     }
     let Ok(mut queue) = LOCAL.lock() else { return };
-    queue.retain_mut(|event| {
+    queue.retain_mut(|(_, event)| {
         let LocalEvent::MessagePatch {
             channel_id: channel,
             message_id: message,
@@ -359,20 +554,36 @@ pub fn supersede_message_patch(channel_id: &str, message_id: &str, newer: Option
 }
 
 pub(crate) fn next_local_frame() -> Option<LocalFrame> {
-    let event = {
-        let mut local = LOCAL.lock().ok()?;
-        let event = local.pop_front();
-        LOCAL_PENDING.store(!local.is_empty(), Ordering::Release);
-        event?
-    };
+    // Skip retired previews even if their owner unloaded while the gateway
+    // was draining. Never hide a valid event behind a stale queue head.
+    for _ in 0..LOCAL_QUEUE {
+        let (scope, event) = {
+            let mut local = LOCAL.lock().ok()?;
+            let event = local.pop_front();
+            LOCAL_PENDING.store(!local.is_empty(), Ordering::Release);
+            event?
+        };
+        if scope.active() {
+            let frame = local_frame(event);
+            if scope.active() {
+                return Some(frame);
+            }
+        }
+    }
+    None
+}
+
+fn local_frame(event: LocalEvent) -> LocalFrame {
+    let native_only = !matches!(event, LocalEvent::Gateway(..));
     let (event, data, updated_message) = match event {
         LocalEvent::Gateway(event, data) => (event, data, None),
+        LocalEvent::Preview { data, .. } => ("MESSAGE_CREATE", data, None),
         LocalEvent::MessagePatch {
             channel_id,
             message_id,
             guild_id,
             mut fields,
-            mode,
+            refresh_accessories,
         } => {
             fields.insert("channel_id".into(), Value::String(channel_id.clone()));
             fields.insert("id".into(), Value::String(message_id.clone()));
@@ -385,15 +596,16 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
                 Some(LocalMessageUpdate {
                     channel_id,
                     message_id,
-                    refresh_accessories: matches!(mode, PatchMode::Refresh),
+                    refresh_accessories,
                 }),
             )
         }
     };
-    Some(LocalFrame {
+    LocalFrame {
         bytes: format!(r#"{{"op":0,"s":null,"t":"{event}","d":{data}}}"#).into_bytes(),
+        native_only,
         updated_message,
-    })
+    }
 }
 
 pub fn emit(event: &str, data: &str) {
@@ -797,6 +1009,223 @@ mod tests {
     const FRAME: &[u8] = br#"{"t":"TEST_EVENT","s":7,"op":0,"d":{"id":"123456789012345678","n":1}}"#;
 
     #[test]
+    fn network_scope_gateway_capacity_preserves_every_accepted_live_frame_in_order() {
+        let _home = crate::api::settings_model::tests::Home::new("gateway-capacity");
+        drain_queued_sends();
+        let owner = Arc::new(());
+        let retired = RequestScope::plugin(&owner);
+        let live = |index| queue_send(RequestScope::account(), format!("frame-{index}"));
+        live(0).unwrap();
+        queue_send(retired.clone(), "expired".to_owned()).unwrap();
+        for index in 1..MAX_QUEUED_SENDS - 1 {
+            live(index).unwrap();
+        }
+        drop(owner);
+        assert!(queue_send(retired, "late".to_owned()).is_err());
+        live(MAX_QUEUED_SENDS - 1).unwrap();
+        assert!(live(MAX_QUEUED_SENDS).is_err());
+        assert!(queued_sends().eq((0..MAX_QUEUED_SENDS).map(|i| format!("frame-{i}"))));
+        assert!(!has_queued_sends());
+    }
+
+    #[test]
+    fn network_scope_gateway_batch_rechecks_owner_and_account_before_each_handoff() {
+        let _home = crate::api::settings_model::tests::Home::new("gateway-batch");
+        drain_queued_sends();
+        let owner = Arc::new(());
+        let scope = RequestScope::plugin(&owner);
+        let account = RequestScope::account();
+        queue_send(scope.clone(), "first".into()).unwrap();
+        queue_send(scope, "retired".into()).unwrap();
+        queue_send(account.clone(), "other".into()).unwrap();
+        queue_send(account.clone(), "old".into()).unwrap();
+        let mut batch = queued_sends();
+        assert_eq!(batch.next().as_deref(), Some("first"));
+        drop(owner);
+        assert_eq!(batch.next().as_deref(), Some("other"));
+        crate::api::state::reset();
+        assert!(queue_send(account, "stale".into()).is_err());
+        queue_send(RequestScope::account(), "new".into()).unwrap();
+        assert_eq!(batch.next(), None);
+        assert_eq!(drain_queued_sends(), ["new"]);
+        assert!(!has_queued_sends());
+    }
+
+    #[test]
+    fn network_scope_retires_local_events_and_native_row_updates_without_disabling_the_transport() {
+        let _home = crate::api::settings_model::tests::Home::new("gateway-scope");
+        enable_local();
+        let account = RequestScope::account();
+        dispatch_local("MESSAGE_DELETE", r#"{"id":"123456789012345678"}"#).unwrap();
+        let fields = Map::from_iter([("content".to_owned(), json!("old"))]);
+        assert!(queue_message_patch(
+            "123456789012345679",
+            "123456789012345678",
+            None,
+            &fields,
+            true
+        ));
+        assert!(has_local_frames());
+        crate::api::state::reset();
+        assert!(!has_local_frames());
+        assert!(next_local_frame().is_none());
+        assert!(enqueue_local_event(account, LocalEvent::Gateway("TYPING_START", "{}".into())).is_err());
+        dispatch_local("CHANNEL_UPDATE", r#"{"id":"123456789012345680"}"#).unwrap();
+        let frame = next_local_frame().unwrap();
+        disable_local();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.bytes).unwrap(),
+            json!({
+                "op": 0, "s": null, "t": "CHANNEL_UPDATE", "d": {"id":"123456789012345680"}
+            })
+        );
+        assert!(frame.updated_message.is_none());
+    }
+
+    #[test]
+    fn private_preview_limit_keeps_the_oldest_and_handles_out_of_order_delivery() {
+        let mut ids = Vec::new();
+        for id in [3, 1, 2, 1] {
+            assert!(remember_preview(&mut ids, id));
+        }
+        assert_eq!(ids, [1, 2, 3]);
+        ids.extend(4..=MAX_PREVIEWS as u64);
+        assert!(!remember_preview(&mut ids, MAX_PREVIEWS as u64 + 1));
+        assert!(remember_preview(&mut ids, 1));
+        assert_eq!(ids.len(), MAX_PREVIEWS);
+        assert_eq!(ids[0], 1);
+        assert_eq!(ids.last(), Some(&(MAX_PREVIEWS as u64)));
+    }
+
+    #[test]
+    fn private_preview_selection_stays_blocked_even_if_the_same_id_is_cached_later() {
+        use crate::api::state;
+        use crate::plugin_api::commands::send_bot_message;
+
+        let _home = crate::api::settings_model::tests::Home::new("preview-selection");
+        state::reset();
+        state::ingest("READY", r#"{"user":{"id":"7"}}"#);
+        let channel = 123456789012345678u64;
+        state::ingest(
+            "CHANNEL_CREATE",
+            &json!({"id":channel.to_string(),"type":1}).to_string(),
+        );
+        enable_local();
+        let draft = send_bot_message(&channel.to_string(), &json!({"content":"sample", "author":{"id":"7"}}));
+        assert!(next_local_frame().unwrap().native_only);
+        disable_local();
+        let private: u64 = draft["id"].as_str().unwrap().parse().unwrap();
+        for id in [private, private + 1] {
+            let row = json!({
+                "channel_id":channel.to_string(), "id":id.to_string(), "type":0,
+                "author":{"id":"323456789012345678"}, "content":"sample",
+            });
+            state::ingest("MESSAGE_CREATE", &row.to_string());
+            assert_eq!(state::matches_message_selection(channel, id, "sample"), id != private);
+            assert_eq!(state::matches_message_body(channel, id, |_| true), id != private);
+            assert_eq!(state::message_link_target_available(channel, id, None), id != private);
+        }
+        state::reset();
+    }
+
+    #[test]
+    fn retired_preview_owners_neither_fill_the_local_queue_nor_hide_other_events() {
+        let _home = crate::api::settings_model::tests::Home::new("preview-scope");
+        disable_local();
+        enable_local();
+        let owner = Arc::new(());
+        let scope = RequestScope::plugin(&owner);
+        let preview = || json!({"id":crate::plugin_api::commands::generate_id()});
+        assert!(!queue_bot_message(scope.clone(), &json!({}), true));
+        assert!(!queue_bot_message(scope.clone(), &json!({"id":"123"}), true));
+        for _ in 0..LOCAL_QUEUE {
+            assert!(queue_bot_message(scope.clone(), &preview(), true));
+        }
+        assert!(dispatch_local("CHANNEL_UPDATE", "{}").is_err());
+        drop(owner);
+        assert!(!queue_bot_message(scope, &preview(), true));
+        dispatch_local("CHANNEL_UPDATE", "{}").unwrap();
+        assert!(!next_local_frame().unwrap().native_only);
+
+        let other = Arc::new(());
+        assert!(queue_bot_message(RequestScope::plugin(&other), &preview(), true));
+        dispatch_local("MESSAGE_DELETE", r#"{"id":"123"}"#).unwrap();
+        drop(other);
+        let frame = next_local_frame().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.bytes).unwrap()["t"],
+            "MESSAGE_DELETE"
+        );
+        assert!(!has_local_frames());
+        disable_local();
+    }
+
+    #[test]
+    fn local_draft_previews_never_replace_the_latest_message_or_acknowledge_a_channel() {
+        use crate::api::state;
+        use crate::plugin_api::commands::send_bot_message;
+
+        let _home = crate::api::settings_model::tests::Home::new("preview");
+        state::reset();
+        state::ingest(
+            "READY",
+            r#"{"user":{"id":"7"},"read_state":{"entries":[{"id":"11","last_message_id":"100"}]}}"#,
+        );
+        state::ingest("CHANNEL_CREATE", r#"{"id":"11","type":1,"last_message_id":"101"}"#);
+        state::ingest(
+            "MESSAGE_CREATE",
+            r#"{"channel_id":"11","id":"101","author":{"id":"8"}}"#,
+        );
+        let unread = || state::query("channelReadState", "11", "");
+        let latest = || state::query("messages", "11", "1")[0]["id"].clone();
+        let before = unread();
+        assert_eq!(before["unread"], true);
+
+        enable_local();
+        let draft = json!({"content":"draft","author":{"id":"7"},"channel_id":"12"});
+        let preview = send_bot_message("11", &draft);
+        assert_eq!(preview["channel_id"], "11");
+        assert_eq!(preview["flags"], 64);
+        let frame = next_local_frame().unwrap();
+        assert!(frame.native_only);
+        assert!(frame.updated_message.is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.bytes).unwrap(),
+            json!({"op":0,"s":null,"t":"MESSAGE_CREATE","d":preview})
+        );
+
+        let delete = json!({"channel_id":"11","id":preview["id"]}).to_string();
+        dispatch_local("MESSAGE_DELETE", &delete).unwrap();
+        let frame = next_local_frame().unwrap();
+        assert!(!frame.native_only);
+        inbound(&frame.bytes).unwrap().finish();
+        assert_eq!(latest(), "101");
+        assert_eq!(unread(), before);
+
+        for message in [
+            json!({"content":"bot"}),
+            json!({"author":{"id":"8"},"flags":64}),
+            json!({"author":{"id":"7"},"flags":0}),
+            json!({"author":{"id":"7"},"id":"103"}),
+        ] {
+            send_bot_message("11", &message);
+            assert!(!next_local_frame().unwrap().native_only);
+        }
+        dispatch_local("MESSAGE_CREATE", &preview.to_string()).unwrap();
+        let frame = next_local_frame().unwrap();
+        assert!(!frame.native_only);
+        inbound(&frame.bytes).unwrap().finish();
+        assert_eq!(latest(), preview["id"]);
+        assert_eq!(unread()["unread"], false);
+
+        send_bot_message("11", &draft);
+        assert!(has_local_frames());
+        state::reset();
+        assert!(next_local_frame().is_none());
+        disable_local();
+    }
+
+    #[test]
     fn frames_nobody_listens_to_are_untouched() {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the test holds LOCK, so no other test uses the variable.
@@ -839,36 +1268,6 @@ mod tests {
         dispatch.finish();
         assert_eq!(*seen.lock().unwrap(), r#"{"n":3}"#);
         ids.into_iter().for_each(remove);
-    }
-
-    #[test]
-    fn hiding_a_typing_indicator_preserves_observers_but_respects_a_block() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = br#"{"t":"TYPING_START","s":8,"op":0,"d":{"user_id":"1","channel_id":"10"}}"#;
-        let owner = Owner::new();
-        let hide = before(owner, "equicord:typing-display", |_, _| Verdict::Drop);
-        let hidden = inbound(frame).unwrap();
-        let wire: Value = serde_json::from_slice(hidden.frame.as_ref().unwrap()).unwrap();
-        assert_eq!(wire, json!({"t":"EQUICORD_DROPPED","s":8,"op":0,"d":{}}));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let out = seen.clone();
-        let observer = after(owner, "TYPING_START", move |_, data| {
-            out.lock().unwrap().push(data.to_owned())
-        });
-        let edit = before(owner, "TYPING_START", |_, _| {
-            Verdict::Replace(r#"{"user_id":"2","channel_id":"10"}"#.into())
-        });
-        inbound(frame).unwrap().finish();
-        assert_eq!(*seen.lock().unwrap(), [r#"{"user_id":"2","channel_id":"10"}"#]);
-        let block = before(owner, "TYPING_START", |_, _| Verdict::Drop);
-        inbound(frame).unwrap().finish();
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        [block, hide, edit].into_iter().for_each(remove);
-        let native = inbound(frame).unwrap();
-        assert!(native.frame.is_none());
-        native.finish();
-        assert_eq!(seen.lock().unwrap().len(), 2);
-        remove(observer);
     }
 
     #[test]

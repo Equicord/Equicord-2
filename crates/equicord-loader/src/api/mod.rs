@@ -1,14 +1,62 @@
 pub mod datastore;
 pub(crate) mod fetch;
 pub mod gateway;
+mod guild_notifications;
 pub mod local_net;
 mod read_states;
 pub mod rest;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod role_icons;
 pub mod settings_model;
 pub mod state;
+pub(crate) mod streams;
 pub mod styles;
 pub(crate) mod theme_options;
+mod thread_mutes;
 pub mod users;
+
+/// Lease for work that can wait in the transport or plugin queues. The
+/// bridge owns one strong reference per plugin lifetime. Internal requests
+/// have no plugin owner, but still belong to their originating account.
+#[derive(Clone)]
+pub(crate) struct RequestScope {
+    account: u64,
+    owner: Option<std::sync::Weak<()>>,
+}
+
+impl RequestScope {
+    pub(crate) fn account() -> Self {
+        Self {
+            account: state::account_generation(),
+            owner: None,
+        }
+    }
+
+    pub(crate) fn plugin(owner: &std::sync::Arc<()>) -> Self {
+        Self {
+            owner: Some(std::sync::Arc::downgrade(owner)),
+            ..Self::account()
+        }
+    }
+
+    pub(crate) fn owner_alive(&self) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner.strong_count() != 0)
+    }
+
+    /// Whether both leases belong to the same plugin lifetime, or both to no plugin.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        match (&self.owner, &other.owner) {
+            (Some(mine), Some(theirs)) => mine.ptr_eq(theirs),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.account == state::account_generation() && self.owner_alive()
+    }
+}
 
 /// GPUI's `SharedString`. A tag below `STATIC_TAG` is the length of text stored inline, `STATIC_TAG` marks a
 /// `&'static str` and `ARC_TAG` an `Arc<str>`.

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::RequestScope;
 use super::local_net::is_loopback_http_url;
 
 pub struct Response {
@@ -46,6 +47,17 @@ pub fn clear_test_mock() {
 }
 
 pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
+    send_scoped(request, RequestScope::account(), done);
+}
+
+pub(crate) fn send_scoped(
+    request: &str,
+    scope: RequestScope,
+    done: impl FnOnce(Result<Response, String>) + Send + 'static,
+) {
+    if !scope.active() {
+        return done(Err("the request was cancelled".into()));
+    }
     let request: Value = serde_json::from_str(request).unwrap_or_default();
     let path = request["path"].as_str().unwrap_or_default();
     if !path.starts_with('/') || path.starts_with("//") {
@@ -63,7 +75,7 @@ pub fn send(request: &str, done: impl FnOnce(Result<Response, String>) + Send + 
         }
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    native::send(&request, false, Box::new(done));
+    native::send(&request, false, scope, Box::new(done));
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     done(Err("RestAPI is not available on this platform yet".to_owned()));
 }
@@ -74,7 +86,7 @@ pub(crate) fn send_history(channel: u64, message: u64, done: impl FnOnce(Result<
         "method": "GET",
         "path": format!("/channels/{channel}/messages?around={message}&limit=50"),
     });
-    native::send(&request, false, Box::new(done));
+    native::send(&request, false, RequestScope::account(), Box::new(done));
 }
 
 pub(crate) fn public_get(request: Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
@@ -85,12 +97,20 @@ pub(crate) fn public_get(request: Value, done: impl FnOnce(Result<Response, Stri
 }
 
 pub fn external(request: &Value, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
-    let body = (!request["body"].is_null()).then(|| (request["body"].to_string().into_bytes(), "application/json"));
-    fetch(request, body, Box::new(done));
+    fetch(request, None, None, Box::new(done));
 }
 
 pub fn external_raw(request: &Value, body: Vec<u8>, done: impl FnOnce(Result<Response, String>) + Send + 'static) {
-    fetch(request, Some((body, "application/octet-stream")), Box::new(done));
+    fetch(request, Some(body), None, Box::new(done));
+}
+
+pub(crate) fn fetch_scoped(
+    request: &Value,
+    body: Option<Vec<u8>>,
+    scope: RequestScope,
+    done: impl FnOnce(Result<Response, String>) + Send + 'static,
+) {
+    fetch(request, body, Some(scope), Box::new(done));
 }
 
 const EXTERNAL_URL_REFUSED: &str = "url must be https:// or http:// to localhost, 127.0.0.1 or [::1]";
@@ -99,10 +119,21 @@ pub(super) fn is_allowed_external_url(url: &str) -> bool {
     url.starts_with("https://") || is_loopback_http_url(url)
 }
 
-fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
+fn external_body(request: &Value, raw: Option<Vec<u8>>) -> Option<(Vec<u8>, &'static str)> {
+    if let Some(bytes) = raw {
+        return Some((bytes, "application/octet-stream"));
+    }
+    (!request["body"].is_null()).then(|| (request["body"].to_string().into_bytes(), "application/json"))
+}
+
+fn fetch(request: &Value, raw: Option<Vec<u8>>, scope: Option<RequestScope>, done: Done) {
+    if scope.as_ref().is_some_and(|s| !s.active()) {
+        return done(Err("the request was cancelled".into()));
+    }
     if !is_allowed_external_url(request["path"].as_str().unwrap_or_default()) {
         return done(Err(EXTERNAL_URL_REFUSED.to_owned()));
     }
+    let body = external_body(request, raw);
     #[cfg(test)]
     {
         let mocked = MOCK_REST
@@ -123,7 +154,12 @@ fn fetch(request: &Value, body: Option<(Vec<u8>, &'static str)>, done: Done) {
     {
         let request = request.clone();
         super::fetch::dispatch(
-            move || super::fetch::send(&request, body, super::fetch::Mode::External),
+            move || {
+                if scope.is_some_and(|s| !s.active()) {
+                    return Err("the request was cancelled".into());
+                }
+                super::fetch::send(&request, body, super::fetch::Mode::External)
+            },
             done,
         );
     }
@@ -156,7 +192,7 @@ mod native {
 
     use serde_json::Value;
 
-    use super::{Done, Response};
+    use super::{Done, RequestScope, Response};
     use crate::log;
     use crate::utils::arguments;
     use crate::utils::arm64;
@@ -693,6 +729,7 @@ mod native {
         _header_text: Vec<String>,
         _body: Option<SharedBody>,
         future: Option<[usize; 2]>,
+        scope: RequestScope,
         done: Option<Done>,
     }
 
@@ -1455,105 +1492,6 @@ mod native {
     }
 
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
-        image.cached_locate(
-            "api::rest::native",
-            |n: &Native, w| {
-                let Ok(layout) = &n.layout else {
-                    // Only cache complete native layouts; if layout failed, let it re-evaluate.
-                    w.usize(usize::MAX);
-                    return;
-                };
-                w.code(n.send_bytes);
-                w.opt_addr(n.send_vtable);
-                w.code(n.join_drop);
-                w.code(n.box_drop);
-                w.code(n.error_drop);
-                w.code(n.body);
-                w.addr(n.static_bytes.0);
-                w.usize(n.token.client);
-                w.usize(n.token.no_token);
-                w.usize(match n.spawn_args {
-                    SpawnArgs::LocationFifth => 0,
-                    SpawnArgs::ZeroThenLocation => 1,
-                });
-                w.usize(n.reply.bytes);
-                w.usize(n.reply.status);
-                w.usize(layout.size);
-                w.opt_usize(layout.parts_content_type);
-                w.usize(layout.content_type);
-                w.usize(layout.body);
-                w.usize(layout.headers);
-                w.usize(layout.flags);
-                let mut defaults_bytes = Vec::with_capacity(layout.defaults.len() * 8);
-                for &word in &layout.defaults {
-                    defaults_bytes.extend_from_slice(&word.to_le_bytes());
-                }
-                w.bytes(&defaults_bytes);
-            },
-            |r| {
-                let send_bytes = r.code()?;
-                let send_vtable = r.opt_addr()?;
-                let join_drop = r.code()?;
-                let box_drop = r.code()?;
-                let error_drop = r.code()?;
-                let body = r.code()?;
-                let static_bytes = StaticBytesVtable(r.addr()?);
-                let token = TokenField {
-                    client: r.usize()?,
-                    no_token: r.usize()?,
-                };
-                let spawn_args = match r.usize()? {
-                    0 => SpawnArgs::LocationFifth,
-                    1 => SpawnArgs::ZeroThenLocation,
-                    _ => return None,
-                };
-                let reply = ReplyField {
-                    bytes: r.usize()?,
-                    status: r.usize()?,
-                };
-                let size = r.usize()?;
-                let parts_content_type = r.opt_usize()?;
-                let content_type = r.usize()?;
-                let body_off = r.usize()?;
-                let headers = r.usize()?;
-                let flags = r.usize()?;
-                let defaults_bytes = r.bytes()?;
-                if !defaults_bytes.len().is_multiple_of(8) {
-                    return None;
-                }
-                let defaults: Vec<u64> = defaults_bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&chunk| u64::from_le_bytes(chunk))
-                    .collect();
-                Some(Native {
-                    send_bytes,
-                    send_vtable,
-                    join_drop,
-                    box_drop,
-                    error_drop,
-                    body,
-                    static_bytes,
-                    layout: Ok(Layout {
-                        size,
-                        defaults,
-                        parts_content_type,
-                        content_type,
-                        body: body_off,
-                        headers,
-                        flags,
-                    }),
-                    token,
-                    spawn_args,
-                    reply,
-                })
-            },
-            || resolve_uncached(image),
-        )
-    }
-
-    fn resolve_uncached(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
         let word = |at: usize| {
             image
@@ -2021,6 +1959,13 @@ mod native {
 
     unsafe extern "C-unwind" fn poll_request(data: *mut Request, cx: *mut c_void) -> u8 {
         let request = &mut *data;
+        // The executor can start or resume this request after an account
+        // switch or unload. Use the same teardown as a canceled task.
+        if !request.scope.active() {
+            drop_future(&mut request.future);
+            settle(request.done.take(), Err("the request was cancelled".into()));
+            return 0;
+        }
         let Some(Ok(native)) = NATIVE.get() else { return 0 };
         let future = match request.future {
             Some(future) => future,
@@ -2187,60 +2132,7 @@ mod native {
         join_drop(&handle);
     }
 
-    pub(super) fn request_body(request: &Value) -> Result<(&'static str, Option<Vec<u8>>), &'static str> {
-        const BOUNDARY: &str = "----EquicordFormBoundary72A4A5BD";
-        let body = &request["body"];
-        let file = &request["file"];
-        if file.is_null() {
-            return Ok(if body.is_null() {
-                ("", None)
-            } else {
-                ("application/json", Some(body.to_string().into_bytes()))
-            });
-        }
-
-        let valid = |s: &str| !s.is_empty() && !s.contains(['"', '\\']) && !s.chars().any(char::is_control);
-        let field = file["field"].as_str().unwrap_or("file");
-        if !valid(field) {
-            return Err("invalid file field");
-        }
-        let filename = file["filename"]
-            .as_str()
-            .filter(|s| valid(s))
-            .ok_or("invalid filename")?;
-        let mime = file["contentType"]
-            .as_str()
-            .filter(|s| valid(s) && s.is_ascii())
-            .ok_or("invalid file content type")?;
-        let data = crate::bridge::b64_decode(file["data"].as_str().ok_or("missing file data")?);
-        let mut bytes = Vec::new();
-        if !body.is_null() {
-            for (key, value) in body.as_object().ok_or("expected form fields")? {
-                let value = value.as_str().ok_or("expected a string form field")?;
-                if !valid(key) || key == field || value.contains(BOUNDARY) {
-                    return Err("invalid form field");
-                }
-                bytes.extend(
-                    format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n")
-                        .bytes(),
-                );
-            }
-        }
-        if memchr::memmem::find(&data, BOUNDARY.as_bytes()).is_some() {
-            return Err("file contains the form boundary");
-        }
-        bytes.extend(format!(
-            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        ).bytes());
-        bytes.extend(data);
-        bytes.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
-        Ok((
-            "multipart/form-data; boundary=----EquicordFormBoundary72A4A5BD",
-            Some(bytes),
-        ))
-    }
-
-    pub fn send(request: &Value, anonymous: bool, done: Done) {
+    pub fn send(request: &Value, anonymous: bool, scope: RequestScope, done: Done) {
         let Some(native) = loaded() else {
             return done(Err("RestAPI is not available on this Discord build".to_owned()));
         };
@@ -2261,11 +2153,13 @@ mod native {
             return done(Err("unsupported method".to_owned()));
         };
 
-        let (content_type, bytes) = match request_body(request) {
-            Ok(body) => body,
-            Err(err) => return done(Err(err.to_owned())),
-        };
-        let body = bytes.map(|bytes| SharedBody::new(bytes, native.static_bytes.body_vtable()));
+        let mut content_type = "";
+        let mut body = None;
+        if !request["body"].is_null() {
+            content_type = "application/json";
+            let bytes = request["body"].to_string().into_bytes();
+            body = Some(SharedBody::new(bytes, native.static_bytes.body_vtable()));
+        }
         let header_text: Vec<String> = request["headers"]
             .as_object()
             .into_iter()
@@ -2305,6 +2199,7 @@ mod native {
             _header_text: header_text,
             _body: body,
             future: None,
+            scope,
             done: Some(done),
         }));
         unsafe { spawn_future(native, request as usize, &FUTURE_VTABLE as *const FutureVtable as usize) };
@@ -2549,6 +2444,7 @@ mod native {
                     _header_text: Vec::new(),
                     _body: Some(body),
                     future: None,
+                    scope: super::RequestScope::account(),
                     done: Some(Box::new(move |result| {
                         assert_eq!(result.err().as_deref(), Some("the request was cancelled"));
                         seen.store(true, std::sync::atomic::Ordering::Release);
@@ -2575,6 +2471,43 @@ mod external_url_tests {
     use crate::api::local_net::LOOPBACK_HTTP_CASES;
 
     #[test]
+    fn network_scope_keeps_json_bodies_and_raw_precedence() {
+        use super::external_body;
+        use serde_json::json;
+
+        for body in [json!({"object": 1}), json!([false, 2]), json!(0), json!(false)] {
+            let request = json!({"body": body});
+            assert_eq!(
+                external_body(&request, None),
+                Some((body.to_string().into_bytes(), "application/json"))
+            );
+            assert_eq!(
+                external_body(&request, Some(vec![0, 255])),
+                Some((vec![0, 255], "application/octet-stream"))
+            );
+        }
+        assert_eq!(external_body(&json!({}), None), None);
+        assert_eq!(external_body(&json!({"body": null}), None), None);
+    }
+
+    #[test]
+    fn network_scope_rejects_retired_work_before_transport() {
+        let owner = std::sync::Arc::new(());
+        let scope = super::RequestScope::plugin(&owner);
+        drop(owner);
+        let (send, responses) = std::sync::mpsc::channel();
+        let other = send.clone();
+        super::send_scoped("{}", scope.clone(), move |reply| send.send(reply.err()).unwrap());
+        super::fetch_scoped(&serde_json::json!({}), None, scope, move |reply| {
+            other.send(reply.err()).unwrap();
+        });
+        assert_eq!(
+            responses.into_iter().collect::<Vec<_>>(),
+            vec![Some("the request was cancelled".to_owned()); 2]
+        );
+    }
+
+    #[test]
     fn plain_http_reaches_only_loopback_hosts() {
         for &(url, expected) in LOOPBACK_HTTP_CASES {
             assert_eq!(super::is_allowed_external_url(url), expected, "{url}");
@@ -2585,48 +2518,6 @@ mod external_url_tests {
 
 #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod tests {
-    #[test]
-    fn multipart_preserves_binary_files_and_rejects_ambiguous_parts() {
-        let mut request = serde_json::json!({
-            "body":{"name":"Moon 🌙"},
-            "file":{"filename":"moon.gif","contentType":"image/gif","data":"AP8B"}
-        });
-        let (content_type, bytes) = super::native::request_body(&request).unwrap();
-        let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
-        let mut expected = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nMoon 🌙\r\n\
-             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"moon.gif\"\r\nContent-Type: image/gif\r\n\r\n"
-        ).into_bytes();
-        expected.extend([0, 255, 1]);
-        expected.extend(format!("\r\n--{boundary}--\r\n").bytes());
-        assert_eq!(bytes.unwrap(), expected);
-        request["file"]["field"] = "files[0]".into();
-        let (_, bytes) = super::native::request_body(&request).unwrap();
-        assert!(String::from_utf8_lossy(&bytes.unwrap()).contains(r#"name="files[0]"; filename="moon.gif""#));
-        request["body"]["files[0]"] = "duplicate".into();
-        assert!(super::native::request_body(&request).is_err());
-        request["body"].as_object_mut().unwrap().remove("files[0]");
-        for (key, bad) in [
-            ("field", "bad\n"),
-            ("filename", "x\"\r\n"),
-            ("contentType", "image/png\r\nFoo: bar"),
-        ] {
-            let mut invalid = request.clone();
-            invalid["file"][key] = bad.into();
-            assert!(super::native::request_body(&invalid).is_err());
-        }
-        request["body"]["name"] = format!("\r\n--{boundary}\r\n").into();
-        assert!(super::native::request_body(&request).is_err());
-        request["file"] = serde_json::Value::Null;
-        let (content_type, bytes) = super::native::request_body(&request).unwrap();
-        assert_eq!(content_type, "application/json");
-        assert_eq!(bytes.unwrap(), request["body"].to_string().as_bytes());
-        assert_eq!(
-            super::native::request_body(&serde_json::Value::Null).unwrap(),
-            ("", None)
-        );
-    }
-
     #[test]
     fn a_reply_handler_that_panics_does_not_unwind_into_its_caller() {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

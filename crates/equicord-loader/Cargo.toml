@@ -38,4 +38,5 @@ read-fonts = "0.47.0"
 ureq = "3"
 base64 = { version = "0.23", optional = true }
 twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64"] }
-jiff = "1.1"
+jiff = "0.2"
+unicode-segmentation = "1.13.3"

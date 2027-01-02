@@ -668,6 +668,7 @@ struct Reader<'a> {
     heads: &'a HashSet<u64>,
     tables: &'a HashMap<u64, Vec<u64>>,
     assumed: &'a HashMap<u64, Constants>,
+    proven: &'a [(u64, &'a [i64])],
     indirect: Option<FramePointer>,
     probe: &'a dyn Fn(usize) -> bool,
     table: &'a dyn Fn(usize) -> Option<i32>,
@@ -889,7 +890,7 @@ impl Reader<'_> {
         };
         let indexes = match ins.memory_index() {
             Register::None => Values::one(0),
-            index => match constants.get(index) {
+            index => match constants.get(index).or_else(|| self.proven_index(ins)) {
                 Some(values) => values,
                 None if (ins.memory_displacement64() as i64) < below
                     && (ins.memory_base() == Register::RSP
@@ -918,6 +919,14 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    // The caller proved these are the only values of this read's index register.
+    fn proven_index(&self, ins: &Instruction) -> Option<Values> {
+        let (_, values) = self.proven.iter().find(|&&(at, _)| at == ins.ip())?;
+        let (&first, rest) = values.split_first()?;
+        rest.iter()
+            .try_fold(Values::one(first), |all, &value| all.union(Values::one(value)))
     }
 
     fn saves_into_home_space(&self, ins: &Instruction) -> bool {
@@ -1828,6 +1837,20 @@ fn read_x86(
     table: &dyn Fn(usize) -> Option<i32>,
     tail: &dyn Fn(usize) -> Option<usize>,
 ) -> Result<usize, Refusal> {
+    read_x86_proven(code, start, cold, abi, probe, table, tail, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_x86_proven(
+    code: &[u8],
+    start: usize,
+    cold: &[(usize, &[u8])],
+    abi: Abi,
+    probe: &dyn Fn(usize) -> bool,
+    table: &dyn Fn(usize) -> Option<i32>,
+    tail: &dyn Fn(usize) -> Option<usize>,
+    proven: &[(u64, &[i64])],
+) -> Result<usize, Refusal> {
     let mut instructions = Vec::new();
     for (at, part) in std::iter::once((start, code)).chain(cold.iter().copied()) {
         instructions.extend(Decoder::with_ip(64, part, at as u64, DecoderOptions::NONE));
@@ -1946,6 +1969,7 @@ fn read_x86(
             heads: &heads,
             tables: &tables,
             assumed: &assumed,
+            proven,
             indirect,
             probe,
             table,
@@ -2046,6 +2070,103 @@ pub fn forwards(image: &Image, target: usize, forwarded: usize) -> Result<(), Re
         .filter(|&(start, _)| start == target)
         .ok_or(Refusal::NotAFunctionStart(target))?;
     compare(slots(image, abi, start, end, TAIL_HOPS, &[])?, forwarded, abi)
+}
+
+/// The caller has decoded one complete register-only dispatch leaf without
+/// unwind data. Only a direct tail to that leaf may use its proof. An optional
+/// second tail must be a regular function passing the unmodified checker.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn forwards_with_proven_leaf(
+    image: &Image,
+    target: usize,
+    forwarded: usize,
+    leaf: usize,
+    other: Option<usize>,
+) -> Result<(), Refusal> {
+    let abi = abi(image)?;
+    if abi != Abi::Win64 || image.function_bounds(leaf).is_some() || image.read(leaf, 1).is_none() {
+        return Err(Refusal::NotAFunctionStart(leaf));
+    }
+    let (start, end) = image
+        .function_bounds(target)
+        .filter(|&(start, _)| start == target)
+        .ok_or(Refusal::NotAFunctionStart(target))?;
+    let code = image.read(start, end - start).ok_or(Refusal::OutsideImage)?;
+    let mut required = Some(leaf);
+    let mut second = other;
+    for ins in Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE) {
+        let to = ins.near_branch_target() as usize;
+        if ins.mnemonic() == Mnemonic::Jmp && !ins.is_jmp_near() {
+            return Err(Refusal::BranchOutsideBody {
+                at: ins.ip() as usize,
+                target: to,
+            });
+        }
+        if ins.mnemonic() == Mnemonic::Call || ins.op0_kind() != OpKind::NearBranch64 || (start..end).contains(&to) {
+            continue;
+        }
+        if ins.is_jmp_near() && required == Some(to) {
+            required = None;
+        } else if ins.is_jmp_near() && second == Some(to) {
+            forwards(image, to, forwarded)?;
+            second = None;
+        } else {
+            return Err(Refusal::TailJump {
+                at: ins.ip() as usize,
+                target: to,
+            });
+        }
+    }
+    if let Some(missing) = required.or(second) {
+        return Err(Refusal::TailJump {
+            at: start,
+            target: missing,
+        });
+    }
+    let found = read_x86(code, start, &[], abi, &stack_probe(image, abi), &|_| None, &|to| {
+        (to == leaf || Some(to) == other).then_some(abi.registers())
+    })?;
+    compare(found, forwarded, abi)
+}
+
+/// Like `forwards`, for a function whose indexed stack reads the caller has bounded.
+/// Each entry names one instruction and every value its index register can hold
+/// there. Every other indexed stack read is still refused, and each proven value
+/// still counts toward the arguments the function reads.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn forwards_with_proven_indexes(
+    image: &Image,
+    target: usize,
+    forwarded: usize,
+    proven: &[(usize, &[i64])],
+) -> Result<(), Refusal> {
+    let abi = abi(image)?;
+    if abi == Abi::Arm64 {
+        return Err(Refusal::Arm64);
+    }
+    let (start, end) = image
+        .function_bounds(target)
+        .filter(|&(start, _)| start == target)
+        .ok_or(Refusal::NotAFunctionStart(target))?;
+    let code = image.read(start, end - start).ok_or(Refusal::OutsideImage)?;
+    let proven: Vec<(u64, &[i64])> = proven.iter().map(|&(at, values)| (at as u64, values)).collect();
+    let found = read_x86_proven(
+        code,
+        start,
+        &[],
+        abi,
+        &stack_probe(image, abi),
+        &|at| Some(i32::from_le_bytes(image.read(at, 4)?.try_into().ok()?)),
+        &|to| {
+            let end = match image.function_bounds(to) {
+                Some((start, end)) => (start == to).then_some(end)?,
+                None => x86_leaf_end(image, to)?,
+            };
+            slots(image, abi, to, end, TAIL_HOPS - 1, &[]).ok()
+        },
+        &proven,
+    )?;
+    compare(found, forwarded, abi)
 }
 
 /// Checks a semantically located entry, including an x86 leaf without unwind metadata.

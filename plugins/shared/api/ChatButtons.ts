@@ -5,3 +5,8 @@ export const updateChatBarButton = equicord.ui.chatBox.update.bind(equicord.ui.c
 export const removeChatBarButton = equicord.ui.chatBox.remove.bind(equicord.ui.chatBox);
 export const listChatBarButtons = equicord.ui.chatBox.list.bind(equicord.ui.chatBox);
 export const openChatBarButtonMenu = equicord.ui.chatBox.openMenu.bind(equicord.ui.chatBox);
+
+/** Let the user start recording in Phoenix. The caller has no access to the audio. */
+export function addVoiceRecordingButton(id: string, chat: "main" | "any" = "main") {
+    return addChatBarButton(id, { nativeAction: "record-voice-message", chat });
+}

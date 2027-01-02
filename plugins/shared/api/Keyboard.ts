@@ -10,6 +10,7 @@ export interface KeyboardEvent {
     readonly metaKey: boolean;
     readonly repeat: boolean;
     readonly textInputFocused: boolean | null;
+    readonly composer?: Equicord.KeyEvent["composer"];
     readonly defaultPrevented: boolean;
     preventDefault(): void;
 }
@@ -57,7 +58,8 @@ const named: Record<string, [key: string, code: string]> = {
 
 const modifierKeys = [["ctrl", "control"], ["alt", "alt"], ["shift", "shift"], ["meta", "platform"]] as const;
 
-const listeners = { keydown: new Map<KeyListener, boolean>(), keyup: new Map<KeyListener, boolean>() };
+type Registration = { passive: boolean; };
+const listeners = { keydown: new Map<KeyListener, Registration>(), keyup: new Map<KeyListener, Registration>() };
 let held: Equicord.Modifiers = { ctrl: false, alt: false, shift: false, meta: false };
 const pressed = new Map<string, [key: string, code: string]>();
 let stopPreventing: (() => void) | undefined;
@@ -85,15 +87,18 @@ function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive:
         metaKey: data.meta,
         repeat: !!data.repeat,
         textInputFocused: data.textInputFocused ?? null,
+        composer: data.composer,
         get defaultPrevented() {
             return prevented;
         },
         preventDefault() {
-            prevented = true;
+            if (passive === false) prevented = true;
         },
     };
-    for (const [listener, isPassive] of [...listeners[type]]) {
-        if (passive === null || isPassive === passive) listener(event);
+    for (const [listener, entry] of [...listeners[type]]) {
+        // Removing and adding the same callback during dispatch creates a new registration.
+        if (listeners[type].get(listener) !== entry) continue;
+        if (passive === null || entry.passive === passive) listener(event);
     }
     return prevented;
 }
@@ -101,6 +106,7 @@ function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive:
 // Phoenix reports a modifier going down or up as a change of the held modifiers, not as a key.
 function modifiersChanged(next: Equicord.Modifiers): void {
     for (const [flag, key] of modifierKeys) {
+        if (!stopListening.length) return;
         if (next[flag] === held[flag]) continue;
         const code = next.right?.[flag] ? named[key][0] + "Right" : undefined;
         dispatch(next[flag] ? "keydown" : "keyup", { ...held, [flag]: next[flag], key, code, keyChar: null }, null);
@@ -108,7 +114,7 @@ function modifiersChanged(next: Equicord.Modifiers): void {
 }
 
 function sync(): void {
-    const preventing = [...listeners.keydown.values()].some(passive => !passive);
+    const preventing = [...listeners.keydown.values()].some(entry => !entry.passive);
     if (preventing && !stopPreventing) {
         stopPreventing = addGatewayInterceptor("equicord:keydown", (data: Equicord.KeyEvent) => dispatch("keydown", data, false) ? false : undefined);
     } else if (!preventing && stopPreventing) {
@@ -125,11 +131,15 @@ function sync(): void {
     } else if (!listening) {
         for (const stop of stopListening) stop();
         stopListening = [];
+        pressed.clear();
+        held = { ctrl: false, alt: false, shift: false, meta: false };
     }
 }
 
 export function addKeyListener(type: KeyboardEvent["type"], listener: KeyListener, options?: { passive?: boolean; }): void {
-    listeners[type].set(listener, !!options?.passive);
+    const passive = !!options?.passive;
+    if (listeners[type].get(listener)?.passive === passive) return;
+    listeners[type].set(listener, { passive });
     sync();
 }
 

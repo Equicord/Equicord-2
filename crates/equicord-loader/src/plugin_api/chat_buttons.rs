@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::components::gpui::{self, Div, Gpui};
 use crate::plugin_api::collapsible_menu;
@@ -38,37 +38,42 @@ static COMPOSER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static COMPOSER_CHANNEL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static COMPOSER_CX: AtomicUsize = AtomicUsize::new(0);
 pub static MAIN_CHANNEL: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) static COMPOSER_RENDER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-fn on_chat_button_click(arg: &'static str) {
+fn on_chat_button_click(arg: &str) {
     dispatch_chat_button_event("equicord:extension-click", arg);
 }
 
-fn on_chat_button_right_click(arg: &'static str, _app: *mut c_void) {
+fn on_chat_button_right_click(arg: &str, _app: *mut c_void) {
     dispatch_chat_button_event("equicord:extension-context", arg);
 }
 
-fn on_chat_button_middle_click(arg: &'static str, _app: *mut c_void) {
+fn on_chat_button_middle_click(arg: &str, _app: *mut c_void) {
     dispatch_chat_button_event("equicord:extension-aux", arg);
 }
 
+pub(crate) fn button_payload(owner: &str, control: &str) -> Option<Value> {
+    let (channel, id) = control.split_once(':')?;
+    let channel = channel.parse().ok()?;
+    let mut payload = json!({ "slot": "chat_button", "owner": owner, "id": id });
+    if extensions::is_snowflake(channel) {
+        payload["channelId"] = json!(channel.to_string());
+        if let Some(guild) = crate::api::state::channel_guild_id(channel).filter(|&id| extensions::is_snowflake(id)) {
+            payload["guildId"] = json!(guild.to_string());
+        }
+    }
+    Some(payload)
+}
+
 fn dispatch_chat_button_event(event: &str, arg: &str) {
-    let mut parts = arg.splitn(3, '\x1f');
-    let (Some(slot), Some(owner), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+    let Some((owner, control)) = arg.split_once('\x1f') else {
         return;
     };
-    let ctx = crate::plugin_api::extensions::live_context();
-    let mut payload = json!({
-        "slot": slot,
-        "owner": owner,
-        "id": id,
-    });
-    if ctx.channel_id != 0 {
-        payload["channelId"] = json!(ctx.channel_id.to_string());
-    }
-    if ctx.guild_id != 0 {
-        payload["guildId"] = json!(ctx.guild_id.to_string());
-    }
-    crate::plugin_api::extensions::add_click_modifiers(&mut payload);
+    let Some(mut payload) = button_payload(owner, control) else {
+        return;
+    };
+    extensions::add_click_modifiers(&mut payload);
     crate::bridge::dispatch_event(event, payload);
 }
 
@@ -92,15 +97,29 @@ fn display_label(entry: &ExtensionEntry) -> String {
 }
 
 fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
+    use crate::components::settings::tabs::plugins::{entry_places, render_placed_extension_node};
+    let channel = COMPOSER_CHANNEL.load(Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let mut recorder = false;
     for entry in entries {
-        if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
-            let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
-            let mut rendered = crate::components::settings::tabs::plugins::render_extension_node(
+        if entry.meta["nativeAction"] == "record-voice-message" {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if !recorder && let Some(button) = super::composer::voice::button(g, entry) {
+                strip = g.child(strip, button);
+                recorder = true;
+            }
+            continue;
+        }
+        let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
+        if entry.meta.get("node").is_some_and(Value::is_object) {
+            let control = format!("{channel}:{id}");
+            let mut rendered = render_placed_extension_node(
                 g,
                 "chat_button",
                 owner,
-                id,
+                &control,
                 &entry.meta["node"],
+                &entry_places("chat_button", owner, id),
             );
             let node = &entry.meta["node"];
             if let Some(tooltip) = entry.meta["tooltip"].as_str().filter(|text| !text.trim().is_empty())
@@ -113,8 +132,9 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
                 })
                 && let Ok(arg) = gpui::interned(&format!("chat_button\x1f{owner}\x1f{id}"))
             {
-                let cover = g.cover_button(
+                let cover = g.cover_button_owned(
                     arg,
+                    &format!("{owner}\x1f{control}"),
                     &tooltip.chars().take(160).collect::<String>(),
                     0,
                     on_chat_button_click,
@@ -124,9 +144,10 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
             strip = g.child(strip, rendered);
             continue;
         }
-        let Ok(arg) = gpui::interned(&format!("chat_button\x1f{}\x1f{}", entry.owner, entry.id)) else {
+        let Ok(place) = gpui::interned(&format!("chat_button\x1f{owner}\x1f{id}")) else {
             continue;
         };
+        let arg = format!("{owner}\x1f{channel}:{id}");
         let icon = g.valid_icon(&entry.meta);
         let show_label = entry.meta["showLabel"].as_bool().unwrap_or(false);
         let disabled = entry.meta["disabled"].as_bool().unwrap_or(false);
@@ -151,43 +172,37 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
                 continue;
             }
             let size = 32.0;
-            let button = g.slot_icon_button(
-                if picker { collapsible_menu::COMPOSER } else { arg },
-                &tooltip,
-                icon_path,
-                size,
-                20.0,
-                4.0,
-                color,
-                hover,
-                bg,
-                if picker {
-                    collapsible_menu::click
-                } else {
-                    on_chat_button_click
-                },
-            );
+            let glyph = g.hover_icon(icon_path, 20.0, color, hover);
             if picker {
+                let button = g.slot_glyph_button(
+                    collapsible_menu::COMPOSER,
+                    &tooltip,
+                    glyph,
+                    size,
+                    4.0,
+                    bg,
+                    collapsible_menu::click,
+                );
                 collapsible_menu::attach(g, button, collapsible_menu::COMPOSER, size)
             } else {
-                button
+                g.slot_glyph_button_owned(place, &arg, &tooltip, glyph, size, 4.0, bg, on_chat_button_click)
             }
         } else {
             let label = &display_label(entry);
             let variant = Gpui::slot_button_variant(&entry.meta);
             if disabled {
-                strip = g.button_for_with(strip, arg, label, variant, 0, true, on_chat_button_click);
+                strip = g.button_for_with(strip, place, label, variant, 0, true, on_chat_button_click);
                 continue;
             }
-            g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_chat_button_click)
+            g.button_for_icon_owned(g.div(), place, &arg, label, variant, 0, icon, on_chat_button_click)
         };
         let btn = if entry.meta["contextMenu"].as_bool().unwrap_or(false) {
-            g.attach_right_click(btn, arg, on_chat_button_right_click)
+            g.attach_right_click_owned(btn, &arg, on_chat_button_right_click)
         } else {
             btn
         };
         let btn = if entry.meta["auxClick"].as_bool().unwrap_or(false) {
-            g.attach_middle_click(btn, arg, on_chat_button_middle_click)
+            g.attach_middle_click_owned(btn, &arg, on_chat_button_middle_click)
         } else {
             btn
         };
@@ -784,6 +799,11 @@ fn element_vtable(image: &Image, convert: usize) -> Option<usize> {
     tables.next().filter(|_| tables.next().is_none())
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn composer_renderer(image: &Image) -> Result<usize, String> {
+    Ok(action_row(image)?.render)
+}
+
 fn action_row(image: &Image) -> Result<Row, String> {
     let refs = |marker| {
         image
@@ -1291,7 +1311,7 @@ extern "C-unwind" fn compose(
     COMPOSER_CX.store(previous_cx, Ordering::Relaxed);
     native::ELEMENTS.set(previous);
     // SAFETY: the renderer uses this pane and context to look up the typing editor.
-    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, cx) });
+    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, b, cx) });
     built
 }
 
@@ -1301,18 +1321,27 @@ type Compose = extern "C-unwind" fn(usize, usize, u64, usize, usize, usize) -> u
 #[cfg(target_arch = "x86_64")]
 extern "C-unwind" fn compose(out: usize, pane: usize, channel: u64, a: usize, b: usize, c: usize) -> usize {
     let previous = native::ELEMENTS.replace((0, 0));
-    COMPOSER_CHANNEL.store(channel, Ordering::Relaxed);
+    let previous_channel = COMPOSER_CHANNEL.swap(channel, Ordering::Relaxed);
     // SAFETY: set before the entry is patched.
     let original: Compose = unsafe { std::mem::transmute(COMPOSER_TRAMP.load(Ordering::Acquire)) };
     let previous_cx = COMPOSER_CX.swap(c, Ordering::Relaxed);
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    // SAFETY: the same pane and Context as remember, borrowed only during this render.
+    #[cfg(windows)]
+    let _draw = crate::patches::composer_reply::begin_draw();
+    #[cfg(windows)]
+    let _uploads = super::composer::attachments::begin_draw(channel);
+    #[cfg(windows)]
+    // SAFETY: the guard remains inside this native composer draw.
+    let _recorder = unsafe { super::composer::voice::begin_draw(pane, channel, b, c) };
+    #[cfg(any(windows, target_os = "linux"))]
+    // SAFETY: this composer draw owns the pane and its context until the renderer returns.
     let _counter = unsafe { crate::patches::character_counter::begin(pane, c) };
     let built = original(out, pane, channel, a, b, c);
     COMPOSER_CX.store(previous_cx, Ordering::Relaxed);
+    COMPOSER_CHANNEL.store(previous_channel, Ordering::Relaxed);
     native::ELEMENTS.set(previous);
-    // SAFETY: Phoenix built the composer from this pane and its Context, the last argument, on the main thread.
-    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, c) });
+    // SAFETY: Phoenix built this pane on the main thread. The last argument is its Context.
+    // On Windows the preceding argument is the Window also passed to the Send renderer.
+    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, b, c) });
     built
 }
 
@@ -1445,6 +1474,8 @@ pub fn install(image: &Image) -> String {
         return format!("chat_bar: {err}");
     }
     std::mem::forget(hook);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let _ = COMPOSER_RENDER.set(row.render);
     #[cfg(target_arch = "aarch64")]
     if let Some(fields) = fields {
         let _ = super::composer::FIELDS.set(fields);
@@ -1478,6 +1509,23 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn buttons_keep_the_channel_of_the_composer_that_rendered_them() {
+        let main = super::button_payload("Test", "100000000000000001:test:button").unwrap();
+        let side = super::button_payload("Test", "100000000000000002:test:button").unwrap();
+        assert_eq!(main["channelId"], "100000000000000001");
+        assert_eq!(side["channelId"], "100000000000000002");
+        assert_eq!(side["id"], "test:button");
+        assert_eq!(side["owner"], "Test");
+        assert!(super::button_payload("Test", "missing:button").is_none());
+        assert!(
+            super::button_payload("Test", "0:button")
+                .unwrap()
+                .get("channelId")
+                .is_none()
+        );
+    }
 
     #[test]
     fn a_closed_wrapper_hides_the_row_and_inner_wrappers() {

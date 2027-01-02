@@ -129,6 +129,7 @@ definePlugin({
     description: "Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel.",
     authors: [Devs.AutumnVN],
     tags: ["Appearance", "Customisation", "Chat", "Emotes", "Servers"],
+    requiresRestart: true,
     settings,
 
     contextMenus: {

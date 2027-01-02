@@ -38984,8 +38984,8 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
         &json!({"owner":plugin,"slot":"profile_section","action":section["children"][1]["action"]}).to_string(),
     );
     let banner = rig.storage(plugin)["image"].clone();
-    assert_eq!(banner["width"], 1024);
-    assert_eq!(banner["height"], 410);
+    assert_eq!(banner["width"], 912);
+    assert_eq!(banner["height"], 365);
     assert_eq!(banner["animated"], true);
     assert_eq!(
         banner["src"],

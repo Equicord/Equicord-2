@@ -58,7 +58,7 @@ function showAsset(title: string, url?: string) {
     const banner = title.endsWith("Banner");
     const ratio = title === "Server Banner" ? 9 / 16 : banner ? 2 / 5 : 1;
     const view = viewport();
-    const limit = banner ? 1024 : 512;
+    const limit = banner ? 912 : 512;
     const width = view ? Math.max(100, Math.floor(Math.min(limit, view.width - 96, (view.height - 160) / ratio))) : limit;
     openModal({
         size: "xl",

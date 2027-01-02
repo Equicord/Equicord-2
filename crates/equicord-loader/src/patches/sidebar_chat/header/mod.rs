@@ -138,6 +138,22 @@ fn button_value<T>(read: impl FnOnce(&serde_json::Value) -> Option<T>) -> Option
     })
 }
 
+fn search_arg(channel: u64, token: usize, instance: u64, account: u64) -> Option<&'static str> {
+    type CachedArg = ([u64; 4], &'static str);
+    thread_local! {
+        static LAST: Cell<Option<CachedArg>> = const { Cell::new(None) };
+    }
+    let key = [channel, token as u64, instance, account];
+    if let Some((previous, arg)) = LAST.get()
+        && previous == key
+    {
+        return Some(arg);
+    }
+    let arg = gpui::interned(&format!("{channel}:{token}:{instance}:{account}")).ok()?;
+    LAST.set(Some((key, arg)));
+    Some(arg)
+}
+
 fn search(arg: &str) {
     let mut parts = arg
         .split(':')
@@ -229,7 +245,7 @@ fn append(original: &AtomicUsize, out: *mut Div, parent: *mut Div, child: *mut [
         let search_button = button_value(|meta| Some((instance_value(meta)?, meta["label"].as_str()?.to_owned())))
             .and_then(|(instance, label)| {
                 let account = crate::api::state::account_generation();
-                let arg = gpui::interned(&format!("{channel}:{token}:{instance}:{account}")).ok()?;
+                let arg = search_arg(channel, token, instance, account)?;
                 // SAFETY: the renderer scope holds the live App.
                 unsafe { header_bar::sidebar_search_button(app, &label, arg, search) }
             });
@@ -279,6 +295,18 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
         FULL_CHILD.store(full_target, Ordering::Release);
         Ok(())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_chat_search_arg_tracks_the_mount_button_and_account() {
+    let arg = search_arg(123456789012345678, 2, 3, 4).unwrap();
+    assert_eq!(arg, "123456789012345678:2:3:4");
+    assert_eq!(search_arg(123456789012345678, 2, 3, 4), Some(arg));
+    assert_eq!(search_arg(1, 2, 3, 4), Some("1:2:3:4"));
+    assert_eq!(search_arg(1, 5, 3, 4), Some("1:5:3:4"));
+    assert_eq!(search_arg(1, 5, 6, 4), Some("1:5:6:4"));
+    assert_eq!(search_arg(1, 5, 6, 7), Some("1:5:6:7"));
 }
 
 #[cfg(test)]

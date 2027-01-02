@@ -288,6 +288,9 @@ fn observe(next: Option<Mount>) {
 }
 
 fn current(channel: u64) -> Option<(usize, Mount)> {
+    if channel == 0 || channel != active() {
+        return None;
+    }
     MOUNTED
         .lock()
         .ok()?

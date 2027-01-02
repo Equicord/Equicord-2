@@ -256,6 +256,8 @@ fn on_attach() {
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fake_nitro_emoji::install(host));
         #[cfg(any(
             all(target_arch = "x86_64", any(windows, target_os = "linux")),
             all(target_arch = "aarch64", target_os = "macos")

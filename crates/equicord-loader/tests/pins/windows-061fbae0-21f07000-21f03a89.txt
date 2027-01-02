@@ -381,6 +381,7 @@ expression_picker_mana.mana_tab_interaction_id = 0xe897695
 expression_picker_mana.mana_tab_label = 0xe89745e
 expression_picker_mana.mana_tab_message = 0xe8977f8
 expression_picker_mana.mana_tabs_child = 0xe936639
+fake_nitro_emoji.check = 0xe87a71d
 font_loader.add_fonts = 0xcf7b370
 font_loader.alloc = 0x69901c0
 font_loader.resolve_font = 0xcf774a0

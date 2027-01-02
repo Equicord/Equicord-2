@@ -75,6 +75,8 @@ mod direct_file_download;
 pub mod disable_call_idle;
 pub mod drag_favorite_emotes;
 pub mod edit_attachments;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod fake_nitro_emoji;
 pub mod fix_codeblock_gap;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod fix_spotify_embeds;

@@ -4,14 +4,15 @@ import { MessageStore, SelectedChannelStore } from "@api/Stores";
 type Reason = "__equicordKeywordHidden" | "__equicordBlockedHidden" | "__equicordLocalHidden";
 
 // Each plugin owns only its own visibility flag. Never overwrite message content or manual hides.
-export function historyFilter(reason: Reason, matches: (message: Record<string, any>) => boolean, collapse?: () => boolean) {
+export function historyFilter(reason: Reason, matches: (message: Record<string, any>) => boolean, collapse?: () => boolean, labels?: () => { label: string; action: string; }) {
     let active = false;
     const hidden = new Map<string, string>();
 
     function patch(hide: boolean) {
         if (!collapse) return { [reason]: hide };
         const collapsed = hide && collapse();
-        return { [reason]: hide && !collapsed, __equicordKeywordCollapsed: collapsed };
+        const text = collapsed && labels ? { __equicordKeywordCollapsedLabels: labels() } : {};
+        return { [reason]: hide && !collapsed, __equicordKeywordCollapsed: collapsed, ...text };
     }
 
     function apply(channelId: string, message: Record<string, any>, reapply = false) {

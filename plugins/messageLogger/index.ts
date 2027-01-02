@@ -382,6 +382,34 @@ function refreshPresentation() {
     }
 }
 
+// Phoenix groups a message under the previous one from the same author. A collapsed
+// row hides that header, so the bar has to carry the author when it starts a group.
+function snowflakeMs(id: string): number {
+    return Number(BigInt(id) >> 22n);
+}
+
+function collapsedHeader(entry: CachedMessage) {
+    const { avatar, name } = archivedAuthor(entry);
+    return { avatar, name, time: formatTimestamp(entry.timestamp).slice(-5) };
+}
+
+function startsGroup(entry: Pick<CachedMessage, "id" | "channelId" | "authorId" | "replyTo">): boolean {
+    if (entry.replyTo || !entry.authorId) return true;
+    // Deleted messages may already be gone from the store, so the archive counts too.
+    let previous: { id: string; authorId?: string; timestamp: number } | undefined;
+    const consider = (id: string, authorId: string | undefined, timestamp: number) => {
+        if (id.length > entry.id.length || (id.length === entry.id.length && id >= entry.id)) return;
+        if (!previous || id.length > previous.id.length || (id.length === previous.id.length && id > previous.id)) previous = { id, authorId, timestamp };
+    };
+    for (const message of MessageStore.getMessages(entry.channelId, 500)) {
+        consider(String(message.id), message.author?.id, parseTimestampMs(message.timestamp));
+    }
+    for (const other of cache.values()) {
+        if (other.channelId === entry.channelId) consider(other.id, other.authorId, other.timestamp);
+    }
+    return !previous || previous.authorId !== entry.authorId || snowflakeMs(entry.id) - snowflakeMs(previous.id) >= 7 * 60_000;
+}
+
 function syncRowVisuals(entry: CachedMessage): void {
     const hasHistory = doesHaveHistory(entry);
     if (!hasHistory && !entry.previewDeleted) {
@@ -398,7 +426,11 @@ function syncRowVisuals(entry: CachedMessage): void {
             highlightHidden: entry.highlightHidden,
             collapsed: settings.store.collapseDeleted,
             compact: compactHistory,
-            collapsedLabel: settings.store.collapseDeleted ? t("Deleted message \u00b7 Show") : null,
+            collapsedLabel: settings.store.collapseDeleted ? t("Deleted") : null,
+            collapsedShowLabel: settings.store.collapseDeleted ? t("Show") : null,
+            collapsedHideLabel: settings.store.collapseDeleted ? t("Collapse") : null,
+            collapsedAuthor: settings.store.collapseDeleted && startsGroup(entry) ? archivedAuthor(entry).name : null,
+            collapsedHeader: settings.store.collapseDeleted && startsGroup(entry) ? collapsedHeader(entry) : null,
             hasHistory,
             diffDisabled: disabledDiffMessages.has(entry.id),
             showEditDiffs: settings.store.showEditDiffs,
@@ -724,12 +756,35 @@ function registerHistoryAccessory(key: string, position: "beforeMessage" | "afte
         const messages = visible.map((entry, index): Equicord.UiNode => {
             const toggle = "toggle:" + messageId + ":" + entry.id;
             if (settings.store.collapseDeleted && !expanded.has(entry.id)) {
-                return { type: "button", id: toggle, label: t("Deleted message · Show"), variant: "secondary", action: toggle };
+                const previous = visible[index - 1];
+                const head = previous ? previous.authorId !== entry.authorId : startsGroup(entry);
+                const bar: Equicord.UiNode = {
+                    type: "row", gap: 6, paddingX: head ? 0 : 12, paddingY: 2, children: [
+                        { type: "button", id: toggle, label: "", icon: "icons/ChevronSmallRight.svg", tooltip: t("Show"), action: toggle, size: "small", variant: "secondary" },
+                        { type: "text", text: t("Deleted"), size: 14, color: "theme:text-danger" },
+                    ],
+                };
+                if (!head) return bar;
+                const { avatar, name } = archivedAuthor(entry);
+                return {
+                    type: "row", gap: 10, paddingX: 16, paddingY: 4, children: [
+                        avatar,
+                        {
+                            type: "stack", gap: 0, children: [
+                                { type: "row", gap: 8, children: [
+                                    { type: "text", text: name, size: 16, weight: 600 },
+                                    { type: "text", text: formatTimestamp(entry.timestamp ?? entry.at).slice(-5), size: 12, color: "theme:text-muted" },
+                                ] },
+                                bar,
+                            ],
+                        },
+                    ],
+                };
             }
             const details = "details:" + messageId + ":" + entry.id;
             const author = archivedAuthor(entry);
             const previous = visible[index - 1];
-            const grouped = previous && entry.authorId && previous.authorId === entry.authorId && !entry.replyTo
+            const grouped = previous && !(settings.store.collapseDeleted && !expanded.has(previous.id)) && entry.authorId && previous.authorId === entry.authorId && !entry.replyTo
                 && entry.timestamp && previous.timestamp && entry.timestamp - previous.timestamp < 5 * 60_000;
             const time = formatTimestamp(entry.timestamp ?? entry.at).slice(-5);
             const text = messageBody(entry.content || t("(attachment)"),
@@ -743,7 +798,7 @@ function registerHistoryAccessory(key: string, position: "beforeMessage" | "afte
             });
             line.push(text);
             if (settings.store.collapseDeleted) {
-                line.push({ type: "button", id: toggle, label: t("Collapse"), action: toggle, size: "small", variant: "secondary" });
+                line.push({ type: "button", id: toggle, label: "", icon: "icons/ChevronSmallUp.svg", tooltip: t("Collapse"), action: toggle, size: "small", variant: "secondary" });
             }
             const body: Equicord.UiNode = {
                 type: "row", align: "start", gap: 12, action: details,
@@ -1523,7 +1578,7 @@ function openExceptions() {
 definePlugin({
     name: "MessageLogger",
     description: t("View deleted messages, edit history and ghost pings in chat and a searchable local archive."),
-    authors: [Devs.Aria, EquicordDevs.keircn, Devs.rushii, Devs.Ven, Devs.AutumnVN, Devs.Nickyux, Devs.Kyuuhachi, Devs.sadan, EquicordDevs.justjxke, Devs.f3tch, EquicordDevs.benjii],
+    authors: [Devs.Aria, EquicordDevs.keircn, Devs.rushii, Devs.Ven, Devs.AutumnVN, Devs.Nickyux, Devs.Kyuuhachi, Devs.sadan, EquicordDevs.justjxke, Devs.f3tch],
     isVencord: true,
     isModified: true,
     tags: ["Chat", "Utility"],
@@ -1649,7 +1704,7 @@ definePlugin({
                 id: "vc-ml-clear-channel",
                 label: t("Clear Message Log"),
                 danger: true,
-                after: ["mark-channel-read", "Mark As Read"],
+                after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
                 onClick: onClearChannel,
             }),
@@ -1657,7 +1712,7 @@ definePlugin({
                 id: "vc-ml-clear-thread",
                 label: t("Clear Message Log"),
                 danger: true,
-                after: ["mark-channel-read", "Mark As Read"],
+                after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
                 onClick: onClearChannel,
             }),
@@ -1665,7 +1720,7 @@ definePlugin({
                 id: "vc-ml-clear-user",
                 label: t("Clear Message Log"),
                 danger: true,
-                after: ["mark-channel-read", "Mark As Read"],
+                after: ["Mark as Read", "Mark As Read"],
                 render(context) {
                     return renderClearChannel({ ...context, channelId: dmChannelId(context.userId) });
                 },
@@ -1677,7 +1732,7 @@ definePlugin({
                 id: "vc-ml-clear-gdm",
                 label: t("Clear Message Log"),
                 danger: true,
-                after: ["mark-channel-read", "Mark As Read"],
+                after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
                 onClick: onClearChannel,
             }),
@@ -1900,29 +1955,31 @@ definePlugin({
             }
 
             if (Array.isArray(data.embeds)) prev.embedFlags = embedFlags(data.embeds);
-            if (typeof data.content === "string" || Array.isArray(data.mentions) || typeof data.mention_everyone === "boolean") {
-                prev.mentionsMe = doesMentionMe({ ...data, content: prev.content, author: { id: prev.authorId } });
+            if (typeof data.content === "string" || Array.isArray(data.mentions)) {
+                prev.mentionsMe = doesMentionMe({ content: prev.content, ...data, author: { id: prev.authorId } });
             }
             if (Array.isArray(data.attachments)) {
                 const deleted = new Set<string>();
                 if (!ignore && settings.store.logDeletedAttachments && prev.attachments.length) {
-                    const current = new Map(data.attachments.map((a: any) => [a.id, a] as const));
+                    const current = new Map(data.attachments.map((file: any) => [file.id, file] as const));
                     const merged = prev.attachments.map(old => {
                         if (!current.has(old.id)) deleted.add(String(old.id));
                         const file = current.get(old.id) ?? old;
                         current.delete(old.id);
                         return file;
                     });
-                    if (deleted.size) {
-                        const removed = prev.attachments.filter(a => deleted.has(String(a.id)) && !prev.deletedAttachmentIds.has(String(a.id)));
-                        if (removed.length) {
-                            if (!visualChanged) recordLog(prev, "edited", prev.content);
-                            if (settings.store.saveMessages && selfId) {
-                                for (const file of filterAllowedAttachments(removed)) {
-                                    if (file.url) files("save", file.url);
-                                }
+                    const removed = prev.attachments.filter(file =>
+                        deleted.has(String(file.id)) && !prev.deletedAttachmentIds.has(String(file.id))
+                    );
+                    if (removed.length) {
+                        if (!visualChanged) recordLog(prev, "edited", prev.content);
+                        if (settings.store.saveMessages && selfId) {
+                            for (const file of filterAllowedAttachments(removed)) {
+                                if (file.url) files("save", file.url);
                             }
                         }
+                    }
+                    if (deleted.size) {
                         data.attachments = merged.concat([...current.values()]);
                         mutated = true;
                     }

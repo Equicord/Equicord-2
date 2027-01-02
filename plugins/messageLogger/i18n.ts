@@ -1,8 +1,10 @@
+import { catalogs } from "./locales";
+
 // Keep action IDs, stored values and search syntax independent of the visible language.
 const domains = {
-    common: ["Appearance", "Filters", "Preview", "Advanced", "Delete", "Details", "Jump to Message",
+    common: ["Appearance", "Filters", "Preview", "Advanced", "Delete", "Details", "Jump to Message", "Off",
         "Reset", "Collapse", "Remove", "Channel", "Server", "edited", "Copy", "Show", "Back", "View Profile",
-        "Copy User ID", "Copy Message ID", "Copy Server ID", "Copy Channel ID", "No results found", "Unknown", "Search"],
+        "Copy User ID", "Copy Message ID", "Copy Server ID", "Copy Channel ID", "No results found", "Unknown", "Search", "Hide", "Links"],
     shared: ["Deleted"],
     search: ["user", "image", "video", "link", "embed"],
     app: ["Load more", "Content", "Server ID", "Sent", "History", "Show spoiler content"],
@@ -29,11 +31,15 @@ const aliases: Record<string, string> = {
 
 let locale: string | undefined;
 let labels: Record<string, string> = {};
+let custom: Record<string, string> = {};
 
 export function refreshLocale(): boolean {
     const next = equicord.userSettings.getSetting<string>("localization", "locale") ?? "en-US";
     if (locale === next) return false;
     locale = next;
+    // Both Discord Spanish locales share the plugin copy. Native labels retain
+    // the selected regional variant.
+    custom = catalogs[next] ?? catalogs[next.split("-")[0]] ?? {};
     labels = equicord.userSettings.nativeLabels(domains);
     if (labels.Search) labels["Search messages, from:username, in:channel, has:image"] = labels.Search + " · from:username, in:channel, has:image";
     if (labels.edited) labels["(edited)"] = "(" + labels.edited + ")";
@@ -45,6 +51,6 @@ export function refreshLocale(): boolean {
 }
 
 export function t(source: string, ...values: (string | number)[]): string {
-    const text = labels[aliases[source] ?? source] ?? source;
+    const text = labels[aliases[source] ?? source] ?? custom[source] ?? source;
     return values.length ? text.replace(/\{(\d+)\}/g, (token, index) => String(values[Number(index)] ?? token)) : text;
 }

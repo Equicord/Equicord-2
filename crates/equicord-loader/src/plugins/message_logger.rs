@@ -391,3 +391,60 @@ pub(super) fn request(args: &Value) -> Result<Value, String> {
     };
     Ok(Value::Bool(QUEUE.try_send(job).is_ok()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_logger_buffer_survives_a_revoked_url_and_provides_a_local_preview() {
+        let dir = std::env::temp_dir().join(format!("eq-logger-buffer-{}", std::process::id()));
+        let dest = dir.join("42-51.png");
+        let mut png = io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(8, 8)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
+        MEDIA.lock().unwrap().buffer.push_back((dest.clone(), bytes.clone()));
+        let generation = GENERATION.load(Ordering::Acquire);
+        assert!(!dest.exists());
+        let url = "https://cdn.discordapp.com/attachments/42/51/photo.png?expired";
+        download(&dir, url, 1024, generation, false).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(preview(&dest, generation).is_some());
+        forget_media();
+        fs::remove_file(dest).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn message_logger_cache_enumeration_leaves_other_files_alone() {
+        let dir = std::env::temp_dir().join(format!("eq-logger-files-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in ["42-51.jpg", "notes.txt", "42-51.exe", "other.png"] {
+            fs::write(dir.join(name), b"example").unwrap();
+        }
+        let managed: Vec<_> = files(&dir).map(|entry| entry.path()).collect();
+        assert_eq!(managed, [dir.join("42-51.jpg")]);
+        for name in ["42-51.jpg", "notes.txt", "42-51.exe", "other.png"] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn message_logger_media_paths_are_derived_from_discord_ids() {
+        assert_eq!(
+            media_name("https://cdn.discordapp.com/attachments/123/456/hello.PNG?ex=a").as_deref(),
+            Some("123-456.png")
+        );
+        for url in [
+            "https://example.org/attachments/123/456/x.png",
+            "https://cdn.discordapp.com/attachments/123/456/../x.png",
+            "https://cdn.discordapp.com/attachments/123/456/x.exe",
+            "https://cdn.discordapp.com/attachments/123/../../x.jpg",
+        ] {
+            assert!(media_name(url).is_none());
+        }
+    }
+}

@@ -10,7 +10,7 @@ import { filterLogsByQuery, type LoggedEntry, logKey } from "./search";
 export type LogFilter = string | { channelId?: string; userId?: string; guildId?: string };
 
 interface Archive {
-    options: { ShowWhereMessageIsFrom: boolean; sortNewest: boolean; messagesToDisplayAtOnceInLogs: number };
+    options: { ShowWhereMessageIsFrom: boolean; sortNewest: boolean; messagesToDisplayAtOnceInLogs: number; saveMessages: boolean };
     accountId(): string | null;
     getLogs(): LoggedEntry[];
     saveLogs(entries: LoggedEntry[]): void;
@@ -106,7 +106,15 @@ export function openViewer(archive: Archive, filter?: LogFilter) {
         ];
         const messageIndex = children.length;
         let revealed = false;
-        if (content) children.push(messageBody(content, "theme:text-default", 16));
+        const detailsMessage = (): Equicord.UiNode => ({
+            ...messageBody(content, "theme:text-default", 16, revealed),
+            linkControls: {
+                id: "ml-details-message",
+                show: t("Links") + " · " + t("Show"),
+                hide: t("Links") + " · " + t("Hide"),
+            },
+        });
+        if (content) children.push(detailsMessage());
         if (content.includes("||")) children.push({ type: "row", children: [button(t("Reveal spoilers"), "spoilers")] });
 
         const previews = new Map<string, Equicord.UiNode[]>();
@@ -160,7 +168,7 @@ export function openViewer(archive: Archive, filter?: LogFilter) {
                 }
                 if (action === "spoilers") {
                     revealed = !revealed;
-                    children[messageIndex] = messageBody(revealed ? content.replace(/\|\|([\s\S]*?)\|\|/g, "$1") : content);
+                    children[messageIndex] = detailsMessage();
                     children[messageIndex + 1] = { type: "row", children: [button(revealed ? t("Hide spoilers") : t("Reveal spoilers"), "spoilers")] };
                     update();
                 }
@@ -398,6 +406,9 @@ export function openViewer(archive: Archive, filter?: LogFilter) {
                         })),
                         { type: "button", id: "ml-reset", label: t("Reset"), size: "small", variant: "secondary", action: "filter:" },
                     ] },
+                    ...(!options.saveMessages ? [{
+                        type: "text" as const, text: `${t("Save history locally")} · ${t("Off")}`, color: "theme:text-muted", size: 12,
+                    }] : []),
                     { type: "text", text: t("Filter by from:, in:, server:, message:, before:, after: or has:. Select a message for details and actions."), color: "theme:text-muted", size: 12 },
                     {
                         type: "scroll",

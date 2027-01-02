@@ -67,6 +67,10 @@ function ingestEntry(entry: Record<string, any> | undefined): void {
     });
 }
 
+function folderKey(id?: string) {
+    return id && /^-?[1-9]\d*$/.test(id) ? BigInt.asUintN(64, BigInt(id)).toString() : undefined;
+}
+
 function findFolder({ guildId, folderId }: { guildId?: string; folderId?: string; }) {
     const proto = getUserSettingLazy<FolderEntry[]>("guildFolders", "folders").getSetting();
     const folders = proto?.length ? proto : getLegacyUserSetting<FolderEntry[]>("guild_folders", []);
@@ -76,7 +80,7 @@ function findFolder({ guildId, folderId }: { guildId?: string; folderId?: string
         const rawId = typeof folder?.id === "object" ? folder.id?.value : folder?.id;
         if (rawId == null || !/^-?\d+$/.test(String(rawId))) continue;
         const id = BigInt.asUintN(64, BigInt(rawId)).toString();
-        if (id === "0" || (folderId ? id !== folderId : !guildId || !ids.includes(guildId))) continue;
+        if (id === "0" || (folderId ? id !== folderKey(folderId) : !guildId || !ids.includes(guildId))) continue;
         const rawName = typeof folder?.name === "object" ? folder.name?.value : folder?.name;
         return {
             id,
@@ -88,7 +92,7 @@ function findFolder({ guildId, folderId }: { guildId?: string; folderId?: string
 }
 
 async function patchGuilds(session: number, folderId: string, event: Equicord.UiClickEvent, patch: Partial<GuildNotifState>): Promise<void> {
-    if (session !== generation || (event.target === "folder-context" && event.folderId !== folderId)) return;
+    if (session !== generation || (event.target === "folder-context" && folderKey(event.folderId) !== folderId)) return;
     const folder = findFolder({ folderId });
     if (!folder || (event.target === "guild-context" && event.guildId && !folder.guildIds.includes(event.guildId))) return;
     let changed = 0;

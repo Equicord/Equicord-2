@@ -92,7 +92,7 @@ definePlugin({
         removeItem = addContextMenuItem("folder-context", {
             id: "custom-folder-icons",
             label: "Change Icon",
-            render: ({ folderId }) => folderId ? {} : null,
+            render: ({ folderId }) => folderId && /^-?[1-9]\d*$/.test(folderId) ? {} : null,
             onClick({ folderId, folderColor }) {
                 if (folderId) openImageModal(folderId, folderColor);
             },

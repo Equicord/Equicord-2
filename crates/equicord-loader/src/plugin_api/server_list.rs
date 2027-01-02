@@ -2,6 +2,7 @@
 //! rail's item renderer, the only function that loads `"rail-home"`, and over "Add a Server"
 //! (`position: "below"`) through the only function that loads `"rail-add-menu"`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -14,6 +15,7 @@ use serde_json::json;
 
 use crate::components::gpui::{self, Gpui, SharedString};
 use crate::components::plugin_modal::{RED, parse_color};
+use crate::plugin_api::extensions::ExtensionEntry;
 use crate::utils::arguments;
 #[cfg(target_arch = "aarch64")]
 use crate::utils::arm64;
@@ -21,6 +23,20 @@ use crate::utils::arm64::Addressing;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Image, Slots, Survivors};
 use crate::utils::ops::{self, Cond, Flags, Op, Reg, Target};
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "server_list_folders.rs"]
+mod folders;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "server_list_home.rs"]
+mod home;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "server_list_sidebar.rs"]
+mod sidebar;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use folders::{
+    GuildLocation, clear_folders, folder_color, folder_entries, guild_folders, guild_location, has_folder, hide_folder,
+};
 
 static ITEM_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ADD_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -84,7 +100,6 @@ static BADGE_TEXT: OnceLock<usize> = OnceLock::new();
 static TAGS: Mutex<[(u32, u32, f64, u8); 3]> = Mutex::new([(0, 0, 0.0, 0); 3]);
 static FITS_BEFORE_LAYOUT: AtomicBool = AtomicBool::new(false);
 
-static IMAGES: Mutex<Option<HashMap<String, Option<&'static str>>>> = Mutex::new(None);
 static HOVERED: AtomicU64 = AtomicU64::new(0);
 static HOVER_ARGS: Mutex<Option<HashMap<u64, &'static str>>> = Mutex::new(None);
 
@@ -424,33 +439,7 @@ fn list_uncached(image: &Image) -> Result<List, String> {
     })
 }
 
-fn rail(image: &Image) -> Result<Rail, String> {
-    image
-        .cached_locate(
-            "server_list::rail",
-            |&(proof, rail): &(usize, Rail), w| {
-                w.proof_code(proof);
-                w.usize(rail.items);
-                w.usize(rail.separator as usize);
-            },
-            |r| {
-                Some((
-                    0,
-                    Rail {
-                        items: r.usize()?,
-                        separator: u32::try_from(r.usize()?).ok()?,
-                    },
-                ))
-            },
-            || {
-                let proof = only_loader(image, b"rail-guild")?;
-                Ok((proof, rail_uncached(image)?))
-            },
-        )
-        .map(|(_, rail)| rail)
-}
-
-fn rail_uncached(image: &Image) -> Result<Rail, String> {
+fn rail(image: &Image) -> Result<(Rail, Vec<usize>), String> {
     let renderer = only_loader(image, b"rail-home")?;
     let (start, end) = image.function_bounds(renderer).ok_or("item renderer bounds unknown")?;
     let sites: HashSet<usize> = image
@@ -566,7 +555,7 @@ fn rail_uncached(image: &Image) -> Result<Rail, String> {
     let [separator] = kinds[..] else {
         return Err(format!("separator kind not unique ({} matches)", kinds.len()));
     };
-    Ok(Rail { items: ptr, separator })
+    Ok((Rail { items: ptr, separator }, cases))
 }
 
 fn face(image: &Image) -> Result<usize, String> {
@@ -619,6 +608,33 @@ fn badge_text_uncached(image: &Image) -> Result<usize, String> {
             Ok(format)
         })
         .named("badge count format")
+}
+
+fn count_badge_text(count: u32, format: usize) -> SharedString {
+    let mut text = SharedString::new("");
+    // SAFETY: Phoenix's badge count formatter writes its SharedString to the output slot.
+    unsafe {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let format: extern "C" fn(*mut SharedString, u32, bool) = std::mem::transmute(format);
+            format(&mut text, count, false);
+        }
+        #[cfg(target_arch = "aarch64")]
+        arm64::call_sret(
+            format,
+            (&mut text as *mut SharedString).cast(),
+            [count as usize, 0, 0, 0, 0, 0, 0, 0],
+        );
+    }
+    text
+}
+
+fn count_width(count: u32) -> f32 {
+    match count {
+        ..10 => 16.0,
+        10..100 => 22.0,
+        _ => 30.0,
+    }
 }
 
 fn added_height(entries: &[crate::plugin_api::extensions::ExtensionEntry]) -> u32 {
@@ -707,6 +723,81 @@ fn placed(position: Position) -> Vec<crate::plugin_api::extensions::ExtensionEnt
     entries
 }
 
+fn by_priority(a: &ExtensionEntry, b: &ExtensionEntry) -> std::cmp::Ordering {
+    let priority = |entry: &ExtensionEntry| entry.meta["priority"].as_f64().unwrap_or(0.0);
+    priority(b).total_cmp(&priority(a))
+}
+
+pub(super) fn validate_position(
+    target: &str,
+    meta: &serde_json::Value,
+    patch: &serde_json::Value,
+) -> Result<(), String> {
+    let field = |name: &str| patch.get(name).unwrap_or(&meta[name]);
+    if field("hideFolder") == true {
+        if field("position") != "folder"
+            || !target
+                .parse::<i64>()
+                .is_ok_and(|id| id != 0 && id.to_string() == target)
+        {
+            return Err("hideFolder requires a signed decimal folder target".into());
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let available = crate::patches::custom_folder_icons::ready();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let available = false;
+        if !cfg!(test) && !available {
+            return Err("native folder visibility is unavailable".into());
+        }
+    }
+    if field("position") == "folderSidebar" {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let available = sidebar::ready();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let available = false;
+        if !cfg!(test) && !available {
+            return Err("native folder sidebar is unavailable".into());
+        }
+    }
+    if field("typingDots") != true {
+        return Ok(());
+    }
+    if field("position") != "home" || ["node", "icon", "imageUrl"].iter().any(|key| !field(key).is_null()) {
+        return Err("typing dots require a Home slot without another icon, image or node".into());
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let available = home::ready();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let available = false;
+    if !cfg!(test) && !available {
+        return Err("native Home typing dots are unavailable".into());
+    }
+    Ok(())
+}
+
+fn home_entry() -> Option<ExtensionEntry> {
+    let [entries] = super::extensions::visible_matching([SLOT], |entry| {
+        entry.meta["position"] == "home"
+            && (entry.meta["node"].is_object() || entry.meta["typingDots"] == true && entry.meta["disabled"] != true)
+    });
+    entries.into_iter().min_by(by_priority)
+}
+
+// Read the registry at render time, even if an owner has since stopped.
+pub(super) fn redraw() {
+    use super::notifications::ListRedraw;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    folders::invalidate_visibility();
+    static REDRAW: ListRedraw = ListRedraw::new(Gpui::notify_current_view);
+    let app = gpui::click_app();
+    if !app.is_null() {
+        Gpui::notify_current_view(app);
+        return;
+    }
+    REDRAW.request();
+}
+
 static RAIL_RENDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 fn locate_rail_render(image: &Image) -> Result<usize, String> {
@@ -746,7 +837,18 @@ extern "C-unwind" fn fit_rail_after_render(out: *mut u8, rail: usize, window: us
     // SAFETY: the locator verified this render entry and its argument count.
     let original: extern "C-unwind" fn(*mut u8, usize, usize, usize) -> *mut u8 =
         unsafe { std::mem::transmute(RAIL_RENDER_TRAMP.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    let account = crate::api::state::account_generation();
     let rendered = original(out, rail, window, cx);
+    #[cfg(windows)]
+    // SAFETY: the renderer's fourth argument borrows the RailModel context.
+    unsafe {
+        folders::capture(rail, account);
+        crate::patches::better_folders::actions::remember(rail, cx as *const [u64; 5], account);
+        if rendered == out {
+            sidebar::render(out, rail, window, cx, account);
+        }
+    }
     #[cfg(target_os = "macos")]
     if gpui::is_ready() {
         Gpui::capture_rail_view(window as *mut c_void);
@@ -788,8 +890,15 @@ pub(crate) fn install_rail_fit(image: &Image) -> String {
         let entry = eq_fit_rail_after_render as *const () as usize;
         crate::utils::arguments::forwards(image, target, if image.arm64 { 3 } else { 4 })
             .map_err(|error| error.describe("server list rail render"))?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let folders = crate::patches::better_folders::actions::prepare(image, target);
         // SAFETY: the native render ABI is validated, and the entry sets its trampoline before patching.
         unsafe { crate::utils::hook::Hook::install(target, entry, &RAIL_RENDER_TRAMP) }?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        match folders {
+            Ok(actions) => crate::patches::better_folders::actions::register(image, actions),
+            Err(error) => crate::log(&format!("server_list: {error}")),
+        }
         Ok::<_, String>(target - image.base)
     })();
     match result {
@@ -916,19 +1025,14 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> u32 {
     }
     let mut entries = placed(position);
     let home = if position == Position::Above {
-        let [overlays] = crate::plugin_api::extensions::visible_matching([SLOT], |entry| {
-            entry.meta["position"] == "home" && entry.meta["node"].is_object()
-        });
-        overlays.into_iter().next()
+        home_entry().filter(|entry| entry.meta["node"].is_object())
     } else {
         None
     };
     if entries.is_empty() && home.is_none() {
         return 0;
     }
-    let priority =
-        |entry: &crate::plugin_api::extensions::ExtensionEntry| entry.meta["priority"].as_f64().unwrap_or(0.0);
-    entries.sort_by(|a, b| priority(b).total_cmp(&priority(a)));
+    entries.sort_by(by_priority);
 
     let g = Gpui;
     let mut col = g.gap(g.flex_col(g.flex(g.div())), 8.0);
@@ -976,34 +1080,9 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> u32 {
         let icon_size = entry.meta["iconSize"].as_f64().unwrap_or(20.0).clamp(1.0, 40.0) as f32;
         let image = entry.meta["imageUrl"]
             .as_str()
-            .filter(|url| url.starts_with("https://"))
-            .and_then(|url| {
-                let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-                let images = images.get_or_insert_with(HashMap::new);
-                if let Some(&asset) = images.get(url) {
-                    return asset;
-                }
-                images.insert(url.to_owned(), None);
-                let url = url.to_owned();
-                std::thread::spawn(move || {
-                    let mut hasher = DefaultHasher::new();
-                    url.hash(&mut hasher);
-                    let Ok(asset) = gpui::interned_asset(&format!("equicord/server_list/{:x}", hasher.finish())) else {
-                        return;
-                    };
-                    let Some(bytes) = crate::plugin_api::badges::recognition::download(&url) else {
-                        crate::log(&format!("server_list: could not download {url}"));
-                        return;
-                    };
-                    crate::components::artwork::add(asset, bytes);
-                    IMAGES
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_with(HashMap::new)
-                        .insert(url, Some(asset));
-                });
-                None
-            });
+            .filter(|_| g.raster_ready())
+            .and_then(crate::plugin_api::notifications::loaded_image)
+            .map(|(asset, _)| asset);
 
         let tile = if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let node = crate::components::settings::tabs::plugins::render_extension_node(
@@ -1080,34 +1159,11 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> u32 {
             serde_json::Value::Number(count) => count.as_u64().filter(|&count| count > 0).map(|count| {
                 let count = u32::try_from(count).unwrap_or(u32::MAX);
                 let text = match BADGE_TEXT.get() {
-                    Some(&format) => {
-                        let mut text = SharedString::new("");
-                        // SAFETY: `format` is Phoenix's badge count format `fn(out, count, plus)`, which writes
-                        // a SharedString to `text`.
-                        unsafe {
-                            #[cfg(not(target_arch = "aarch64"))]
-                            {
-                                let format: extern "C" fn(*mut SharedString, u32, bool) = std::mem::transmute(format);
-                                format(&mut text, count, false);
-                            }
-                            #[cfg(target_arch = "aarch64")]
-                            arm64::call_sret(
-                                format,
-                                (&mut text as *mut SharedString).cast(),
-                                [count as usize, 0, 0, 0, 0, 0, 0, 0],
-                            );
-                        }
-                        text
-                    }
+                    Some(&format) => count_badge_text(count, format),
                     None if count < 1000 => SharedString::owned(&count.to_string()),
                     None => SharedString::owned(&format!("{}k+", (count / 1000).min(9))),
                 };
-                let width = match count {
-                    ..10 => 16.0,
-                    10..100 => 22.0,
-                    _ => 30.0,
-                };
-                (text, Some(width))
+                (text, Some(count_width(count)))
             }),
             serde_json::Value::String(text) if !text.is_empty() => Some((SharedString::owned(text), None)),
             _ => None,
@@ -1327,6 +1383,9 @@ extern "C-unwind" fn item_detour(
 ) -> *mut [u64; 4] {
     // SAFETY: set before the entry is patched.
     let original: Item = unsafe { std::mem::transmute(ITEM_TRAMP.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    // SAFETY: the item renderer's final argument is the live rail Context.
+    let _primary = unsafe { sidebar::primary(e) };
     original(out, state, index, a, b, c, d, e);
     // SAFETY: the last argument is the renderer's `&mut Context`, which starts with the App.
     let app = unsafe { (e as *const usize).read() };
@@ -1412,20 +1471,128 @@ extern "C-unwind" fn render_guild_tooltip(capture: *const u8, window: usize, app
 #[repr(C)]
 struct GuildTile([u64; 4]);
 
-pub(crate) fn hide_tile(tile: &mut [u64; 4]) {
-    let g = Gpui;
-    let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-    let row = g.push_any(hidden, *tile);
-    g.into_any(row, tile.as_mut_ptr().cast());
+pub(crate) fn guild_entries(id: u64) -> Vec<ExtensionEntry> {
+    let [mut entries] = super::extensions::visible_matching([SLOT], |entry| {
+        entry.meta["position"] == "guild" && entry.target.parse::<u64>() == Ok(id)
+    });
+    if let Some(index) = entries.iter().position(|entry| entry.meta["hideGuild"] == true) {
+        entries.swap(0, index);
+        entries.truncate(1);
+    } else {
+        entries.sort_by(by_priority);
+    }
+    entries
 }
 
-pub(crate) fn guild_entry(id: u64) -> Option<super::extensions::ExtensionEntry> {
-    let [entries] = super::extensions::visible_matching([SLOT], |entry| {
-        entry.meta["position"] == "guild"
-            && entry.target.parse::<u64>() == Ok(id)
-            && !(entry.meta["hideGuild"] == true && entry.meta["selected"] == true)
-    });
-    entries.into_iter().min_by_key(|entry| entry.meta["hideGuild"] != true)
+enum GuildBadge<'a> {
+    Icon(&'static str),
+    Count(u32, usize),
+    Label(&'a str),
+}
+
+impl GuildBadge<'_> {
+    fn width(&self) -> f32 {
+        match self {
+            Self::Icon(_) => 18.0,
+            Self::Count(count, _) => count_width(*count),
+            Self::Label(_) => 40.0,
+        }
+    }
+
+    fn label<'a>(&'a self, meta: &'a serde_json::Value, clickable: bool) -> Option<Cow<'a, str>> {
+        if let Some(label) = ["tooltip", "label", "text"]
+            .into_iter()
+            .filter_map(|key| meta[key].as_str().map(str::trim))
+            .find(|text| !text.is_empty())
+        {
+            return Some(Cow::Borrowed(label));
+        }
+        match self {
+            Self::Label(text) => Some(Cow::Borrowed(text)),
+            Self::Count(count, _) if clickable => Some(Cow::Owned(count.to_string())),
+            Self::Icon(_) if clickable => Some(Cow::Borrowed("")),
+            _ => None,
+        }
+    }
+}
+
+// The two upper corners leave the native unread badge below them. Each
+// 40px rail tile allows 2px of overhang on each side. Wide pills need both.
+fn guild_badges(entries: &[ExtensionEntry]) -> impl Iterator<Item = (&ExtensionEntry, GuildBadge<'_>)> {
+    let mut remaining = 44.0;
+    entries
+        .iter()
+        .filter_map(move |entry| {
+            let badge = match &entry.meta["badge"] {
+                serde_json::Value::Number(number) if number.as_u64().is_some_and(|count| count > 0) => {
+                    let count = u32::try_from(number.as_u64()?).unwrap_or(u32::MAX);
+                    GuildBadge::Count(count, *BADGE_TEXT.get()?)
+                }
+                serde_json::Value::String(label) if !label.trim().is_empty() => GuildBadge::Label(label.trim()),
+                _ => GuildBadge::Icon(Gpui.valid_icon(&entry.meta)?),
+            };
+            if badge.width() > remaining {
+                return None;
+            }
+            remaining -= badge.width();
+            Some((entry, badge))
+        })
+        .take(2)
+}
+
+fn badge_arg(entry: &ExtensionEntry, account: u64) -> String {
+    json!([
+        entry.meta["position"],
+        entry.owner,
+        entry.id,
+        entry.target,
+        account,
+        entry.meta[super::extensions::BADGE_INSTANCE]
+    ])
+    .to_string()
+}
+
+fn badge_click(arg: &str) -> Option<serde_json::Value> {
+    let (kind, owner, id, target, account, instance): (&str, String, String, String, u64, &str) =
+        serde_json::from_str(arg).ok()?;
+    if account != crate::api::state::account_generation() {
+        return None;
+    }
+    let (entries, key) = match kind {
+        "guild" => (guild_entries(target.parse().ok()?), "guildId"),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        "folder" => (folders::clickable_entries(&target)?, "folderId"),
+        _ => return None,
+    };
+    let (entry, _) =
+        guild_badges(&entries).find(|(entry, _)| entry.owner == owner && entry.id == id && entry.target == target)?;
+    if entry.meta[super::extensions::BADGE_INSTANCE] != instance
+        || entry.meta["clickable"] != true
+        || entry.meta["disabled"] == true
+        || entry.meta["hideGuild"] == true
+    {
+        return None;
+    }
+    Some(json!({ "slot": SLOT, "owner": owner, "id": id, "target": target, (key): target }))
+}
+
+fn on_badge_click(arg: &str) {
+    if let Ok(payload) = serde_json::from_str(arg) {
+        crate::bridge::dispatch_account_event(
+            "equicord:extension-click",
+            payload,
+            crate::api::state::account_generation(),
+        );
+    }
+}
+
+// Other extension clicks already carry public objects. Resolve a retained
+// badge's private tuple on the bridge thread, after any queued owner reload.
+pub(crate) fn badge_delivery(event: &str, data: String) -> Option<String> {
+    if event != "equicord:extension-click" || !data.starts_with('[') {
+        return Some(data);
+    }
+    badge_click(&data).map(|payload| payload.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1442,7 +1609,7 @@ extern "C-unwind" fn guild_detour(
     #[cfg(all(windows, target_arch = "x86_64"))] i: usize,
 ) -> GuildTile {
     use crate::plugin_api::extensions;
-    let entry = if gpui::is_ready() && extensions::has_visible_slot(SLOT) {
+    let entries = if gpui::is_ready() && extensions::has_visible_slot(SLOT) {
         // SAFETY: the tile looks up this borrowed guild by the same field in the rail's Arc list.
         let id = unsafe {
             guild
@@ -1450,9 +1617,9 @@ extern "C-unwind" fn guild_detour(
                 .cast::<u64>()
                 .read_unaligned()
         };
-        guild_entry(id)
+        guild_entries(id)
     } else {
-        None
+        Vec::new()
     };
     // SAFETY: guild_tile checks the argument count for each ABI. The renderer returns a 32-byte AnyElement.
     let mut tile = unsafe {
@@ -1482,39 +1649,80 @@ extern "C-unwind" fn guild_detour(
             i,
         )
     };
-    let Some(entry) = entry else { return tile };
+    let Some(first) = entries.first() else { return tile };
     if tile.0[0] == 0 {
         return tile;
     }
-    let g = Gpui;
-    if entry.meta["hideGuild"] == true {
+    if first.meta["hideGuild"] == true {
         hide_tile(&mut tile.0);
         return tile;
     }
-    let Some(icon) = g.valid_icon(&entry.meta) else {
-        return tile;
-    };
-    let color = parse_color(entry.meta["badgeTextColor"].as_str(), [0.0, 0.0, 1.0, 1.0]);
-    let face = g.hover_icon(icon, 12.0, color, color);
-    let badge = g.style(g.flex(g.div()), |style| {
-        style.put(style.layout.position, 1u8);
-        style.px::<2>(style.layout.inset, -2.0);
-        style.px::<2>(style.layout.size, 18.0);
-        style.put(style.layout.align_items, 4u8);
-        style.put(style.layout.justify_content, 4u8);
-        style.px::<4>(style.layout.corner_radii, 9.0);
-        style.background(parse_color(entry.meta["badgeColor"].as_str(), [0.65, 0.86, 0.65, 1.0]));
-    });
-    let badge = if let Some(text) = entry.meta["tooltip"].as_str().filter(|s| !s.is_empty())
-        && let Ok(place) = gpui::interned(&format!("guild_badge\x1f{}\x1f{}", entry.owner, entry.id))
-    {
-        g.child(badge, g.cover_button_owned(place, "", text, 0, |_| {}))
-    } else {
-        badge
-    };
-    let row = g.push_any(g.flex(g.div()), tile.0);
-    g.into_any(g.child(row, g.child(badge, face)), tile.0.as_mut_ptr().cast());
+    attach_badges(&mut tile.0, &entries, BadgeTarget::Guild);
     tile
+}
+
+pub(crate) fn hide_tile(tile: &mut [u64; 4]) {
+    let g = Gpui;
+    let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+    let row = g.push_any(hidden, *tile);
+    g.into_any(row, tile.as_mut_ptr().cast());
+}
+
+enum BadgeTarget {
+    Guild,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Folder,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn attach_folder_badges(tile: &mut [u64; 4], entries: &[ExtensionEntry]) {
+    attach_badges(tile, entries, BadgeTarget::Folder);
+}
+
+fn attach_badges(tile: &mut [u64; 4], entries: &[ExtensionEntry], target: BadgeTarget) {
+    let kind = match target {
+        BadgeTarget::Guild => "guild",
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        BadgeTarget::Folder => "folder",
+    };
+    let g = Gpui;
+    let mut badges = guild_badges(entries).peekable();
+    if badges.peek().is_none() {
+        return;
+    }
+    let mut row = g.push_any(g.flex(g.div()), std::mem::take(tile));
+    for (index, (entry, content)) in badges.enumerate() {
+        let color = parse_color(entry.meta["badgeTextColor"].as_str(), [0.0, 0.0, 1.0, 1.0]);
+        let width = content.width();
+        let face = match content {
+            GuildBadge::Icon(icon) => g.hover_icon(icon, 12.0, color, color),
+            GuildBadge::Count(count, format) => g.text_shared(count_badge_text(count, format), 11.0, 700.0, color),
+            GuildBadge::Label(text) => g.text(text, 11.0, 700.0, color),
+        };
+        let mut badge = g.style(g.flex(g.div()), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<1>(style.layout.inset, -2.0);
+            style.px::<1>(style.layout.inset + if index == 0 { 8 } else { 24 }, -2.0);
+            style.px::<1>(style.layout.size, width);
+            style.px::<1>(style.layout.size + 8, 18.0);
+            style.put(style.layout.overflow, [2u8; 2]);
+            style.put(style.layout.align_items, 4u8);
+            style.put(style.layout.justify_content, 4u8);
+            style.px::<4>(style.layout.corner_radii, 9.0);
+            style.background(parse_color(entry.meta["badgeColor"].as_str(), [0.65, 0.86, 0.65, 1.0]));
+        });
+        let clickable = entry.meta["clickable"] == true && entry.meta["disabled"] != true;
+        if let Some(label) = content.label(&entry.meta, clickable)
+            && let Ok(place) = gpui::interned(&format!("{kind}_badge\x1f{}\x1f{}", entry.owner, entry.id))
+        {
+            let arg = clickable.then(|| badge_arg(entry, crate::api::state::account_generation()));
+            if let Some(cover) = g.badge_cover(place, arg.as_deref(), &label, on_badge_click) {
+                badge = g.child(badge, cover);
+            }
+        }
+        row = g.child(row, g.child(badge, face));
+    }
+    g.into_any(row, tile.as_mut_ptr().cast());
 }
 
 pub fn install(image: &Image) -> String {
@@ -1527,8 +1735,11 @@ pub fn install(image: &Image) -> String {
     #[cfg(target_arch = "x86_64")]
     let detours = [item_detour as *const () as usize, add_detour as *const () as usize];
     let mut status = Vec::new();
-    // Locate rail before hooking guild_tile so rail's cached proof sees unpatched code bytes.
-    let rail_found = rail(image);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    status.push(match home::install(image) {
+        Ok(site) => format!("hooked the Home icon at {:#x}", site - image.base),
+        Err(err) => format!("Home icon: {err}"),
+    });
     match guild_tile(image) {
         Ok((target, field)) => {
             match guild_tooltip(image, target).and_then(|at| {
@@ -1563,8 +1774,16 @@ pub fn install(image: &Image) -> String {
         }
         Err(err) => status.push(format!("rail list fit: {err}")),
     }
-    match rail_found {
-        Ok(found) => {
+    match rail(image) {
+        Ok((found, _cases)) => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Err(err) = folders::prepare(image, found, &_cases, GUILD_FIELD.load(Ordering::Relaxed)) {
+                status.push(format!("rail folders: {err}"));
+            } else if let Err(err) = sidebar::install(image) {
+                status.push(format!("folder sidebar: {err}"));
+            } else {
+                status.push("native expanded folder sidebar ready".into());
+            }
             let _ = RAIL.set(found);
         }
         Err(err) => status.push(format!("rail separator: {err}")),
@@ -1637,6 +1856,68 @@ mod tests {
     const ADD_SERVER_TAG: u32 = 200;
     const ONE_TILE_IN_QUARTER_PIXELS: u32 = 192;
 
+    #[test]
+    fn home_typing_respects_priority_and_rejects_conflicting_updates_before_merging() {
+        use crate::plugin_api::extensions;
+
+        let _home = crate::api::settings_model::tests::Home::new("home-typing");
+        let slot = super::SLOT;
+        let dots = json!({ "position": "home", "typingDots": true });
+        let node = json!({ "position": "home", "node": { "type": "text", "text": "A" } });
+        let owner = || super::home_entry().map(|entry| entry.owner);
+        let change = |patch| extensions::update("Typing", slot, "", "icon", patch);
+        assert!(extensions::register("Typing", slot, "", "icon", json!({"typingDots": true})).is_err());
+        extensions::register("NativeNode", slot, "", "icon", node).unwrap();
+        extensions::register("Typing", slot, "", "icon", dots).unwrap();
+        assert_eq!(owner().as_deref(), Some("NativeNode"));
+        // A refreshed registration keeps its place among equal priorities.
+        extensions::register(
+            "NativeNode",
+            slot,
+            "",
+            "icon",
+            json!({ "position": "home", "node": { "type": "text", "text": "B" } }),
+        )
+        .unwrap();
+        assert_eq!(owner().as_deref(), Some("NativeNode"));
+        assert_eq!(super::home_entry().unwrap().meta["node"]["text"], "B");
+        assert!(change(json!({"priority": 1, "color": "#ff0000"})));
+        assert_eq!(owner().as_deref(), Some("Typing"));
+        assert!(!change(json!({"position": "above"})));
+        assert!(!change(json!({"node": {}})));
+        assert!(!change(json!({"icon": "icons/Clyde.svg"})));
+        assert!(!change(json!({"imageUrl":"https://example.org/icon.png"})));
+        assert_eq!(owner().as_deref(), Some("Typing"));
+        assert!(change(json!({"disabled":true})));
+        assert_eq!(owner().as_deref(), Some("NativeNode"));
+        assert!(change(
+            json!({"disabled":false, "typingDots":false, "position":"above"})
+        ));
+        assert!(!change(json!({"typingDots":true})));
+        assert!(change(json!({"typingDots":true, "position":"home"})));
+        extensions::clear_owner("Typing");
+        assert_eq!(owner().as_deref(), Some("NativeNode"));
+        extensions::clear_owner("NativeNode");
+        assert!(owner().is_none());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn folder_actions_reload_the_rendered_rail() {
+        use crate::patches::better_folders;
+
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        if image.arm64 {
+            return;
+        }
+        let rail = super::locate_rail_render(&image).unwrap();
+        let folders = better_folders::locate_better_folders(&image).unwrap();
+        let actions = better_folders::actions::locate(&image, rail, folders.collapse_all_guild_folders).unwrap();
+        Pins::open(&image, "folder_actions").address("release", actions.release);
+        assert!(better_folders::actions::locate(&image, rail, folders.set_guild_folder_expanded).is_err());
+    }
     static REMEASURED: AtomicUsize = AtomicUsize::new(0);
 
     extern "C-unwind" fn remeasure(_: usize) {
@@ -1708,16 +1989,197 @@ mod tests {
     }
 
     #[test]
-    fn locates_guild_tooltip() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
-            let Some((_memory, image)) = load(variable) else {
-                continue;
-            };
-            let (tile, _) = super::guild_tile(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
-            let tooltip = super::guild_tooltip(&image, tile).unwrap_or_else(|err| panic!("{variable}: {err}"));
-            let mut pins = Pins::open(&image, "guild_tooltip");
-            pins.address("render", tooltip);
+    fn guild_badges_share_the_two_corners_by_priority_and_yield_to_a_hidden_server() {
+        use crate::plugin_api::extensions;
+
+        let _home = crate::api::settings_model::tests::Home::new("guild-badges");
+        for (owner, priority) in [("Voice", 1), ("Invites", 2), ("Later", 1)] {
+            extensions::register(
+                owner,
+                super::SLOT,
+                "234",
+                "status",
+                json!({ "position": "guild", "icon": "icons/Link.svg", "priority": priority }),
+            )
+            .unwrap();
         }
+        let owners = || {
+            super::guild_badges(&super::guild_entries(234))
+                .map(|(entry, _)| entry.owner.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owners(), ["Invites", "Voice"]);
+        extensions::clear_owner("Invites");
+        assert_eq!(owners(), ["Voice", "Later"]);
+        extensions::register(
+            "Hide",
+            super::SLOT,
+            "234",
+            "hide",
+            json!({ "position": "guild", "hideGuild": true }),
+        )
+        .unwrap();
+        assert!(owners().is_empty());
+        assert!(super::guild_entries(235).is_empty());
+        extensions::clear_owner("Hide");
+        assert_eq!(owners(), ["Voice", "Later"]);
+        extensions::clear_owner("Voice");
+        extensions::clear_owner("Later");
+        assert!(owners().is_empty());
+    }
+
+    #[test]
+    fn guild_badges_prefer_localized_action_labels_and_preserve_the_exact_count() {
+        use super::GuildBadge;
+
+        let icon = GuildBadge::Icon("icons/Link.svg");
+        let count = GuildBadge::Count(1250, 0);
+        let empty = json!({});
+        let labeled = json!({ "tooltip": " Öffnen ", "label": "Kanal" });
+        assert_eq!(icon.label(&labeled, false).as_deref(), Some("Öffnen"));
+        assert_eq!(count.label(&labeled, true).as_deref(), Some("Öffnen"));
+        let labeled = json!({ "tooltip": " ", "label": "Kanal" });
+        assert_eq!(icon.label(&labeled, true).as_deref(), Some("Kanal"));
+        assert_eq!(count.label(&empty, true).as_deref(), Some("1250"));
+        assert_eq!(count.label(&empty, false), None);
+        assert_eq!(icon.label(&empty, false), None);
+        assert_eq!(GuildBadge::Label("Neu").label(&empty, true).as_deref(), Some("Neu"));
+    }
+
+    #[test]
+    fn guild_badges_keep_wide_pills_clear_of_other_actions() {
+        use crate::plugin_api::extensions;
+
+        let _home = crate::api::settings_model::tests::Home::new("guild-badge-pills");
+        let count = |value| super::GuildBadge::Count(value, 0).width();
+        assert!(count(5) + count(50) < 44.0);
+        assert!(count(500) + count(1000) > 44.0);
+        let target = "123456789012345678";
+        let account = crate::api::state::account_generation();
+        for (owner, meta) in [
+            (
+                "Label",
+                json!({"position":"guild","badge":"New","priority":2,"clickable":true}),
+            ),
+            (
+                "Action",
+                json!({"position":"guild","icon":"icons/Link.svg","clickable":true}),
+            ),
+        ] {
+            extensions::register(owner, super::SLOT, target, "status", meta).unwrap();
+        }
+        let entries = super::guild_entries(target.parse().unwrap());
+        let arg = |owner| super::badge_arg(entries.iter().find(|entry| entry.owner == owner).unwrap(), account);
+        let label = arg("Label");
+        let action = arg("Action");
+        assert!(super::badge_click(&label).is_some());
+        assert!(super::badge_click(&action).is_none());
+        assert!(extensions::update(
+            "Label",
+            super::SLOT,
+            target,
+            "status",
+            json!({"badge":0})
+        ));
+        assert!(super::badge_click(&label).is_none());
+        assert!(super::badge_click(&action).is_some());
+        extensions::clear_owner("Label");
+        extensions::clear_owner("Action");
+    }
+
+    #[test]
+    fn guild_badge_clicks_use_the_rendered_server_and_require_a_live_action() {
+        use crate::plugin_api::extensions;
+
+        let _home = crate::api::settings_model::tests::Home::new("guild-badge-clicks");
+        let target = "123456789012345678";
+        let account = crate::api::state::account_generation();
+        extensions::register(
+            "ServerAction",
+            super::SLOT,
+            target,
+            "status",
+            json!({ "position": "guild", "icon": "icons/Link.svg" }),
+        )
+        .unwrap();
+        let update = |patch| extensions::update("ServerAction", super::SLOT, target, "status", patch);
+        let entry = || super::guild_entries(target.parse().unwrap()).remove(0);
+        assert!(super::badge_click(&super::badge_arg(&entry(), account)).is_none());
+        assert!(update(json!({ "clickable": true })));
+        let arg = super::badge_arg(&entry(), account);
+        assert_eq!(
+            super::badge_click(&arg),
+            Some(json!({
+                    "slot": "server_list", "owner": "ServerAction", "id": "status",
+                    "target": "123456789012345678", "guildId": "123456789012345678",
+            }))
+        );
+        let stale = super::badge_arg(&entry(), account.wrapping_sub(1));
+        assert!(super::badge_click(&stale).is_none());
+        let mut other = entry();
+        other.target = "123456789012345679".into();
+        assert!(super::badge_click(&super::badge_arg(&other, account)).is_none());
+        assert!(update(json!({ "disabled": true })));
+        assert!(super::badge_click(&arg).is_none());
+        assert!(update(json!({ "disabled": false })));
+        extensions::set_hidden(super::SLOT, "ServerAction", "status", true);
+        assert!(super::badge_click(&arg).is_none());
+        let key = extensions::hidden_key(super::SLOT, "ServerAction", "status");
+        crate::api::settings_model::remove(&key);
+        extensions::on_setting_changed(&key);
+        assert!(super::badge_click(&arg).is_some());
+        extensions::clear_owner("ServerAction");
+        assert!(super::badge_click(&arg).is_none());
+    }
+
+    #[test]
+    fn guild_badge_delivery_expires_identical_replacements_but_keeps_updates() {
+        use crate::plugin_api::extensions;
+
+        let _home = crate::api::settings_model::tests::Home::new("guild-badge-delivery");
+        let target = "123456789012345689";
+        let account = crate::api::state::account_generation();
+        let register = || {
+            extensions::register(
+                "BadgeReload",
+                super::SLOT,
+                target,
+                "count",
+                json!({"position":"guild","badge":"New","clickable":true}),
+            )
+            .unwrap();
+            super::guild_entries(target.parse().unwrap()).remove(0)
+        };
+        let original = register();
+        let arg = super::badge_arg(&original, account);
+        let deliver = |data| super::badge_delivery("equicord:extension-click", data);
+        let public = super::badge_click(&arg).unwrap().to_string();
+        assert_eq!(deliver(public.clone()), Some(public.clone()));
+        assert!(extensions::update(
+            "BadgeReload",
+            super::SLOT,
+            target,
+            "count",
+            json!({"badge":"Neu"})
+        ));
+        assert_eq!(deliver(arg.clone()), Some(public.clone()));
+        let next = register();
+        assert!(!extensions::update(
+            "BadgeReload",
+            super::SLOT,
+            target,
+            "count",
+            json!({
+                "__railBadge": original.meta[extensions::BADGE_INSTANCE]
+            })
+        ));
+        assert!(deliver(arg).is_none());
+        let next = super::badge_arg(&next, account);
+        assert_eq!(deliver(next.clone()), Some(public));
+        let listed = extensions::list(Some(super::SLOT), Some(target));
+        assert!(listed[0]["meta"].get(extensions::BADGE_INSTANCE).is_none());
+        extensions::clear_owner("BadgeReload");
+        assert!(deliver(next).is_none());
     }
 
     #[test]
@@ -1763,7 +2225,7 @@ mod tests {
             pins.pin("items_offset", list.map(|list| Offset(list.items)));
             pins.pin("remeasure", list.map(|list| Address(list.remeasure - image.base)));
             pins.pin("offset_of", list.map(|list| Address(list.offset_of - image.base)));
-            let rail = super::rail(&image).ok();
+            let rail = super::rail(&image).ok().map(|(rail, _)| rail);
             pins.pin("rail_items_offset", rail.map(|rail| Offset(rail.items)));
             pins.pin("separator_kind", rail.map(|rail| Index(rail.separator as usize)));
             pins.pin("icon_face", super::face(&image).ok().map(|at| Address(at - image.base)));

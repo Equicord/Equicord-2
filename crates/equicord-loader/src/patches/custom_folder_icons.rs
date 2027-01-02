@@ -7,11 +7,17 @@ use super::locate::functions_referencing;
 use crate::api::settings_model;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::plugin_api::notifications::loaded_image;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::plugin_api::server_list;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::{Hook, replace_direct_call};
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{self, Op, Target};
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "custom_folder_face.rs"]
+mod face;
 
 #[repr(C)]
 struct Element([u64; 4]);
@@ -22,6 +28,13 @@ type Child = unsafe extern "C-unwind" fn(*mut Div, *const [u64; 4]) -> Div;
 static RENDER: AtomicUsize = AtomicUsize::new(0);
 static FIELD: AtomicUsize = AtomicUsize::new(0);
 static CHILD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn ready() -> bool {
+    INSTALLED.load(Ordering::Acquire) && gpui::is_ready()
+}
 
 thread_local! {
     static FOLDER: Cell<u64> = const { Cell::new(0) };
@@ -53,22 +66,30 @@ unsafe extern "C-unwind" fn render_detour(
         }
     };
     let _restore = Restore(FOLDER.replace(id));
-    // SAFETY: the trampoline takes the same seven arguments and returns the renderer's AnyElement.
-    let mut tile = unsafe {
+    let render = || unsafe {
+        // SAFETY: the trampoline takes the same seven arguments and returns the renderer's AnyElement.
         let original: Render = std::mem::transmute(RENDER.load(Ordering::Acquire));
         original(rail, index, item, a, b, c, cx)
     };
-    if id != 0 && tile.0[0] != 0 && gpui::is_ready() {
-        let [hidden] = crate::plugin_api::extensions::visible_matching(["server_list"], |entry| {
-            entry.meta["position"] == "folder"
-                && entry.meta["hideFolder"] == true
-                && entry.target.parse::<u64>() == Ok(id)
-        });
-        if !hidden.is_empty() {
-            crate::plugin_api::server_list::hide_tile(&mut tile.0);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if id != 0 && cx != 0 {
+        // SAFETY: the renderer borrows its App through the last Context argument.
+        let app = unsafe { (cx as *const *mut std::ffi::c_void).read() };
+        // Check membership before the stock renderer consumes the record.
+        // SAFETY: this is the folder variant verified above, still live.
+        let hide = ready() && unsafe { server_list::hide_folder(id, item) };
+        if hide {
+            FOLDER.set(0);
         }
+        return gpui::render_with_app(app, || {
+            let mut tile = render();
+            if hide && tile.0[0] != 0 {
+                server_list::hide_tile(&mut tile.0);
+            }
+            tile
+        });
     }
-    tile
+    render()
 }
 
 fn folder_background(id: u64, solid: bool) -> Option<[f32; 4]> {
@@ -79,6 +100,78 @@ fn folder_background(id: u64, solid: bool) -> Option<[f32; 4]> {
     Some([h / 360.0, s, l, if solid { 1.0 } else { 0.4 }])
 }
 
+struct Cover {
+    url: String,
+    size: f32,
+    background: Option<[f32; 4]>,
+}
+
+fn configured_icon(id: u64) -> Option<Cover> {
+    let (url, size, solid) = settings_model::with_read(|settings| {
+        if !settings.get("plugins.CustomFolderIcons.enabled")?.as_bool()? {
+            return None;
+        }
+        // CustomFolderIcons saves keys via BigInt.asUintN(64, id).
+        // Only the shared rail API uses signed decimal targets.
+        let entry = settings
+            .get("plugins.CustomFolderIcons.folderIcons")?
+            .get(id.to_string())?;
+        let url = entry["url"].as_str()?.trim();
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let size = entry["size"].as_f64().unwrap_or(100.0).clamp(25.0, 200.0) as f32;
+        let solid = settings
+            .get("plugins.CustomFolderIcons.solidIcon")
+            .is_some_and(|v| v == true);
+        Some((url.to_owned(), size, solid))
+    })?;
+    Some(Cover {
+        url,
+        size: 40.0 * size / 100.0,
+        background: folder_background(id, solid),
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn slot_icon(id: u64, entries: &[crate::plugin_api::extensions::ExtensionEntry]) -> Option<Cover> {
+    entries.iter().find_map(|entry| {
+        let url = entry.meta["imageUrl"].as_str()?.trim();
+        if !url.starts_with("https://") || url.len() > 8192 {
+            return None;
+        }
+        let size = entry.meta["iconSize"].as_f64().unwrap_or(40.0).clamp(10.0, 80.0) as f32;
+        let background = Gpui::slot_icon_colors(&entry.meta).2.or_else(|| {
+            let rgb = server_list::folder_color(id)?;
+            let (h, s, l, _) = crate::components::theme_engine::rgba_u32_to_hsl(rgb << 8);
+            Some([h / 360.0, s, l, 0.4])
+        });
+        Some(Cover {
+            url: url.to_owned(),
+            size,
+            background,
+        })
+    })
+}
+
+fn picture(id: u64, cover: Cover) -> Option<(Div, Div)> {
+    let (asset, _) = loaded_image(&cover.url)?;
+    let g = Gpui;
+    let frame = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.size, 40.0);
+        style.px::<4>(style.layout.corner_radii, 12.0);
+        style.put(style.layout.align_items, 4u8);
+        style.put(style.layout.justify_content, 4u8);
+        style.put(style.layout.overflow, [2u8; 2]);
+        if let Some(background) = cover.background {
+            style.background(background);
+        }
+    });
+    let image = g.animated_cover_image(asset, cover.size, 0.0, id);
+    let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+    Some((g.child(frame, image), hidden))
+}
+
 unsafe extern "C-unwind" fn child_detour(parent: *mut Div, icon: *const [u64; 4]) -> Div {
     // SAFETY: the call target is saved before replacement.
     let original: Child = unsafe { std::mem::transmute(CHILD.load(Ordering::Acquire)) };
@@ -87,58 +180,60 @@ unsafe extern "C-unwind" fn child_detour(parent: *mut Div, icon: *const [u64; 4]
         if id == 0 || !gpui::is_ready() {
             return None;
         }
-        let (url, size, solid) = settings_model::with_read(|settings| {
-            if !settings.get("plugins.CustomFolderIcons.enabled")?.as_bool()? {
-                return None;
-            }
-            let entry = settings
-                .get("plugins.CustomFolderIcons.folderIcons")?
-                .get(id.to_string())?;
-            let url = entry["url"].as_str()?.trim();
-            if !url.starts_with("https://") {
-                return None;
-            }
-            let size = entry["size"].as_f64().unwrap_or(100.0).clamp(25.0, 200.0) as f32;
-            let solid = settings
-                .get("plugins.CustomFolderIcons.solidIcon")
-                .is_some_and(|v| v == true);
-            Some((url.to_owned(), size, solid))
-        })?;
-        let (asset, _) = loaded_image(&url)?;
-        let g = Gpui;
-        let frame = g.style(g.flex(g.div()), |style| {
-            style.px::<2>(style.layout.size, 40.0);
-            style.px::<4>(style.layout.corner_radii, 12.0);
-            style.put(style.layout.align_items, 4u8);
-            style.put(style.layout.justify_content, 4u8);
-            style.put(style.layout.overflow, [2u8; 2]);
-            if let Some(background) = folder_background(id, solid) {
-                style.background(background);
-            }
-        });
-        let image = g.animated_cover_image(asset, 40.0 * size / 100.0, 0.0, id);
-        let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-        Some((g.child(frame, image), hidden))
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let entries = server_list::folder_entries(id);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let entries = Vec::<crate::plugin_api::extensions::ExtensionEntry>::new();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let cover = slot_icon(id, &entries).or_else(|| configured_icon(id));
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let cover = configured_icon(id);
+        let picture = cover
+            .filter(|_| Gpui.raster_ready())
+            .and_then(|cover| picture(id, cover));
+        (picture.is_some() || !entries.is_empty()).then_some((picture, entries))
     });
-    let Ok(Some((frame, hidden))) = replacement else {
+    let Ok(Some((picture, _entries))) = replacement else {
         // SAFETY: both arguments still belong to the native call.
         return unsafe { original(parent, icon) };
     };
-    let g = Gpui;
-    // SAFETY: the original icon transfers once to the hidden child for GPUI to drop.
-    let hidden = g.push_any(hidden, unsafe { icon.read() });
-    let mut custom = [0u64; 4];
-    g.into_any(g.child(frame, hidden), custom.as_mut_ptr().cast());
-    // SAFETY: the native child consumes the initialized replacement and the original parent.
-    unsafe { original(parent, &custom) }
+    // SAFETY: ownership transfers once, either to the visible wrapper or
+    // to a hidden child when the native face is replaced.
+    let mut tile = unsafe { icon.read() };
+    if let Some((frame, hidden)) = picture {
+        let hidden = Gpui.push_any(hidden, tile);
+        Gpui.into_any(Gpui.child(frame, hidden), tile.as_mut_ptr().cast());
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    server_list::attach_folder_badges(&mut tile, &_entries);
+    // SAFETY: the native child consumes the original parent and prepared face.
+    unsafe { original(parent, &tile) }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Targets {
     render: usize,
     field: usize,
     site: usize,
     child: usize,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn folder_layout(image: &Image) -> Result<(usize, usize), String> {
+    let targets = targets(image)?;
+    Ok((targets.render, targets.field))
+}
+
+fn targets(image: &Image) -> Result<Targets, String> {
+    // The process installs against one host. Locate the renderer only once
+    // before either the rail observer or the icon hook patches live code.
+    #[cfg(not(test))]
+    {
+        static FOUND: std::sync::OnceLock<Result<Targets, String>> = std::sync::OnceLock::new();
+        FOUND.get_or_init(|| locate(image)).clone()
+    }
+    #[cfg(test)]
+    locate(image)
 }
 
 fn locate(image: &Image) -> Result<Targets, String> {
@@ -252,10 +347,17 @@ fn locate(image: &Image) -> Result<Targets, String> {
 }
 
 pub fn install(image: &Image) -> String {
-    let found = match locate(image) {
+    let found = match targets(image) {
         Ok(found) => found,
         Err(err) => return format!("custom_folder_icons: {err}"),
     };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let site = match face::install(image, &found) {
+        Ok(site) => site,
+        Err(err) => return format!("custom_folder_icons: {err}"),
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let site = found.site;
     FIELD.store(found.field, Ordering::Relaxed);
     // SAFETY: the locator checks the folder item argument, forwarded arguments and return type.
     let hook = match unsafe { Hook::install(found.render, render_detour as *const () as usize, &RENDER) } {
@@ -263,7 +365,7 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("custom_folder_icons: {err}"),
     };
     let detour = child_detour as *const () as usize;
-    if let Err(err) = replace_direct_call(image, found.site, found.child, detour, || {
+    if let Err(err) = replace_direct_call(image, site, found.child, detour, || {
         CHILD.store(found.child, Ordering::Release);
         Ok(())
     }) {
@@ -271,16 +373,61 @@ pub fn install(image: &Image) -> String {
         let _ = unsafe { hook.remove() };
         return format!("custom_folder_icons: {err}");
     }
-    format!(
-        "custom_folder_icons: hooked folder icon at {:#x}",
-        found.site - image.base
-    )
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    INSTALLED.store(true, Ordering::Release);
+    format!("custom_folder_icons: hooked folder icon at {:#x}", site - image.base)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::pins::{Offset, Pins};
+
+    #[test]
+    fn folder_face_keeps_configured_unsigned_storage_keys() {
+        let _home = settings_model::tests::Home::new("folder-icon-keys");
+        settings_model::set("plugins.CustomFolderIcons.enabled", true);
+        settings_model::put(
+            "plugins.CustomFolderIcons.folderIcons",
+            serde_json::json!({
+                "18446744073709551611": { "url": "https://example.invalid/configured" },
+                "-5": { "url": "https://example.invalid/signed" }
+            }),
+        );
+        assert_eq!(
+            configured_icon((-5i64) as u64).unwrap().url,
+            "https://example.invalid/configured"
+        );
+        assert!(configured_icon(5).is_none());
+        settings_model::remove("plugins.CustomFolderIcons.folderIcons");
+        settings_model::remove("plugins.CustomFolderIcons.enabled");
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn folder_face_uses_one_secure_bounded_cover_in_priority_order() {
+        use crate::plugin_api::extensions::ExtensionEntry;
+        use serde_json::json;
+
+        let image = |url, size| ExtensionEntry {
+            slot: "server_list".into(),
+            target: "-4".into(),
+            owner: "Example".into(),
+            id: "icon".into(),
+            hidden: false,
+            meta: json!({"position":"folder", "imageUrl":url, "iconSize": size}),
+        };
+        let entries = [
+            image("http://example.invalid/ignored", 42),
+            image("https://example.invalid/first", 100),
+            image("https://example.invalid/second", 1),
+        ];
+        let cover = slot_icon((-4i64) as u64, &entries).unwrap();
+        assert_eq!(cover.url, "https://example.invalid/first");
+        assert_eq!(cover.size, 80.0);
+        assert_eq!(slot_icon(4, &entries[2..]).unwrap().size, 10.0);
+        assert!(slot_icon(4, &entries[..1]).is_none());
+    }
 
     #[test]
     fn folder_background_tracks_cached_settings_and_signed_ids() {
@@ -294,6 +441,7 @@ mod tests {
         user_settings::ingest(
             "READY",
             &json!({
+                "user": {"id": "1"},
                 "user_settings_proto": "",
                 "user_settings": {"guild_folders": [{"id":42,"color":16711680},{"id":43,"color":16777216}]}
             }),
@@ -306,9 +454,16 @@ mod tests {
             &json!({"guild_folders":[{"id":"42","color":0}]}),
         );
         assert_eq!(folder_background(42, true), Some([0.0, 0.0, 0.0, 1.0]));
-        user_settings::update_group(
-            "guildFolders",
-            &json!({"folders":[{"id":{"value":"-4"},"color":{"value":"255"}}]}),
+        let rows = json!([{"id":{"value":"-4"},"color":{"value":"255"}}]);
+        assert_eq!(
+            user_settings::update_setting("guildFolders", "folders", &rows)["error"],
+            user_settings::FOLDER_SETTINGS_STALE
+        );
+        assert_eq!(folder_background(42, true), Some([0.0, 0.0, 0.0, 1.0]));
+        let proto = user_settings::folder_fixture_proto(&rows);
+        user_settings::ingest(
+            "USER_SETTINGS_PROTO_UPDATE",
+            &json!({"settings": {"type": 1, "proto": proto}, "partial": true}),
         );
         assert_eq!(folder_background(42, false), None);
         assert_eq!(

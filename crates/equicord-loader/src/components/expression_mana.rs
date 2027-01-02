@@ -51,9 +51,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
             // to its outer container and returns that container.
             let tabs = code(image, nav)?;
             let terminator = tabs.iter().rposition(|ins| ins.mnemonic() == Mnemonic::Ret);
-            let Some((tabs, append)) =
-                terminator.and_then(|at| tabs[..at].iter().rev().find_map(|ins| super::call(image, ins)))
-            else {
+            let Some((tabs, append)) = terminator.and_then(|at| tabs[..at].iter().rev().find_map(super::call)) else {
                 continue;
             };
             if !appends_child(image, append) {
@@ -649,7 +647,7 @@ fn install_tab(image: &Image, tabs_append: usize) -> Result<(), String> {
 
 unsafe extern "C-unwind" fn append_favorite_tab(row: *mut c_void, tabs: *const [usize; 9]) -> *mut c_void {
     let original = TAB_COLLECTOR.get().expect("Mana tab collector installed before use");
-    if tabs.is_null() || !IN_MANA_PICKER.get() || !super::extensions::has_visible_slot(super::SLOT) {
+    if tabs.is_null() || !IN_MANA_PICKER.get() || super::Gallery::current(false).title.is_none() {
         return unsafe { original(row, tabs) };
     }
     // SAFETY: the checked call supplies the live stock Tab range and captures.
@@ -689,11 +687,8 @@ unsafe extern "C-unwind" fn favorite_tab_label(out: *mut [u8; 24], kind: u8) -> 
     }
     // Leyline's inline, owned short string stores the UTF-8 length in byte zero.
     let mut label = [0; 24];
-    let entries = super::extensions::visible_for_slot(super::SLOT);
-    let title = match entries.as_slice() {
-        [entry] => entry.meta["label"].as_str().unwrap_or(FAVORITE_TAB_LABEL),
-        _ => "Saved",
-    };
+    let gallery = super::Gallery::current(false);
+    let title = gallery.title.as_deref().unwrap_or(FAVORITE_TAB_LABEL);
     let bytes = if title.len() <= 23 { title.as_bytes() } else { b"Saved" };
     label[0] = bytes.len() as u8;
     label[1..=bytes.len()].copy_from_slice(bytes);

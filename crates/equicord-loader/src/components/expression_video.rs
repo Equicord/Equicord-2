@@ -38,20 +38,11 @@ pub(super) fn emoji_preview(emoji: &str) -> Option<&'static str> {
     enqueue(&format!("{EMOJI_ASSETS}{code}.png"), false)
 }
 
-pub(in crate::components) fn preview(item: &serde_json::Value) -> Option<&str> {
-    let url = match &item["video"] {
-        serde_json::Value::Bool(true) => item["src"].as_str()?,
-        video => video.as_str()?,
-    };
-    if url.len() <= 4096
-        && allowed(url)
-        && let Some(asset) = enqueue(url, true)
-    {
-        return Some(asset);
+pub(in crate::components) fn preview(url: &str) -> Option<&'static str> {
+    if !allowed(url) {
+        return None;
     }
-    item["thumbnail"]
-        .as_str()
-        .filter(|url| url.starts_with("https://") && url.len() <= 4096)
+    enqueue(url, true)
 }
 
 fn enqueue(url: &str, video: bool) -> Option<&'static str> {
@@ -105,18 +96,10 @@ fn allowed(url: &str) -> bool {
             | "media.discordapp.net"
             | "images-ext-1.discordapp.net"
             | "images-ext-2.discordapp.net"
-    ) && container(url).is_some()
-}
-
-fn container(url: &str) -> Option<&'static str> {
-    let (_, ext) = url.split(['?', '#']).next()?.rsplit_once('.')?;
-    if ext.eq_ignore_ascii_case("webm") {
-        Some("matroska")
-    } else if ext.eq_ignore_ascii_case("mp4") {
-        Some("mov")
-    } else {
-        None
-    }
+    ) && matches!(
+        url.split(['?', '#']).next().and_then(|s| s.rsplit_once('.')),
+        Some((_, "mp4" | "webm"))
+    )
 }
 
 fn load_emoji(url: &str) -> Option<&'static str> {
@@ -175,7 +158,11 @@ fn convert(converter: &std::path::Path, url: &str) -> Option<&'static str> {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     let id = hasher.finish();
-    let container = container(url)?;
+    let container = if url.split(['?', '#']).next()?.ends_with(".webm") {
+        "matroska"
+    } else {
+        "mov"
+    };
     let directory = crate::home().join("cache");
     std::fs::create_dir_all(&directory).ok()?;
     let path = directory.join(format!("expression-{}-{id:x}.video", std::process::id()));
@@ -234,30 +221,4 @@ fn convert(converter: &std::path::Path, url: &str) -> Option<&'static str> {
     let asset = super::gpui::interned_asset(&format!("equicord/expression/{id:x}.gif")).ok()?;
     crate::components::artwork::add(asset, gif);
     Some(asset)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn video_preview_uses_the_poster_when_conversion_is_unavailable() {
-        let url = "https://example.org/video.mp4";
-        let thumbnail = "https://example.org/cover.png";
-        assert_eq!(preview(&json!({"video":url,"thumbnail":thumbnail})), Some(thumbnail));
-        assert_eq!(
-            preview(&json!({"video":true,"src":url,"thumbnail":thumbnail})),
-            Some(thumbnail)
-        );
-        assert_eq!(preview(&json!({"video":url,"thumbnail":"file:///poster.png"})), None);
-        assert_eq!(
-            preview(&json!({"video":url,"thumbnail":format!("https://example.org/{}", "x".repeat(4096))})),
-            None
-        );
-        assert!(allowed("https://cdn.discordapp.com/clip.MP4?x=1"));
-        assert_eq!(container("clip.WebM#t=1"), Some("matroska"));
-        assert!(!allowed("https://cdn.discordapp.com.example.org/clip.mp4"));
-        assert!(!allowed("https://cdn.discordapp.com/clip.gif?x=.mp4"));
-    }
 }

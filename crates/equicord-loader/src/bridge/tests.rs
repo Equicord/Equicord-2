@@ -9856,6 +9856,7 @@ fn scheduled_messages_better_sessions_and_status_while_active_drive_rest_and_tim
         "{bs_notifs}"
     );
     rig.ui_action("BetterSessions", "", "devices", None);
+    rig.pump();
     let dialog = crate::components::plugin_modal::OPENED
         .lock()
         .unwrap()

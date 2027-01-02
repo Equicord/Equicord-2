@@ -1,18 +1,21 @@
-//! What plugins add after a name, in member lists and in the DM list.
+//! Decorations for member, DM and channel rows.
 //!
 //! A member row builds its name as a leyline element, which goes into a new line with the decorations behind it.
 //! A DM row builds its name as a GPUI `AnyElement`, which is wrapped in a div the same way.
+//! Channel rows expose a keyed GPUI wrapper or a retained Leyline row.
 
 use std::cell::Cell;
-use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod voice;
+use std::ffi::c_void;
 use std::mem::transmute;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Decoration, Icon, Row, clicked, for_row};
+use super::{Decoration, Icon, Row, clicked};
 use crate::api::SharedString;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::components::theme_engine::hsl_to_rgba_u32;
@@ -25,9 +28,6 @@ use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{Cond, Op};
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod voice;
 
 const NAME_ARGUMENTS: usize = 6;
 #[cfg(target_arch = "x86_64")]
@@ -53,23 +53,6 @@ struct Targets {
 
 // The rows of a role's popout take other props and are no member list, so their name builder is left out.
 fn locate_member(image: &Image) -> Result<Targets, String> {
-    image.cached_locate(
-        "member_list_rows::member",
-        |t: &Targets, w| {
-            w.code(t.name);
-            w.code(t.tooltip);
-        },
-        |r| {
-            Some(Targets {
-                name: r.code()?,
-                tooltip: r.code()?,
-            })
-        },
-        || locate_member_uncached(image),
-    )
-}
-
-fn locate_member_uncached(image: &Image) -> Result<Targets, String> {
     let gradient = image.find(b"member-role-name-gradient");
     let builders: Vec<usize> = gradient
         .into_iter()
@@ -140,15 +123,6 @@ fn role_tag(image: &Image, name: usize) -> Option<usize> {
 }
 
 fn locate_dm(image: &Image) -> Result<usize, String> {
-    image.cached_locate(
-        "member_list_rows::dm",
-        |&at, w| w.code(at),
-        |r| r.code(),
-        || locate_dm_uncached(image),
-    )
-}
-
-fn locate_dm_uncached(image: &Image) -> Result<usize, String> {
     let mut found: Vec<usize> = image
         .find(b"dm-name-tip")
         .into_iter()
@@ -167,11 +141,29 @@ pub fn enter(row: Row) {
     BUILDING.set(Some(row));
 }
 
-fn shown(row: Row) -> Vec<Decoration> {
-    if !gpui::is_ready() {
-        return Vec::new();
+#[cfg(all(windows, target_arch = "x86_64"))]
+type Items = std::sync::Arc<[Decoration]>;
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+type Items = Vec<Decoration>;
+
+fn shown(row: Row) -> Items {
+    if !gpui::is_ready() || (matches!(row, Row::Member { .. }) && !super::MEMBERS.load(Ordering::Acquire)) {
+        return Items::default();
     }
-    catch_unwind(AssertUnwindSafe(|| for_row(row))).unwrap_or_default()
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let read = || {
+        // A Leyline member name has no verified GPUI host. It can still
+        // reuse the immutable items while keeping its existing redraw scope.
+        let view = if matches!(row, Row::Dm { .. }) {
+            Gpui::drawing_view_id()
+        } else {
+            0
+        };
+        super::for_view(row, view)
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let read = || super::for_row(row);
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_default()
 }
 
 pub(crate) unsafe fn with_tooltip(item: usize, text: &str) -> usize {
@@ -180,6 +172,10 @@ pub(crate) unsafe fn with_tooltip(item: usize, text: &str) -> usize {
     };
     let tooltip: extern "C-unwind" fn(usize, *const SharedString, usize, usize, usize) -> usize = transmute(tooltip);
     tooltip(item, &SharedString::owned(text), 0, 0, 0)
+}
+
+fn icon_color([h, s, l, a]: [f32; 4]) -> u32 {
+    hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0) as u8)
 }
 
 pub(crate) unsafe fn member_item(native: &better_activities::Targets, decoration: &Decoration, scale: f32) -> usize {
@@ -200,9 +196,7 @@ pub(crate) unsafe fn member_item(native: &better_activities::Targets, decoration
     match &decoration.icon {
         Some(Icon::Native(path)) => {
             if let Some(id) = Gpui::icon_id(path) {
-                let [h, s, l, a] = decoration.color;
-                let color = hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0) as u8);
-                item = native.push_icon(item, id, color, decoration.size * scale);
+                item = native.push_icon(item, id, icon_color(decoration.color), decoration.size * scale);
             } else if let Ok(path) = gpui::interned_asset(path) {
                 item = append_icon(item, path, decoration.size, decoration.color);
             }
@@ -210,7 +204,7 @@ pub(crate) unsafe fn member_item(native: &better_activities::Targets, decoration
         Some(Icon::Picture(url)) => {
             item = native.push_picture(item, SharedString::owned(url), decoration.size * scale, false);
         }
-        None => {}
+        None | Some(Icon::TypingDots) => {}
     }
     if let Some(text) = &decoration.text {
         item = native.push(item, &Child::text(SharedString::owned(text)));
@@ -273,7 +267,7 @@ extern "C-unwind" fn name_detour(
             style.px::<1>(style.layout.min_size, 0.0);
         });
         line = native.push_element(line, element);
-        for decoration in &decorations {
+        for decoration in decorations.iter() {
             line = native.push_element(line, member_item(native, decoration, scale));
         }
         line
@@ -281,8 +275,15 @@ extern "C-unwind" fn name_detour(
 }
 
 fn member_item_id(index: usize) -> Option<&'static str> {
-    static IDS: gpui::Places<{ super::MOST_ITEMS }> = gpui::Places::new();
+    static IDS: gpui::Places<{ super::MOST_NODE_CONTROLS }> = gpui::Places::new();
     IDS.get(index, || format!("equicord-member-{index}"))
+}
+
+fn badge_label(decoration: &Decoration) -> Option<&str> {
+    decoration.tooltip.as_deref().or_else(|| {
+        decoration.click.as_ref()?;
+        Some(decoration.text.as_deref().unwrap_or_default())
+    })
 }
 
 fn row_item(g: &Gpui, row_id: u64, index: usize, decoration: &Decoration) -> Div {
@@ -311,6 +312,12 @@ fn row_item(g: &Gpui, row_id: u64, index: usize, decoration: &Decoration) -> Div
         Some(Icon::Picture(url)) => {
             let picture = g.raster_image(url, decoration.size, 0.0);
             item = g.child(item, picture);
+        }
+        Some(Icon::TypingDots) => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                item = super::typing_dots::append(g, item, index, icon_color(decoration.color));
+            }
         }
         None => {}
     }
@@ -355,21 +362,86 @@ fn row_item(g: &Gpui, row_id: u64, index: usize, decoration: &Decoration) -> Div
     if let Some(user) = decoration.activity_user {
         item = better_activities::dm_icons(g, item, user);
     }
-    if (decoration.tooltip.is_some() || decoration.click.is_some())
+    if let Some(label) = badge_label(decoration)
         && let Some(id) = member_item_id(index)
+        && let Some(cover) = g.badge_cover(id, decoration.click.as_deref(), label, clicked)
     {
-        let tooltip = decoration.tooltip.as_deref().unwrap_or_default();
-        let click = decoration.click.as_deref().unwrap_or_default();
-        item = g.child(
-            item,
-            g.cover_button_owned(id, click, tooltip, 0, |click| {
-                if click.starts_with('{') {
-                    clicked(click);
-                }
-            }),
-        );
+        item = g.child(item, cover);
     }
     item
+}
+
+pub(super) fn channel_rows_ready() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    return gpui::surface_hooks::channel_rows_ready() && super::channel_rows::ready();
+    #[cfg(not(all(windows, target_arch = "x86_64", not(test))))]
+    cfg!(test)
+}
+
+pub(crate) fn dm_dots_ready() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64", not(test)))]
+    return DM_TRAMP.load(Ordering::Acquire) != 0 && gpui::is_ready() && super::typing_dots::leaf_ready();
+    #[cfg(not(all(windows, target_arch = "x86_64", not(test))))]
+    cfg!(test)
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn channel_row(name: &str, key: Option<u64>) -> Option<Row> {
+    // The channel wrapper and category heading carry the channel snowflake.
+    // The outer channel-list-entry identifies a virtual list entry instead.
+    let ("ch-wrap" | "cat-row", Some(channel)) = (name, key) else {
+        return None;
+    };
+    crate::plugin_api::extensions::is_snowflake(channel).then_some(Row::Channel { channel })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn channels_active() -> bool {
+    super::CHANNELS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn channel_items(g: &Gpui, channel: u64, decorations: &[Decoration]) -> Div {
+    let mut items = g.style(g.flex(g.div()), |style| {
+        style.flex_shrink(0.0);
+        style.put(style.layout.align_items, 4u8);
+        style.px::<2>(style.layout.gap, GAP);
+    });
+    for (index, decoration) in decorations.iter().enumerate() {
+        items = g.child(items, row_item(g, channel, index, decoration));
+    }
+    items
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn render_channel(g: &Gpui, channel: u64) -> Option<Div> {
+    if !channels_active() {
+        return None;
+    }
+    let items = super::for_view(Row::Channel { channel }, Gpui::drawing_view_id());
+    (!items.is_empty()).then(|| channel_items(g, channel, &items))
+}
+
+/// The caller owns this Div during the verified GPUI layout callback.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn append_channel(div: *mut Div, window: usize, app: usize, name: &str, key: Option<u64>) {
+    let Some(row) = channel_row(name, key) else { return };
+    if !channels_active() || !gpui::is_ready() || app == 0 || div.is_null() {
+        return;
+    }
+    let decorations = super::for_view(row, Gpui::rendered_view_id(window as *mut c_void));
+    if decorations.is_empty() || !Gpui::claim_channel_row(div as usize) {
+        return;
+    }
+    gpui::render_with_app(app as *mut c_void, || {
+        let g = Gpui;
+        let Row::Channel { channel } = row else { return };
+        let items = channel_items(&g, channel, &decorations);
+        // The wrapper starts with block display. Flex lets the accessory share
+        // its row without changing the host's flex direction or its children.
+        // SAFETY: append to the owned wrapper before native child layout.
+        unsafe { div.write(g.child(g.flex(div.read()), items)) };
+    });
 }
 
 extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void) {
@@ -528,19 +600,177 @@ pub fn install(image: &Image) -> String {
         Ok(at) => format!("{what} at {:#x}", at - image.base),
         Err(err) => format!("{what} off ({err})"),
     };
-    let installed = [
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let extra = format!(
+        ", {}, {}, {}, {}, {}, {}",
+        describe("voice users", voice::install(image)),
+        describe("DM order", super::dm_order::install(image)),
+        describe("channel order", super::channel_order::install(image)),
+        describe("retained channels", super::channel_rows::install(image)),
+        describe("typing dots", super::typing_dots::install(image)),
+        describe("mounted unread counts", super::unread_bar::install(image)),
+    );
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let extra = "";
+    format!(
+        "member_list_decorators: {}, {}{extra}",
         describe("member names", install_member(image)),
         describe("DM names", install_dm(image)),
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        describe("voice users", voice::install(image)),
-    ];
-    format!("member_list_decorators: {}", installed.join(", "))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Pins};
+
+    #[test]
+    fn only_the_channel_wrapper_and_category_heading_carry_the_accessory_slot() {
+        let id = 123456789012345678;
+        assert_eq!(
+            super::channel_row("ch-wrap", Some(id)),
+            Some(super::Row::Channel { channel: id })
+        );
+        assert_eq!(
+            super::channel_row("cat-row", Some(id)),
+            Some(super::Row::Channel { channel: id })
+        );
+        for name in [
+            "ch-name",
+            "ch-li",
+            "ch-outer",
+            "channel-list-entry",
+            "cat-item",
+            "cat",
+            "cat-heading",
+            "cat-name",
+            "dm-wrap",
+        ] {
+            assert_eq!(super::channel_row(name, Some(id)), None);
+        }
+        assert_eq!(super::channel_row("ch-wrap", None), None);
+        assert_eq!(super::channel_row("ch-wrap", Some(42)), None);
+        assert_eq!(super::channel_row("cat-row", Some(42)), None);
+    }
+
+    #[test]
+    fn channel_wrappers_use_the_same_keyed_div_builder_as_dm_rows() {
+        use crate::patches::locate::functions_referencing;
+
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        if image.arm64 {
+            return;
+        }
+        let writers = |key: &[u8]| {
+            image
+                .find(key)
+                .into_iter()
+                .flat_map(|at| image.lea_refs(at))
+                .map(|site| {
+                    let (_, end) = image.function_bounds(site).unwrap();
+                    image.calls_in(site, end).first().unwrap().1
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = functions_referencing(&image, b"ch-wrap");
+        assert_eq!(rows.len(), 1);
+        assert!(rows.is_subset(&functions_referencing(&image, b"ch-name")));
+        assert_eq!(rows, functions_referencing(&image, b"ch-outer"));
+        let dm = writers(b"dm-wrap");
+        assert_eq!(dm.len(), 1);
+        let channel = writers(b"ch-wrap");
+        assert!(!channel.is_empty());
+        assert!(channel.iter().all(|&write| write == dm[0]));
+    }
+
+    #[test]
+    fn category_row_and_interaction_share_one_numeric_key_in_the_gpui_layout() {
+        use std::ops::ControlFlow;
+
+        use crate::patches::locate::functions_referencing;
+        use crate::utils::flow::{self, Value};
+        use crate::utils::ops::{Op, Target};
+
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let headings = functions_referencing(&image, b"cat-heading");
+        let row = functions_referencing(&image, b"cat-row");
+        let renderers: Vec<_> = row.intersection(&headings).copied().collect();
+        let [renderer] = renderers[..] else {
+            panic!("expected a single keyed GPUI category heading");
+        };
+        let write = image
+            .find(b"ch-wrap")
+            .into_iter()
+            .flat_map(|at| image.lea_refs(at))
+            .find_map(|site| {
+                image
+                    .calls_in(site, image.function_bounds(site)?.1)
+                    .first()
+                    .map(|p| p.1)
+            })
+            .unwrap();
+        let (start, end) = image.function_bounds(renderer).unwrap();
+        let mut keys = Vec::new();
+        let mut actions = Vec::new();
+        flow::walk::<()>(&image, start, end, |ins, state| {
+            let Op::Call(Target::Direct(writer)) = ins.op else {
+                return ControlFlow::Continue(());
+            };
+            if writer == write
+                && let Value::Stack(slot) = state.argument(2)
+            {
+                let word = |offset| state.pointee(Value::Stack(slot + offset));
+                if let (Value::Address(label), Value::Constant(len @ (7 | 8))) = (word(24), word(32))
+                    && let Some(label @ (b"cat-item" | b"cat-row")) = image.read(label, len as usize)
+                {
+                    keys.push((label, writer, word(8)));
+                }
+            }
+            if state.argument(3) == state.argument(4) {
+                actions.push(state.argument(3));
+            }
+            ControlFlow::Continue(())
+        });
+        let [(b"cat-item", item_writer, item), (b"cat-row", row_writer, key)] = keys[..] else {
+            panic!("expected one numeric category item and heading, got {keys:?}");
+        };
+        assert_eq!(item_writer, row_writer);
+        assert!(matches!(key, Value::Loaded { size: 8, .. }));
+        assert_eq!(key, item);
+        assert!(actions.contains(&key));
+    }
+
+    #[test]
+    fn list_badges_use_text_for_actions_without_adding_passive_controls() {
+        use super::{Decoration, Row, badge_label};
+
+        for row in [Row::Dm { channel: 1 }, Row::Channel { channel: 2 }] {
+            let mut item = Decoration::parse(&serde_json::json!({ "text": "Neu" }), row).unwrap();
+            assert_eq!(badge_label(&item), None);
+            item.click = Some("{}".to_owned());
+            assert_eq!(badge_label(&item), Some("Neu"));
+            item.tooltip = Some("Neue Nachrichten".to_owned());
+            assert_eq!(badge_label(&item), Some("Neue Nachrichten"));
+            item.click = None;
+            assert_eq!(badge_label(&item), Some("Neue Nachrichten"));
+        }
+    }
+
+    #[test]
+    fn dm_buttons_have_distinct_places_across_decorators() {
+        let after_first = super::super::MOST_ITEMS;
+        let last = super::super::MOST_NODE_CONTROLS - 1;
+        let first = super::member_item_id(0).unwrap();
+        let next = super::member_item_id(after_first).unwrap();
+        assert_ne!(first, next);
+        assert_eq!(super::member_item_id(after_first), Some(next));
+        assert!(super::member_item_id(last).is_some());
+        assert!(super::member_item_id(last + 1).is_none());
+    }
 
     #[test]
     fn locates_the_name_builders() {

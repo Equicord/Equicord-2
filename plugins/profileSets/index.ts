@@ -87,6 +87,8 @@ let serverPresets: ProfilePreset[] = [];
 let running = false;
 let removeProfileSection: (() => void) | undefined;
 let removeStyle: (() => void) | undefined;
+let removeStages: (() => void)[] = [];
+const selectedIndex: Record<PresetSection, number> = { main: 0, server: 0 };
 
 const settings = definePluginSettings({
     avatarSize: {
@@ -174,6 +176,7 @@ async function reload() {
     mainPresets = [];
     serverPresets = [];
     activeSection = "main";
+    selectedIndex.main = selectedIndex.server = 0;
     const id = getUserId();
     syncProfileSection();
     if (!id) return;
@@ -221,6 +224,7 @@ function openPresets() {
     const current = () => panel === modal && id === owner && id === getUserId();
     function select(i: number) {
         index = Math.max(0, Math.min(i, getPresets().length - 1));
+        selectedIndex[activeSection] = index;
         name = getPresets()[index]?.name ?? "";
         confirming = false;
     }
@@ -386,6 +390,39 @@ function openPresets() {
     panel = modal;
 }
 
+const STAGED_FIELDS = [
+    { field: "displayName", preset: "globalName", label: "Use selected preset name" },
+    { field: "pronouns", preset: "pronouns", label: "Use selected preset pronouns" },
+    { field: "bio", preset: "bio", label: "Use selected preset bio" },
+] as const;
+
+/**
+ * The native editor stages one unsaved text field per click, so Phoenix still
+ * owns saving. The preset is the one chosen in the Profile Sets panel, from the
+ * server list when a server profile is being edited.
+ */
+function addProfileEditorStages(): void {
+    const draft = equicord.ui?.profileDraft;
+    if (!draft) return;
+    for (const { field, preset, label } of STAGED_FIELDS) {
+        try {
+            removeStages.push(draft.addStage("profile-sets-" + field, {
+                label,
+                field,
+                onClick(event) {
+                    if (!owner || event.userId !== getUserId()) return undefined;
+                    const section: PresetSection = event.guildId ? "server" : "main";
+                    const value = getPresets(section)[selectedIndex[section]]?.[preset];
+                    return typeof value === "string" ? value : undefined;
+                },
+            }));
+        } catch {
+            // The native profile editor is not available on this platform.
+            return;
+        }
+    }
+}
+
 function syncProfileSection(): void {
     if (!running) return;
     const total = mainPresets.length + serverPresets.length;
@@ -417,6 +454,7 @@ definePlugin({
     async start() {
         running = true;
         removeStyle = registerStyle(STYLE_ID, STYLE_CSS);
+        addProfileEditorStages();
         await reload();
     },
 
@@ -430,6 +468,8 @@ definePlugin({
         serverPresets = [];
         removeStyle?.();
         removeStyle = undefined;
+        for (const remove of removeStages) remove();
+        removeStages = [];
         removeProfileSection?.();
         removeProfileSection = undefined;
     },

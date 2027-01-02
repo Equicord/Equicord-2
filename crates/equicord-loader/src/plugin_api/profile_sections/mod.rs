@@ -19,12 +19,16 @@ use crate::utils::flow::{self, Value};
 use crate::utils::image::{Chosen, Image, Survivors, choose};
 use crate::utils::ops::{Mem, Op, Reg};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod draft;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod leyline;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) mod picture;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod theme;
 mod themes;
 
 static POPOUT_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -1086,6 +1090,7 @@ extern "C-unwind" fn append_role_control(mut list: usize, add_role: usize) -> us
             "userId": user_id, "guildId": guild,
         });
         let button = Decoration {
+            leading_icon: None,
             inline: Vec::new(),
             below_name: false,
             activity_user: None,

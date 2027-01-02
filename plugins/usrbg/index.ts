@@ -57,6 +57,7 @@ definePlugin({
         setUsrbgBanners?.(null);
     },
     renderProfileSection: {
+        includeModal: true,
         priority: 100,
         async render({ userId }) {
             const token = generation;

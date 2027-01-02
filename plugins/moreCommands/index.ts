@@ -3,7 +3,7 @@ import { attachImage, saveBytes } from "@api/Files";
 import { canvas, decode, encodeGif, encodePng } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { FrecencyStore, UserStore } from "@api/Stores";
 import { commandImageFrames } from "@utils/commandImage";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { getDebugInfo, setUwuLabels } from "@utils/native";
@@ -256,19 +256,6 @@ function calculateAffinityScore(affinity: Record<string, any>): number {
     score += Number(affinity.server_message_probability ?? affinity.serverMessageProbability ?? 0) * weights.serverMsg * 100;
     score += Number(affinity.communication_probability ?? affinity.communicationProbability ?? 0) * weights.communication * 100;
     return Math.round(Math.min(100, Math.max(0, score)) * 100) / 100;
-}
-
-function extractUrlsFromProto(base64: string): string[] {
-    try {
-        const raw = atob(base64);
-        const matches = raw.match(/https:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+/g) ?? [];
-        const gifs = matches.filter(u =>
-            /\.gif(?:$|\?)|tenor\.com|giphy\.com|klipy\.com|media\.discordapp\.net/i.test(u)
-        );
-        return [...new Set(gifs)];
-    } catch {
-        return [];
-    }
 }
 
 const kaomojiCommands: Equicord.SlashCommand[] = Object.entries(kaomoji).map(([name, face]) => ({
@@ -634,8 +621,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                 sendBotMessage(ctx.channel.id, { content: "This command is restricted in this server." });
                 return;
             }
-            const res = await RestAPI.get<{ settings?: string; }>({ url: "/users/@me/settings-proto/2" });
-            const gifs = typeof res.body?.settings === "string" ? extractUrlsFromProto(res.body.settings) : [];
+            const gifs = Object.keys((await FrecencyStore.load()).favoriteGifs?.gifs ?? {});
             if (!gifs.length) return;
             return { content: gifs[Math.floor(Math.random() * gifs.length)] };
         },

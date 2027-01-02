@@ -16,6 +16,27 @@ pub mod presets;
 
 static SCREENSHARE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static NATIVE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Shared controls must always honor the account's native permissions.
+// Keep nested queries on this UI thread under the same constraint.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+pub(super) fn require_native_quality() -> impl Drop {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NATIVE_ONLY.set(self.0);
+        }
+    }
+    Guard(NATIVE_ONLY.replace(true))
+}
+
+fn native_required() -> bool {
+    NATIVE_ONLY.get() || !settings_model::get_or("plugins.LimitlessScreenshare.enabled", false)
+}
+
 pub fn locate_limitless_screenshare(image: &Image) -> Result<usize, String> {
     image.cached_locate(
         "limitless_screenshare",
@@ -66,7 +87,7 @@ extern "C-unwind" fn screenshare_quality_detour(
     a4: usize,
     a5: usize,
 ) -> u8 {
-    if settings_model::get_or("plugins.LimitlessScreenshare.enabled", false) {
+    if !native_required() {
         return 1;
     }
     let orig = SCREENSHARE_TRAMP.load(Ordering::Acquire);
@@ -99,6 +120,25 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_stream_quality_always_uses_native_eligibility_in_nested_queries() {
+        let _home = settings_model::tests::Home::new("native-stream-quality");
+        settings_model::set("plugins.LimitlessScreenshare.enabled", true);
+        assert!(!NATIVE_ONLY.get());
+        {
+            let _read = require_native_quality();
+            assert!(native_required());
+            {
+                let _click = require_native_quality();
+                assert!(native_required());
+            }
+            assert!(native_required());
+        }
+        assert!(!NATIVE_ONLY.get());
+        settings_model::set("plugins.LimitlessScreenshare.enabled", false);
+        assert!(native_required());
+    }
 
     #[test]
     fn locates_the_sites() {

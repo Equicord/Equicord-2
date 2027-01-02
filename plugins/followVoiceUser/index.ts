@@ -1,4 +1,4 @@
-import { sendGatewayPayload } from "@api/Gateway";
+import { joinVoiceChannel, leaveVoiceChannel } from "@api/Voice";
 import { definePluginSettings } from "@api/Settings";
 import { RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
@@ -81,15 +81,10 @@ definePlugin({
                 followed.lastChannelId = vs.channel_id;
                 return;
             }
-            try {
-                sendGatewayPayload(4, {
-                    guild_id: (vs.channel_id ? vs.guild_id : myState?.guild_id) ?? null,
-                    channel_id: vs.channel_id,
-                    self_mute: Boolean(myState?.self_mute),
-                    self_deaf: Boolean(myState?.self_deaf),
-                });
-                followed.lastChannelId = vs.channel_id;
-            } catch {}
+            const queued = vs.channel_id
+                ? joinVoiceChannel(String(vs.channel_id), { guildId: vs.guild_id == null ? null : String(vs.guild_id) })
+                : leaveVoiceChannel();
+            if (queued) followed.lastChannelId = vs.channel_id;
         },
         RELATIONSHIP_UPDATE(data: { id?: string; type?: number }) {
             if (followed && data.id === followed.userId && data.type !== 1) followed = null;

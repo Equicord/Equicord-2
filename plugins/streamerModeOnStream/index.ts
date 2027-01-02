@@ -1,13 +1,16 @@
 import { UserStore } from "@api/Stores";
+import { addStreamChangeListener, parseStreamKey } from "@api/Voice";
 import { Devs } from "@utils/constants";
 import { setStreamerMode } from "@utils/native";
 import definePlugin from "@utils/types";
 
-function toggleStreamerMode({ stream_key }: { stream_key?: string; }, value: boolean) {
-    const me = UserStore.getCurrentUser()?.id;
-    if (!me || typeof stream_key !== "string" || !stream_key.endsWith(String(me))) return;
+let removeListener: (() => void) | undefined;
 
-    setStreamerMode?.(value);
+function toggleStreamerMode(change: Equicord.StreamChange) {
+    const me = UserStore.getCurrentUser()?.id;
+    if (!me || change.type === "update" || parseStreamKey(change.streamKey)?.ownerId !== me) return;
+
+    setStreamerMode?.(change.type === "create");
 }
 
 definePlugin({
@@ -16,8 +19,11 @@ definePlugin({
     authors: [Devs.IcedMarina],
     isVencord: true,
     tags: ["Privacy", "Utility"],
-    gateway: {
-        STREAM_CREATE: d => toggleStreamerMode(d, true),
-        STREAM_DELETE: d => toggleStreamerMode(d, false),
+    start() {
+        removeListener = addStreamChangeListener(toggleStreamerMode);
+    },
+    stop() {
+        removeListener?.();
+        removeListener = undefined;
     },
 });

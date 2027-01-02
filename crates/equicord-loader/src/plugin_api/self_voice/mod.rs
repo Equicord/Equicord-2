@@ -252,8 +252,7 @@ fn read(voice: &Voice, app: *mut c_void) -> u8 {
         let state = *(client as *const *const u8);
         let mute = if *state.add(voice.mute) != 0 { MUTE } else { 0 };
         let deaf = if *state.add(voice.deaf) != 0 { DEAF } else { 0 };
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        crate::patches::vc_panel_settings::sync_levels(client, app);
+
         KNOWN | mute | deaf
     }
 }

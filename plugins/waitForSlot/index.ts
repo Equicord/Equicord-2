@@ -1,6 +1,6 @@
 import { playAudio } from "@api/AudioPlayer";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
-import { sendGatewayPayload } from "@api/Gateway";
+import { joinVoiceChannel } from "@api/Voice";
 import { dismissNotice, showNotice } from "@api/Notices";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, PermissionStore, UserStore, VoiceStateStore } from "@api/Stores";
@@ -22,14 +22,7 @@ function disposeNotifPlayer(): void {
 }
 
 function joinVoice(channel: Record<string, any>) {
-    const me = UserStore.getCurrentUser();
-    const current = me?.id ? VoiceStateStore.getVoiceStateForUser(me.id) : undefined;
-    sendGatewayPayload(4, {
-        guild_id: channel.guild_id,
-        channel_id: channel.id,
-        self_mute: Boolean(current?.self_mute),
-        self_deaf: Boolean(current?.self_deaf),
-    });
+    joinVoiceChannel(String(channel.id), { guildId: channel.guild_id ?? null });
 }
 
 function dismissPrompt() {

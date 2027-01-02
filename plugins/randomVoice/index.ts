@@ -1,4 +1,4 @@
-import { sendGatewayPayload } from "@api/Gateway";
+import { joinVoiceChannel } from "@api/Voice";
 import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
@@ -323,13 +323,12 @@ function joinRandomVoice() {
     }
 
     const picked = pool[Math.floor(Math.random() * pool.length)];
-    sendGatewayPayload(4, {
-        guild_id: picked.guild_id ?? null,
-        channel_id: picked.id,
-        self_mute: MediaEngineStore.isSelfMute(),
-        self_deaf: MediaEngineStore.isSelfDeaf(),
-        self_video: Boolean(settings.store.autoCamera),
-    });
+    if (!joinVoiceChannel(String(picked.id), {
+        guildId: picked.guild_id ?? null,
+        selfMute: MediaEngineStore.isSelfMute(),
+        selfDeaf: MediaEngineStore.isSelfDeaf(),
+        selfVideo: Boolean(settings.store.autoCamera),
+    })) return;
     if (settings.store.autoNavigate) openChannel?.(String(picked.id), picked.guild_id ? String(picked.guild_id) : null);
 
     const postJoinActions: (() => void)[] = [];

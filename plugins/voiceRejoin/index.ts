@@ -1,5 +1,5 @@
 import * as DataStore from "@api/DataStore";
-import { sendGatewayPayload } from "@api/Gateway";
+import { joinVoiceChannel } from "@api/Voice";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
@@ -239,11 +239,10 @@ definePlugin({
                     return;
                 }
                 saveSession(saved);
-                sendGatewayPayload(4, {
-                    guild_id: saved.guildId,
-                    channel_id: saved.channelId,
-                    self_mute: Boolean(saved.selfMute),
-                    self_deaf: Boolean(saved.selfDeaf),
+                joinVoiceChannel(saved.channelId, {
+                    guildId: saved.guildId,
+                    selfMute: Boolean(saved.selfMute),
+                    selfDeaf: Boolean(saved.selfDeaf),
                 });
             };
             rejoinTimer = setTimeout(rejoin, delayMs);

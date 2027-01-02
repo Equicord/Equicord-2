@@ -208,7 +208,20 @@ fn locate_uncached(image: &Image) -> Result<Found, String> {
     Ok(Found { key, get, set, changed })
 }
 
-fn account(app: *mut c_void) -> Option<(u64, u64)> {
+/// The account key helper, once located. Its two words identify the signed in account to Phoenix's voice actions.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn account_key_helper() -> Option<usize> {
+    Some(KEY.load(Ordering::Acquire)).filter(|&key| key != 0)
+}
+
+#[cfg(test)]
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn locate_account_key(image: &Image) -> Result<usize, String> {
+    locate(image).map(|found| found.key)
+}
+
+pub(crate) fn account(app: *mut c_void) -> Option<(u64, u64)> {
+    account_key_helper()?;
     let mut out = [0u64; 8];
     // SAFETY: the account key helper writes an Option of the signed in account's two key words through the pointer.
     #[cfg(not(target_arch = "aarch64"))]

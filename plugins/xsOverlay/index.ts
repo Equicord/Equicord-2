@@ -354,7 +354,8 @@ definePlugin({
         READY(data) {
             ringing.clear();
             guildSettings.clear();
-            const entries = data.user_guild_settings?.entries ?? data.user_guild_settings;
+            const settings = data.user_guild_settings;
+            const entries = Array.isArray(settings) ? settings : settings?.entries;
             if (Array.isArray(entries)) entries.forEach(recordSettings);
         },
         USER_GUILD_SETTINGS_UPDATE: recordSettings,

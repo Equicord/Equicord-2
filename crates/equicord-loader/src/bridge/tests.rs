@@ -32146,6 +32146,11 @@ fn xs_overlay_reads_current_mutes_on_start_and_lets_timed_mutes_end() {
         rig.pump();
     };
     message(&mut rig, "c1", "muted server");
+    let entries = json!([{"guild_id":"g1","muted":true}]);
+    for settings in [entries.clone(), json!({"entries":entries})] {
+        rig.after("READY", &json!({"user_guild_settings":settings}).to_string());
+        message(&mut rig, "c1", "muted after reconnect");
+    }
     rig.after(
         "USER_GUILD_SETTINGS_UPDATE",
         r#"{"guild_id":"g1","muted":false,"channel_overrides":{

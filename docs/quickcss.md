@@ -24,9 +24,22 @@ Phoenix has no DOM or web class names. QuickCSS and themes use the ids Phoenix g
 
 Ids combine with `>`, descendant selectors, `:hover`, `:focus-within`, `:is`, `:not` and `:where`. An id that repeats, like `#guild` or `#dm-item`, matches every one of them.
 
-Use `[data-native-key="123"]` to select a container by its numeric Phoenix key. For example, `#dm-row-frame[data-native-key="123"]` selects the row for DM channel 123. Keys depend on the element and can change between builds.
+Use `[data-native-key="123"]` to select a container by its numeric Phoenix key. For example, `#dm-row-frame[data-native-key="123"]:hover` selects the row for DM channel 123 while the pointer is over it. Native keys work with `:hover` and `:focus-within` without a plugin supplying attributes. Keys depend on the element and can change between builds.
+
+On Windows Stable 2.0.102170 the native message row is `#msg`. For a specific message use `#msg[data-native-key="123456789012345678"]` with the message ID as a decimal string. The `#chat-messages-*` prefix also matches containers around the entire conversation.
+
+Message rows and their content expose `data-message-id`. Once Phoenix associates the row with its channel, use `data-channel-id` and, for guild channels, `data-guild-id`. These channel and guild selectors also work on `#ch-wrap`, `#cat-row` and `#dm-row-frame` using the row's own key.
+
+Use `data-author-id`, `data-author-username` and `data-is-self` on rows or content with cached message data. The selectors use the message's author and current account, including in SidebarChat. Missing values do not match. Styling never requests message history. An explicit attribute supplied by a plugin takes precedence.
+
+```css
+#msg[data-is-self="true"] { opacity: 0.9; }
+#message-content-*[data-author-username="alice" i] { color: #5477e8; }
+```
 
 `div` matches any GPUI container. Use `div[id]` for containers with a QuickCSS id and `div:not([id])` for the rest. A `*` in an id matches any number of characters, as in `#chat-row-*`.
+
+Use `[id="dm-row-frame"]` to match an exact id, including punctuation that would need escaping in a `#` selector. Use `[id^="chat-row-"]` for a prefix, `[id$="-frame"]` for a suffix and `[id*="avatar"]` for a substring. Add `i` after the value for an ASCII case-insensitive match, as in `[id="DM-ROW-FRAME" i]`.
 
 `#dm-list > div:nth-child(odd)` selects containers in odd positions. Positions start at 1 and count all direct children, including text and icons. Use `:first-child`, `:last-child`, `:nth-child(2)` or `:nth-last-child(2)`. Both nth selectors accept a positive integer, `odd` or `even`.
 

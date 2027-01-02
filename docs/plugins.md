@@ -62,6 +62,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | You want to | Use | A plugin that does it |
 | --- | --- | --- |
 | React to a gateway event after Discord handled it | `gateway` in the manifest, or `addGatewayListener` from `@api/Gateway` | `plugins/messageNotifier` |
+| Open or dismiss the native side chat on Windows x64 | `setSidebarChat?.(channelId)` or `setSidebarChat?.(null)` from `@utils/native`. A true result means the request was queued. Listen for `equicord:sidebar-chat-closed` with `{ channelId }` when Phoenix dismisses it. | `plugins/sidebarChat` |
 | Know when Phoenix notifies about a message, and open its channel | the `equicord:notification` event, `openChannel` from `@utils/native` | `plugins/autoJumpToMessage` |
 | Change or drop a gateway event before Discord sees it | `gatewayBefore`, or `addGatewayInterceptor` | `plugins/silentTyping` |
 | Watch, change or send outgoing gateway frames | `gatewaySend` and `gatewaySendBefore`, or `addGatewaySendListener`, `addGatewaySendInterceptor` and `sendGatewayPayload` | `plugins/gameActivityToggle` |
@@ -140,6 +141,43 @@ Three things to keep in mind:
 - A handler that runs before Phoenix goes on has to answer at once. A promise is ignored, and after 100 ms the data goes through unchanged.
 - Each task of a plugin has a time limit. A plugin that keeps running into it is stopped.
 
+## Native chat and composer
+
+On Windows x64, `setSidebarChat(channelId)` asks Phoenix to mount its own
+side pane. Pass `null` to dismiss the pane opened by the plugin. A successful
+return means the UI task was queued. Later requests supersede queued work.
+A native dismissal emits `equicord:sidebar-chat-closed` with the channel ID.
+A missing workspace or window emits `equicord:sidebar-chat-unavailable`
+with the same payload. Preserve a saved selection until a subsequent mount.
+`ChannelStore.isThreadMember(id)` reports current-account membership, or
+`undefined` when unknown. Opening private threads also requires permission
+to see the parent. Moderators with Manage Threads can view without joining.
+`equicord:channel-mounted` identifies the main chat. Leaving chat for Home
+emits `equicord:channel-unmounted` with the previous main channel ID.
+Opening a context menu or hovering a message does not select another chat.
+Both visible timelines use one bounded queue for historical accessory data.
+Guild metadata and channel lists arrive independently. Each successful fill
+emits `equicord:guild-hydrated` with `{ guildId }`. Recheck cached permissions
+on that event. A pending sidebar can also resume on channel selection or
+history hydration when the selected main channel still matches.
+
+SidebarChat stores its target locally by account. The older setting has no
+account identity, so open a chat once to save it for the current account.
+Disabling persistence clears all saved targets. The pane shares the workspace
+with Phoenix's thread and call views. It cannot open standalone chat windows.
+
+| Call | Result |
+| --- | --- |
+| `equicord.composer.getSelection(channelId)` | Last drawn UTF-16 range `{ start, end }` on x64 when the editor layout is available. The end is exclusive. Equal bounds mark the caret. |
+| `equicord.composer.getReply(channelId)` | Last drawn `{ messageId, mention }` for the requested visible chat on Windows x64. This observes Phoenix's reply bar. |
+| `equicord.composer.beginEdit(channelId, messageId)` | On Windows x64, queues the native editor for an eligible cached text message by the current user in the active chat. Returns false if unavailable. The user submits the edit. |
+
+The getters return `null` without a corresponding snapshot. Chat button
+events carry the channel of the composer that drew the button. Text edits
+and `@api/Files` image staging require the original account, channel, pane
+and editor to remain active when the UI task runs. `attachImage` accepts
+PNG or GIF data up to 25 MiB on Windows x64. It does not send the file.
+
 ## Client state
 
 There are no Flux stores to read, so the loader keeps its own copy of the client state from the gateway events Phoenix gets, from READY on, with the guilds Phoenix had cached filled in from its cache database. The stores in `@api/Stores` read it synchronously and answer in Discord's raw payload shape (`global_name`, `guild_id`, `permission_overwrites`), or `undefined` when it does not know. They only have the methods this copy can answer, not all of Equicord's.
@@ -186,7 +224,7 @@ An `avatar` with an HTTPS `src` accepts an optional HTTPS `decorationSrc`. The d
 
 `{ type: "plugin_card", name, isNew: true }` shows a plugin card with a NEW badge. Omit `isNew` to hide the badge. The settings button sends `settings:<name>` to `onAction`. Use `{ type: "plugin_settings", name }` to show that plugin's settings in the modal.
 
-Besides the setting parts, a body can hold `{ type: "code", text }` for monospace lines on a code background, `{ type: "markdown", text }` for text whose `<t:seconds:style>` tags show as Discord shows them, and `{ type: "image", src }` with `size` for a square, `width` and `height` to fit the image in that box, or `height` alone to fill the width and crop.
+Besides the setting parts, a body can hold `{ type: "code", text }` for monospace lines on a code background and `{ type: "markdown", text }` for chat Markdown with formatted Discord timestamps, clickable HTTP(S) links and spoilers that reveal on click. Set `blocks: false` on a markdown node to format timestamp tags only, or set `revealSpoilers: true` to show every spoiler in that node. A body can also hold `{ type: "image", src }` with `size` for a square, `width` and `height` to fit the image in that box, or `height` alone to fill the width and crop.
 
 Set `language: "json"` on a code node to color keys, strings, numbers, booleans and null. Each block displays up to 1,000 lines or 256 KiB, whichever comes first. After 4,096 spans the rest displays as plain text. These limits only affect display. ViewRaw copies the full original strings.
 
@@ -248,6 +286,19 @@ Set `colorDmName: true` on a decoration with a `color` to apply it to the DM nam
 
 `render` runs on the JS thread when a row shows, at most once a second for each row, and its answer shows right after. Answer at once, a promise is ignored. Call `refreshMemberListDecorators(userId)` when something other than the row itself changed what it would return.
 
+Each member or DM decorator can return eight items. A single row shares
+the existing 64-control budget across registrations. Replacing or removing
+a registration invalidates its previous buttons. Account changes clear row
+answers and pending clicks.
+
+## Server badges
+
+Use `addServerListElement` with a guild ID target and `position: "guild"`.
+The two highest priority valid icons occupy the upper corners of the server
+tile. Registration order breaks ties. A visible `hideGuild` entry hides the
+whole tile. An enabled badge with an `onClick` handler receives the rendered
+guild ID. Removing or hiding a badge invalidates its action.
+
 ## Context menus
 
 `addContextMenuItem(navId, row)` from `@api/ContextMenu` returns a function that removes the row, and `updateContextMenuItem(navId, id, patch)`, `removeContextMenuItem(navId, id)` and `listContextMenuItems(navId)` work on it later. `navId` names the menu: `message`, `user-context`, `channel-context` (threads too), `channel-category-context`, `gdm-context`, `guild-context`, `image-context` and the others `classify_menu` returns in `plugin_api/context_menu.rs`.
@@ -270,11 +321,23 @@ The API is Vencord's: `commands: [{ name, description, options, inputType, predi
 
 A command with a `usage` string reads its own text instead: `execute(ctx)` gets `rawArgs` and `args`, and returns `{ content }`, `{ reply }` or `{ cancel }`. It shows in the picker with one `args` option.
 
+## Images
+
+`@api/Images` decodes GIF, animated WebP and APNG to RGBA frames with
+millisecond delays. Static images return one frame. Jobs reject oversized
+animations instead of truncating them. The limits are 8 MiB of encoded data,
+4096 pixels per axis, 120 frames and 16,777,216 pixels in total.
+
 ## Audio
 
-`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin. Audio processors can check `explicitSpeed` to distinguish a requested speed of 1 from the default.
+Pass `{ waveform: true, preload: true }` to `createAudioPlayer` to compute a
+waveform without starting playback. Read `await player.waveform` for base64
+amplitude bytes. The audio worker computes root mean square levels across
+the decoded clip, up to 256 bins. Unloaded players, disabled analysis,
+unavailable PCM and clips over ten minutes return `null`. Call `player.delete()`
+when finished. A late load from a deleted player cannot replace a new one.
 
-Pass `{ analyze: true }` to `createAudioPlayer` to read signed 16-bit PCM at the playback position with `await player.samples`. Set `sampleCount` from 128 to 2048. The default is 128. The last frame can be shorter. The result is `null` if analysis is unavailable or fewer than 128 samples remain.
+`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
 
 `mixPcm(clips, duration, rate = 1)` returns a source for `playAudio` or `createAudioPlayer`. Each clip has `{ audio, offset, pitch }`. Offset and duration are in seconds. Pitch changes the speed and pitch of one clip, rate changes both for the whole mix. Later clips overwrite earlier samples where they overlap. The player uses the first channel of each integer PCM WAV. A mix can contain up to 512 clips from 32 sources of up to 1 MiB each and last up to 60 seconds before rate adjustment.
 

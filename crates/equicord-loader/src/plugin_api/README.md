@@ -2,11 +2,9 @@
 
 `@api/Images` exposes `equicord.images`. All calls return promises.
 
-- `decode(bytes)` reads a Uint8Array and returns RGBA frames with width, height, data and delay in milliseconds. GIF keeps its animation. PNG, JPEG and WebP return one frame.
-- `text(width, text, options)` returns a frame with centered, word-wrapped text. Height includes 1.2 times the font size per line and padding on both sides. Long words wrap at glyph boundaries. Text takes 1 to 2048 UTF-8 bytes. Options are `font` (system sans-serif, serif or monospace), `fontData` (a font file up to 4 MiB), `italic` (synthetic slant), `size` (1 to 128 px, default 16), `padding` (0 to 128 px, default 0), `color` and `background` (0xRRGGBBAA, black on transparent by default). The default font is sans-serif. Linux needs DejaVu.
-- `canvas(width, height, layers)` returns a transparent frame with each `{ image, x, y, width, height }` layer scaled with nearest-neighbor sampling, clipped and drawn over earlier layers. Optional `flipX` and `flipY` mirror the source before `rotate` turns it clockwise by 0, 90, 180 or 270 degrees. Scaling to the destination rectangle comes last.
-- `thumbnail(bytes, maxSide)` returns a static lossless WebP as a Uint8Array. It fits the first frame within 1 to 512 pixels per side without enlarging it.
-- `exportIcon(path, color, format)` returns the bundled icon at 32 px in SVG, PNG, JPEG, WebP, GIF or AVIF. AVIF needs FFmpeg. Without its libaom encoder, AVIF uses the same opaque background as JPEG. Use a path from `iconNames()`, a 0xRRGGBBAA color and a lowercase format name.
+- `decode(bytes)` reads a Uint8Array and returns RGBA frames with width, height, data and delay in milliseconds. GIF, APNG and animated WebP keep frame delays. Static PNG, JPEG and WebP return one frame.
+- `text(width, text, options)` returns a frame with centered, word-wrapped text. Height includes 1.2 times the font size per line and padding on both sides. Long words clip. Text takes 1 to 2048 UTF-8 bytes. Options are `font` (system sans-serif, serif or monospace), `size` (1 to 128 px, default 16), `padding` (0 to 128 px, default 0), `color` and `background` (0xRRGGBBAA, black on transparent by default). The default font is sans-serif. Linux needs DejaVu.
+- `canvas(width, height, layers)` returns a transparent frame with each `{ image, x, y, width, height }` layer scaled with nearest-neighbor sampling, clipped and drawn over earlier layers. Optional `flipX` and `flipY` mirror the source before `rotate` turns it clockwise by any finite angle in degrees. Scaling to the destination rectangle comes last.
 - `encodePng(frame)` and `encodeGif(frames)` return a Uint8Array. GIF frames need matching dimensions. Delay rounds to 10 ms and playback loops.
 
 Set `colorValue` on a modal button to pass its resolved RRGGBBAA hex color to `onAction`. It accepts the same theme tokens, names and hex values as an icon.
@@ -18,7 +16,7 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
 ### Not Parity
 
 - Images
-  - no font downloads, complex text shaping, arbitrary rotation, paths or video decoding
+  - no font downloads, complex text shaping or video decoding
 
 - Overlay
   - Windows, Linux and macOS (x64 and arm64). Windows and Linux arm64 overlays were checked offline only. Intel Mac rendering and redraw locators passed offline on 2.0.101441 and 2.0.101917. The raster builder lookup failed on 2.0.101081 and the button builder lookup failed on 2.0.101558. `viewport()` returns the last main window width, height and cursor x and y in logical pixels, or null before layout or while unfocused. `draw(items)` replaces the plugin's frame with up to 512 squares, circles, text labels or HTTPS sprite cells. An empty array clears it.
@@ -32,18 +30,30 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
   - clicks are left clicks only. The target identifies the row
 
 - Modals
-  - code nodes support JSON colors only. Text cannot be selected. The markdown node only formats `<t:seconds:style>` tags, in en-US, and leaves the rest as plain text
+  - code nodes support JSON colors only. Markdown nodes render formatted timestamps and block Markdown by default. Set `blocks: false` for timestamp formatting alone.
+  - Markdown links and spoiler reveals currently use pointer input. Links accept HTTP(S), and each spoiler can reveal independently.
 
 - Composer
-  - commands can read the reply target at send time. VoiceMessages can read and clear a matching reply in the active pane
-  - uploads staged in the chat input are not read
-  - insertText and setDraft edit the chat input of the current channel, or the last one drawn, through Phoenix's own replace path, so undo, mentions and the typing indicator behave as when you type. Not on arm64
+  - commands can read the reply target at send time. On Windows x64, plugins read, begin, clear and jump to it with getReply, beginReply, clearReply and jumpToReply
+  - On Windows x64, getAttachments, addAttachment and removeAttachment read and change the staged tray. Verify file staging in each editor
+  - On x64, insertText and setDraft use the current editor through the native replace path. The account, channel and editor must still match at dispatch. getSelection reads the last drawn UTF-16 range.
+  - On Windows x64, getReply observes the reply bar and beginEdit requests the existing native text editor for an eligible owned message. Check both panes, close, account changes, retry and reconnect in Phoenix. See the [plugin guide](../../../../docs/plugins.md).
 
 - UserProfileStore
   - getUserProfile and getGuildMemberProfile return only profiles Phoenix saved in its cache database, a profile it fetched but has not saved yet reads as null
   - profiles carry userId, accentColor, badges, banner, bio, pronouns, profileEffectId and themeColors, and user profiles also premiumType, premiumSince, premiumGuildSince and legacyUsername
 - Local activity
   - setLocalActivity rides on the presence Phoenix last sent. Before Phoenix sends one, it starts from the activities of your first gateway session, which can include another device's
+
+- Profile editing
+  - On Windows x64, profileDraft.addStage stages one text field per click and Phoenix keeps its own save. profileSets uses it for name, pronouns and bio. Applying a staged value has no live check
+
+- Folders
+  - Native folder menus open the `folder-context` target with the signed `folderId`. customFolderIcons and folderNotificationSettings use it. `userSettings.folders` creates, renames, recolors, reorders and ungroups folders and moves their servers.
+  - Proto settings writes apply locally and use Phoenix's scoped REST transport. Wait for a write before starting another in the same settings group. A failed write restores the previous group if it is still current.
+
+- Keyboard
+  - Cancelling a key needs the input drop hook, which only exists on Windows x64. macOS, Windows arm64 and Linux observe key events and cannot consume them
 
 ### Needs Tested
 
@@ -57,7 +67,7 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
   - GifMaker on a message attachment, including font selection, wrapping, resizing and saving an animated GIF
 
 - Keyboard
-  - Windows and Linux x64 window dispatch and text focus located offline on 2.0.101605, 2.0.101700 and 2.0.102044. Check keydown cancellation, keyup and modifiers on Linux x64, and switching focus between a text field and a tab in Phoenix. RandomVoice and ChannelTabs skip unmodified binds when the last frame had text focus or focus is unknown.
+  - Windows and Linux x64 window dispatch and text focus located offline on 2.0.101605, 2.0.101700 and 2.0.102044. Linux x64 now also locates the PlatformInput destructor (System V RDI, `patches/input_drop.rs`) so a cancelled key releases its strings; if the locator fails it logs and leaks them instead of disabling the hook (verify `keyboard: ... consumed keys leak` is absent in the log). Check keydown cancellation, keyup and modifiers on Linux x64, and switching focus between a text field and a tab in Phoenix. RandomVoice and ChannelTabs skip unmodified binds when the last frame had text focus or focus is unknown.
 
 - ContextMenu
   - Check LastActive label colors on hover and at rest.
@@ -99,6 +109,20 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
 
 - MediaEngineStore and VoiceActions
   - self mute and deafen toggles and the equicord:self-voice-state event on Linux and macOS
+
+- Voice connection (`@api/Voice`)
+  - `join` and `leave` queue gateway op 4 for the account and return false for a non-voice or unknown-server channel or a missing session. Check the join against Phoenix's own voice connection in a live call, including DMs and stage channels.
+  - `streams`, `streamOf` and `onStreamChange` combine voice states with STREAM_CREATE, STREAM_UPDATE and STREAM_DELETE. Capture one of each from Phoenix and confirm the `viewer_ids`, `paused` and `region` names.
+  - `setStreamQuality` applies only rows the native mapper offers for the account's own stream, on Windows x64. Check one frame rate and one resolution while sharing, and that a Nitro-gated value is refused.
+
+- Voice message recording (`@api/VoiceRecording`)
+  - `startVoiceRecording` runs the Workspace command behind the microphone control and `stopVoiceRecording` the recorder's own finish transition, on Windows x64. Check start from a shortcut and from CommandPalette, stop into the preview, and stop racing Phoenix's own delete.
+
+- Composer `clearAttachments`, `userSettings.folders` and the `messageList`, `composer`, `modal`, `profilePopout`, `memberList`, `memberRow` and `voicePanel` surfaces
+  - clearAttachments against a live tray that also holds a user file, with a filter and without
+  - folder writes against Phoenix: the rail redraw and the accepted PATCH after a restart
+  - the surface ids resolving on the current build (`voicePanel` is the one not seen on screen)
+  - menus still classified by English label log `context_menu: label fallback classified ...` with their native ids
 
 - SPEAKING
   - the equicord:speaking event in a live call, for yourself and others

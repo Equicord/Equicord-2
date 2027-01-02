@@ -100,6 +100,15 @@ The loader keeps everything in one folder: `%LOCALAPPDATA%\Equicord` on Windows,
 | `cache/` | The located answers of the current Phoenix build |
 | `plugins/` | Plugins loaded from disk, read by dev builds only |
 
+## Environment switches
+
+| Variable | Effect |
+|---|---|
+| `EQUICORD_LINK_PREVIEW=0` | Turns off the rich preview of message link tooltips and keeps Phoenix's text tooltip. The preview is on when the variable is unset. Read once at startup. |
+| `EQUICORD_RELAUNCH_LD_PRELOAD`, `EQUICORD_RELAUNCH_DYLD` | Internal. The Linux and macOS relaunch sets one on the helper shell so the restarted Phoenix gets `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` back, and the shell unsets it before `exec`. Do not set them by hand. |
+| `EQUICORD_RELAUNCH_AFTER` | Internal, Windows. Set by the relaunch on the new Discord process so it waits for the old one to exit. |
+| `EQUICORD_PHOENIX_LOG`, `EQUICORD_PHOENIX_PID` | Test only. Point the ignored startup-timings test at a local Phoenix log and process. |
+
 ## Tests
 
 - Unit tests sit next to the code in a `tests` module. The engine tests in `bridge/tests.rs` run real plugins in a real QuickJS runtime.

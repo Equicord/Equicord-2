@@ -47,6 +47,15 @@ function recordGuild(g: Record<string, any>): void {
     }
 }
 
+function recordMergedMembers(data: { guilds?: Record<string, any>[]; merged_members?: Record<string, any>[][]; }): void {
+    if (!Array.isArray(data?.guilds)) return;
+    for (const [index, guild] of data.guilds.entries()) {
+        const members = data.merged_members?.[index];
+        if (!guild?.id || !Array.isArray(members)) continue;
+        for (const member of members) recordMember(guild.id, member);
+    }
+}
+
 function hydrateFromStores(): void {
     for (const g of GuildStore.getGuilds()) recordGuild(g);
     for (const ch of ChannelStore.getChannels()) {
@@ -206,14 +215,10 @@ definePlugin({
             guildRoles.clear();
             guildMembers.clear();
             if (!Array.isArray(data?.guilds)) return;
-            for (const [index, guild] of data.guilds.entries()) {
-                recordGuild(guild);
-                const members = data.merged_members?.[index];
-                if (guild?.id && Array.isArray(members)) {
-                    for (const member of members) recordMember(guild.id, member);
-                }
-            }
+            for (const guild of data.guilds) recordGuild(guild);
+            recordMergedMembers(data);
         },
+        READY_SUPPLEMENTAL: recordMergedMembers,
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },

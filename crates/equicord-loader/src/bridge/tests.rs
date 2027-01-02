@@ -21875,6 +21875,7 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
     rig.ui_action("CustomRPC", "config", "field:appName", Some("Equicord"));
     let _ = crate::api::gateway::drain_queued_sends();
     rig.ui_action("CustomRPC", "config", "field:details", Some("Rust Port"));
+    rig.engine.fire_all_timers();
     let queued = crate::api::gateway::drain_queued_sends();
     assert!(
         !queued.is_empty(),

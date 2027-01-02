@@ -74,6 +74,7 @@ const resolvedAssetCache = new Map<string, string>();
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 let startTimestamp = Date.now();
 let loopInterval: number | undefined;
+let editTimer: number | undefined;
 let loopAnchor = 0;
 let lastInjected: Record<string, any> | null = null;
 const fieldErrors: Record<string, string> = {};
@@ -305,6 +306,7 @@ function isPreviousCustomActivity(a: any): boolean {
 }
 
 function pushPresence(disable = !settings.store.enablePresence): void {
+    clearTimeout(editTimer);
     const act = disable ? null : buildActivity(getActiveProfile());
     if (!act && !lastInjected) return;
     const st = PresenceStore.getStatus();
@@ -326,7 +328,8 @@ function updateActiveProfile(patch: Partial<RpcProfile>): void {
     if (!current) return;
     settings.store.profiles = getProfiles().map(p => (p.id === current.id ? { ...p, ...patch } : p));
     startTimestampLoop();
-    pushPresence();
+    clearTimeout(editTimer);
+    editTimer = setTimeout(pushPresence, 300);
 }
 
 function migrateProfiles(): void {
@@ -685,6 +688,7 @@ definePlugin({
 
     stop() {
         active = false;
+        clearTimeout(editTimer);
         stopTimestampLoop();
         if (lastInjected) {
             pushPresence(true);

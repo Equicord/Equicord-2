@@ -23429,11 +23429,11 @@ fn favorite_emoji_first_targets_the_clicked_emoji_and_orders_alias_choices() {
         if emoji.is_none() {
             let rows = answer["children"].as_array().unwrap();
             assert_eq!(rows.len(), 3);
-            assert_eq!(rows[0]["label"], "Edit alias :yay:");
-            assert_eq!(rows[1]["label"], "Set alias for :plain:");
-            assert_eq!(rows[2]["label"], "Set alias for 👍🏽");
+            assert_eq!(rows[0]["label"], "Add alias for :happy:");
+            assert_eq!(rows[1]["label"], "Add alias for :plain:");
+            assert_eq!(rows[2]["label"], "Add alias for 👍🏽");
         } else if emoji == Some(favorite) {
-            assert_eq!(answer["label"], "Edit alias :yay:");
+            assert_eq!(answer["label"], "Add alias");
         } else {
             assert!(answer.is_null());
         }
@@ -23452,7 +23452,11 @@ fn favorite_emoji_first_targets_the_clicked_emoji_and_orders_alias_choices() {
         editor["children"][0]["children"][0]["text"],
         ":cheer: → <a:renamed:123456789012345678>"
     );
-    assert_eq!(editor["children"][1]["type"], "divider");
+    assert_eq!(
+        editor["children"][1]["children"][0]["text"],
+        ":yay: → <a:old:123456789012345678>"
+    );
+    assert_eq!(editor["children"][2]["type"], "divider");
     frecency::reset();
     crate::api::state::reset();
 }

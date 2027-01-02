@@ -45,14 +45,12 @@ function sameEmoji(a: string, b: string): boolean {
     return a === b || (id !== undefined && id === b.match(/^<a?:\w+:(\d+)>$/)?.[1]);
 }
 
-function saveAlias(key: string, target: string): boolean {
+function saveAlias(key: string, target: string, previous?: string): boolean {
     if (Object.hasOwn(aliasMap, key) && !sameEmoji(aliasMap[key], target)) {
         showToast?.("Duplicate alias", "warning");
         return false;
     }
-    for (const [alias, emoji] of Object.entries(aliasMap)) {
-        if (alias !== key && sameEmoji(emoji, target)) delete aliasMap[alias];
-    }
+    if (previous) delete aliasMap[previous];
     aliasMap[key] = target;
     persistAliases();
     return true;
@@ -70,7 +68,7 @@ function expandAliases(content: string): string {
 function editAlias(target: string, existing?: string) {
     let input = existing ?? "";
     const modal = openModal({
-        title: existing ? "Edit alias" : "Set alias",
+        title: existing ? "Edit alias" : "Add alias",
         size: "sm",
         body: {
             type: "stack",
@@ -87,9 +85,9 @@ function editAlias(target: string, existing?: string) {
             const key = normalizeAlias(input);
             const error = validateAlias(input);
             if (error) return showToast?.(error, "warning");
-            if (!saveAlias(key, target)) return;
+            if (!saveAlias(key, target, existing)) return;
             modal.close();
-            showToast?.(`Alias set for ${target}.`, "success");
+            if (!existing) showToast?.(`Alias added for ${target}.`, "success");
         },
     });
 }
@@ -268,7 +266,7 @@ definePlugin({
 
         const menuItem = {
             id: "vc-emoji-alias-set",
-            label: "Set alias",
+            label: "Add alias",
             render({ emojiId, selectedText, channelId, messageId }: Equicord.ContextMenuContext) {
                 const raw = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
                 const message = raw?.message_snapshots?.[0]?.message ?? raw;
@@ -303,15 +301,14 @@ definePlugin({
                 const favorites = new Set(FrecencyStore.getCurrentValue()?.favoriteEmojis.emojis);
                 const items = [...targets].sort(([a], [b]) => Number(favorites.has(b)) - Number(favorites.has(a)))
                     .map(([id, target], index) => {
-                        const existing = Object.keys(aliasMap).find(key => sameEmoji(aliasMap[key], target));
                         const name = target.match(/^<a?:(\w+):\d+>$/)?.[1];
                         return {
                             id: `alias-${index}`,
-                            label: existing ? `Edit alias :${existing}:` : `Set alias for ${name ? `:${name}:` : target}`,
-                            onClick: () => editAlias(target, existing),
+                            label: `Add alias for ${name ? `:${name}:` : target}`,
+                            onClick: () => editAlias(target),
                         };
                     });
-                return items.length === 1 ? { label: items[0].label, onClick: items[0].onClick } : { children: items };
+                return items.length === 1 ? { label: "Add alias", onClick: items[0].onClick } : { children: items };
             },
         };
         cleanups.push(

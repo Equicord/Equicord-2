@@ -14,6 +14,9 @@ const MentionOptions = {
     NO_REPLY_MENTION_PLUGIN: 2,
 } as const;
 
+// Discord's own MessageTypeSets.REPLYABLE.
+const REPLYABLE = new Set([0, 7, 19, 20, 23, 24, 25, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 45, 46, 69]);
+
 const settings = definePluginSettings({
     shouldMention: {
         type: OptionType.SELECT,
@@ -67,7 +70,7 @@ function onKeyDown(event: KeyboardEvent) {
     }
     const messages = MessageStore.getMessages(channelId, 100).filter(message => {
         const author = message.author?.id;
-        if (!author || !message.id || message.deleted || (message.flags & 64) || ![0, 19].includes(message.type)) return false;
+        if (!author || !message.id || message.deleted || (message.flags & 64) || !REPLYABLE.has(message.type)) return false;
         if (edit && (author !== viewer || !message.content)) return false;
         if ((ignore || blocked?.enabled) && suppressed(author, ignore || hideIgnored)) return false;
         if (!blocked?.enabled) return true;

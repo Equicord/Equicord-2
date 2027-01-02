@@ -2,397 +2,443 @@ import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import * as Storage from "@api/Storage";
+import { ChannelStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { closeSearch, search } from "@utils/channelSearch";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
-import { openChannel, openExternal, showToast } from "@utils/native";
+import { openChannel, setSidebarChat, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
+import { english, labelsFor } from "./locales";
+import { pinActions, pinSettings, startPin, stopPin } from "./alwaysOnTop";
+
+let removeHeader: (() => void) | undefined;
+let headerInstance: string | undefined;
+const headerId = "sidebar-message-search";
+const searchLabel = () => equicord.userSettings.nativeLabels({ common: ["Search"] }).Search ?? "Search";
+
+let labels = english;
+let removeLocale: (() => void) | undefined;
+
+function refreshLocale() {
+    if (removeHeader) equicord.ui.headerBar.update(headerId, { label: searchLabel() });
+    const locale = equicord.userSettings.getSetting<string>("localization", "locale") ?? "en-US";
+    const next = labelsFor(locale);
+    if (labels === next) return;
+    labels = next;
+    if (removeButton) updateHeaderBarButton(button, { tooltip: active ? labels.close : labels.open });
+    if (removeSwap) updateHeaderBarButton("sidebar-chat-swap", { tooltip: labels.swap });
+    if (removeParent) updateHeaderBarButton("sidebar-chat-parent", { tooltip: labels.parent });
+}
+
 const settings = definePluginSettings({
+    ...pinSettings,
     persistSidebar: {
         type: OptionType.BOOLEAN,
-        description: "Keep the sidebar chat open across Discord restarts",
+        get displayName() { return labels.persist; },
+        get description() { return labels.description; },
         default: true,
         onChange(value: boolean) {
-            if (!value) settings.store.sidebarChannelId = "";
-            else if (activeChannelId) settings.store.sidebarChannelId = activeChannelId;
+            if (value) persistTarget();
+            else Storage.delete("channels");
         },
-    },
-    persistPopoutWindows: {
-        type: OptionType.BOOLEAN,
-        description: "Restore open popout chats after Discord restarts.",
-        default: true,
-        onChange(value: boolean) {
-            if (!value) {
-                settings.store.persistedPopoutWindowIds = [];
-                return;
-            }
-            syncPersistedPopoutWindows(true);
-        },
-    },
-    persistedPopoutWindowIds: {
-        type: OptionType.CUSTOM,
-        description: "Persisted popout chat channel IDs.",
-        default: [] as string[],
-        hidden: true,
-    },
-    popoutAlwaysOnTop: {
-        type: OptionType.BOOLEAN,
-        description: "Keep popout chat windows above all others.",
-        default: true,
-    },
-    sidebarChannelId: {
-        type: OptionType.STRING,
-        default: "",
-        hidden: true,
     },
 });
 
-const BUTTON_ID = "sidebar-chat";
-const cleanups: (() => void)[] = [];
-const openPopoutChannelIds = new Set<string>();
-let running = false;
-let activeChannelId = "";
-let previousChannelId = "";
-type Message = Record<string, any>;
-type Change = (messages: Message[]) => Message[];
-let sidebarMessages: Message[] = [];
-let pending: Change[] | undefined;
+const button = "sidebar-chat";
+let active = "";
+let previous = "";
+let account = "";
+let savedChannel = "";
+let targetGuild = "";
+// True while Phoenix shows the sidebar pane for the active target.
+let shown = false;
+let mainChannel: string | null = null;
+let request = 0;
+let removeButton: (() => void) | undefined;
+let removeSwap: (() => void) | undefined;
+let removeParent: (() => void) | undefined;
 
-function canOpenChannel(channelId: string): boolean {
-    const ch = ChannelStore.getChannel(channelId);
-    if (!ch) return true;
-    return ch.type !== 4 && ch.type !== 14;
+function remember(channelId: string) {
+    if (!channelId) targetGuild = "";
+    if (!account || savedChannel === channelId) return;
+    // A temporary unmount still needs a target when disk persistence is off.
+    savedChannel = channelId;
+    if (settings.store.persistSidebar) persistTarget();
 }
 
-function canViewChannel(channelId: string | undefined): boolean {
-    const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
-    return Boolean(channel && channel.type !== 4 && (PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel) || channel.type === 3));
+function persistTarget() {
+    if (!account) return;
+    const channels = Storage.get<Record<string, string>>("channels", {});
+    if (savedChannel) channels[account] = savedChannel;
+    else delete channels[account];
+    Storage.set("channels", channels);
 }
 
-function syncPersistedPopoutWindows(persistOverride?: boolean): void {
-    const persist = persistOverride ?? settings.store.persistPopoutWindows;
-    settings.store.persistedPopoutWindowIds = persist ? [...openPopoutChannelIds] : [];
+// Phoenix mounts a ChatPaneView in this slot. The parent list needs ForumPage,
+// while individual forum and media posts are ordinary thread conversations.
+function isForumParent(channel: ReturnType<typeof ChannelStore.getChannel>) {
+    return channel?.type === 15 || channel?.type === 16;
 }
 
-function togglePopoutChannel(channelId: string): void {
-    if (!channelId || !canOpenChannel(channelId)) return;
-    if (openPopoutChannelIds.has(channelId)) {
-        openPopoutChannelIds.delete(channelId);
-        syncPersistedPopoutWindows();
-        renderPanel();
-        return;
-    }
-    openPopoutChannelIds.add(channelId);
-    syncPersistedPopoutWindows();
-    const guild = ChannelStore.getChannel(channelId)?.guild_id ?? "@me";
-    openExternal?.(`discord://-/channels/${guild}/${channelId}`);
-    renderPanel();
+function isThread(type: number) {
+    return type === 10 || type === 11 || type === 12;
 }
 
-function findDmChannelId(userId: string): string | undefined {
-    const existing = ChannelStore.getChannels().find(ch => {
-        if (ch?.type !== 1) return false;
-        const recipients: any[] = Array.isArray(ch.recipients) ? ch.recipients : [];
-        const recipientIds: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
-        return recipientIds.includes(userId) || recipients.some(r => String(r?.id) === userId);
+function canView(channel: ReturnType<typeof ChannelStore.getChannel>) {
+    if (!channel || isForumParent(channel)) return undefined;
+    if (channel.type === 1 || channel.type === 3) return true;
+    if (channel.type === 4 || channel.type === 14) return false;
+    if (!channel.guild_id) return undefined;
+    const permissions = PermissionStore.computePermissions(channel);
+    if (permissions === undefined) return undefined;
+    if (!(permissions & PermissionsBits.VIEW_CHANNEL)) return false;
+    if (channel.type === 12 && !(permissions & PermissionsBits.MANAGE_THREADS)) return ChannelStore.isThreadMember(channel.id);
+    return true;
+}
+
+function select(channelId: string, visible = false, persist = true) {
+    request++;
+    if (active && active !== channelId) previous = active;
+    active = channelId;
+    shown = visible;
+    if (persist) remember(active);
+    updateHeaderBarButton(button, {
+        icon: visible ? "icons/PanelClosed.svg" : "icons/PanelOpen.svg",
+        tooltip: active ? labels.close : labels.open,
+        active: visible,
+        color: visible ? "brand" : "default",
     });
-    return existing?.id ? String(existing.id) : undefined;
-}
-
-async function resolveDmChannelId(userId: string): Promise<string | null> {
-    const existing = findDmChannelId(userId);
-    if (existing) return existing;
-    try {
-        const res = await RestAPI.post<{ id?: string; }>({
-            url: "/users/@me/channels",
-            body: { recipient_id: userId },
-        });
-        return res.body?.id ? String(res.body.id) : null;
-    } catch {
-        return null;
-    }
-}
-
-function getChannelTitle(channelId: string): string {
-    const channel = ChannelStore.getChannel(channelId);
-    if (!channel) return "Chat";
-    if (channel.type === 1 || channel.type === 3) {
-        if (channel.name) return String(channel.name);
-        const recipients: any[] = Array.isArray(channel.recipients) ? channel.recipients : [];
-        const firstId = String(recipients[0]?.id ?? channel.recipient_ids?.[0] ?? "");
-        if (firstId) {
-            const rel = RelationshipStore.getRelationship(firstId);
-            const user = UserStore.getUser(firstId) ?? recipients[0];
-            return rel?.nickname || user?.global_name || user?.username || "DM";
-        }
-        return "DM";
-    }
-    return String(channel.name || "Chat");
-}
-
-function panel(): Equicord.UiNode | null {
-    if (!activeChannelId) return null;
-    const name = getChannelTitle(activeChannelId);
-    const isPopout = openPopoutChannelIds.has(activeChannelId);
-    const controls: Equicord.UiNode[] = [
-        {
-            type: "button",
-            id: "switch-sidebar-channel",
-            label: "Switch Channels",
+    const canSwap = visible && openChannel && !(mainChannel && isForumParent(ChannelStore.getChannel(mainChannel)));
+    if (canSwap && !removeSwap) {
+        removeSwap = addHeaderBarButton("sidebar-chat-swap", {
             icon: "icons/ArrowsLeftRight.svg",
-            variant: "secondary",
-            size: "small",
-            action: "switch",
-        },
-        {
-            type: "button",
-            id: "open-sidebar-channel",
-            label: isPopout ? "Close Popout" : "Popout Chat",
-            icon: isPopout ? "icons/XSmall.svg" : "icons/WindowLaunch.svg",
-            variant: "secondary",
-            size: "small",
-            action: "popout",
-        },
-        {
-            type: "button",
-            id: "close-sidebar",
-            label: "Close",
-            icon: "icons/XSmall.svg",
-            variant: "danger_secondary",
-            size: "small",
-            action: "close",
-        },
-    ];
-
-    return {
-        type: "stack",
-        gap: 6,
-        children: [
-            { type: "heading", title: name },
-            ...(sidebarMessages.length
-                ? sidebarMessages.map(message => ({
-                    type: "row" as const, gap: 4, align: "center" as const,
-                    children: [
-                        {
-                            type: "text" as const, flexGrow: 1,
-                            text: `${message.author?.global_name || message.author?.username || "Unknown"}: ${String(message.content || "[Attachment]").slice(0, 160)}`,
-                        },
-                        {
-                            type: "button" as const, label: "", id: `jump-${message.id}`, action: `jump:${message.id}`,
-                            icon: "icons/ChatArrowRight.svg", tooltip: "Jump to Message",
-                        },
-                    ],
-                }))
-                : [{ type: "text" as const, text: "No recent messages.", color: "muted" as const }]),
-            { type: "row", gap: 6, children: controls },
-        ],
-    };
-}
-
-function renderPanel() {
-    const active = Boolean(activeChannelId);
-    updateHeaderBarButton(BUTTON_ID, {
-        icon: active ? "icons/PanelClosed.svg" : "icons/PanelOpen.svg",
-        tooltip: active ? `Sidebar Chat: ${getChannelTitle(activeChannelId)}` : "Open Sidebar Chat",
-        active,
-        color: active ? "brand" : "default",
-        popout: panel(),
-    });
-}
-
-function changeMessages(change: Change) {
-    pending?.push(change);
-    sidebarMessages = change(sidebarMessages);
-    renderPanel();
-}
-
-async function openSidebar(channelId: string) {
-    if (!running || !canOpenChannel(channelId)) return;
-    const changes: Change[] = [];
-    pending = changes;
-    if (activeChannelId && activeChannelId !== channelId) {
-        previousChannelId = activeChannelId;
+            tooltip: labels.swap,
+            onClick: swap,
+        });
+    } else if (!canSwap) {
+        removeSwap?.();
+        removeSwap = undefined;
     }
-    activeChannelId = channelId;
-    if (settings.store.persistSidebar) settings.store.sidebarChannelId = channelId;
-    sidebarMessages = MessageStore.getMessages(channelId, 8).slice().reverse();
-    renderPanel();
-    try {
-        const response = await RestAPI.get<Message[]>({ url: `/channels/${channelId}/messages`, query: { limit: 8 } });
-        if (pending !== changes || !Array.isArray(response.body)) return;
-        const history = response.body.slice(0, 8).reverse();
-        sidebarMessages = changes.reduce((messages, change) => change(messages), history);
-        renderPanel();
-    } catch (error) {
-        if (pending === changes && !sidebarMessages.length) showToast?.(`Could not load sidebar chat: ${String(error)}`, "warning");
-    } finally {
-        if (pending === changes) pending = undefined;
+    const canParent = visible && openChannel && !!forumParent(active);
+    if (canParent && !removeParent) {
+        removeParent = addHeaderBarButton("sidebar-chat-parent", {
+            icon: "icons/LinkExternalSmall.svg",
+            tooltip: labels.parent,
+            onClick: openParent,
+        });
+    } else if (!canParent) {
+        removeParent?.();
+        removeParent = undefined;
     }
 }
 
-async function openSidebarForUser(userId: string) {
-    const channelId = await resolveDmChannelId(userId);
-    if (!running) return;
-    if (channelId) {
-        await openSidebar(channelId);
+// A forum or media post can show its parent list in the main pane. The list itself
+// cannot live in the sidebar, so this is the only way to navigate back to it.
+function forumParent(channelId: string) {
+    const channel = ChannelStore.getChannel(channelId);
+    const parentId = channel && isThread(channel.type) ? channel.parent_id : undefined;
+    return parentId && isForumParent(ChannelStore.getChannel(parentId)) ? parentId : undefined;
+}
+
+function openParent() {
+    const parentId = active && forumParent(active);
+    const parent = parentId ? ChannelStore.getChannel(parentId) : undefined;
+    if (parent && openChannel && canView(parent) !== false) openChannel(parent.id, parent.guild_id);
+}
+
+function open(channelId: string, main = mainChannel, notify = true, channel = ChannelStore.getChannel(channelId)) {
+    if (notify && isForumParent(channel)) {
+        showToast?.(labels.forum);
         return;
     }
-    showToast?.("SidebarChat: could not open DM channel for user.", "warning");
-}
-
-async function togglePopoutForUser(userId: string) {
-    const channelId = await resolveDmChannelId(userId);
-    if (!running) return;
-    if (channelId) {
-        togglePopoutChannel(channelId);
+    if (!channelId || !channel || !removeButton || !account || !canView(channel)) return;
+    const kind = main ? ChannelStore.getChannel(main)?.type : undefined;
+    // Phoenix owns the call chat and cannot show the main conversation twice.
+    if (main === channelId || kind === 2 || kind === 13) {
+        if (active) setSidebarChat?.(null);
+        // The main pane moving onto a visible sidebar target explains itself too.
+        const displaced = shown;
+        targetGuild = channel.guild_id ?? "";
+        select(channelId);
+        if (notify || displaced) showToast?.(labels.pending);
         return;
     }
-    showToast?.("SidebarChat: could not open DM channel for popout.", "warning");
+    if (!setSidebarChat?.(channelId)) {
+        showToast?.(labels.unavailable, "warning");
+        return;
+    }
+    targetGuild = channel.guild_id ?? "";
+    select(channelId, true);
 }
 
-const channelContextPatch: NavContextMenuPatchCallback = (children, { channelId }) => {
-    if (!channelId || !canViewChannel(channelId)) return;
-    children.push([
-        {
-            id: `${BUTTON_ID}-channel`,
-            label: "Open Sidebar Chat",
-            onClick() {
-                void openSidebar(channelId);
-            },
+function close() {
+    setSidebarChat?.(null);
+    select("");
+}
+
+function swap() {
+    const main = mainChannel;
+    const target = ChannelStore.getChannel(active);
+    if (!main || !target || !canView(target) || !canView(ChannelStore.getChannel(main)) || main === active) return;
+    if (openChannel?.(active, target.guild_id)) open(main, active);
+}
+
+async function openForUser(userId: string) {
+    const cached = ChannelStore.getDMFromUserId(userId);
+    if (cached) return open(cached);
+
+    const pending = ++request;
+    const response = await RestAPI.post<{ id: string; type: number; }>({
+        url: "/users/@me/channels",
+        body: { recipient_id: userId },
+    }).catch(() => undefined);
+    if (pending !== request || account !== UserStore.getCurrentUser()?.id) return;
+    if (response?.body?.id && response.body.type === 1) open(response.body.id, mainChannel, true, response.body);
+    else showToast?.(labels.dmError, "warning");
+}
+
+const channelMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
+    if (!channelId) return;
+    const channel = ChannelStore.getChannel(channelId);
+    if (!canView(channel)) return;
+    const selected = active === channelId;
+    children.push([{
+        id: `${button}-channel`,
+        label: selected ? labels.close : labels.open,
+        onClick() {
+            if (!selected) open(channelId);
+            else if (active === channelId) close();
         },
-        {
-            id: `${BUTTON_ID}-popout-channel`,
-            label: openPopoutChannelIds.has(channelId) ? "Close popout chat" : "Popout chat",
-            onClick() {
-                togglePopoutChannel(channelId);
-            },
-        },
-    ]);
+    }]);
 };
 
-function closeSidebar() {
-    pending = undefined;
-    if (activeChannelId) previousChannelId = activeChannelId;
-    activeChannelId = "";
-    settings.store.sidebarChannelId = "";
-    sidebarMessages = [];
-    renderPanel();
+function restore() {
+    if (active || !savedChannel) return;
+    const channel = ChannelStore.getChannel(savedChannel);
+    // A guild can disappear before the first mount or permission snapshot.
+    if (channel?.guild_id) targetGuild = channel.guild_id;
+    if (mainChannel) open(savedChannel, mainChannel, false, channel);
+}
+
+// A cached toolbar can precede both the native workspace and its permission data.
+// Only retry a pending restore for the current conversation.
+function retryRestore({ channelId }: { channelId: string; }) {
+    if (active || !savedChannel || channelId !== SelectedChannelStore.getChannelId()) return;
+    mainChannel = channelId;
+    restore();
+}
+
+function forget({ id }: { id: string; }) {
+    forgetDeleted(channelId => channelId === id);
+}
+
+function forgetDeleted(deleted: (id: string) => boolean) {
+    const affected = (target: string) => {
+        if (!target) return false;
+        if (deleted(target)) return true;
+        // Deleting a category leaves its channels intact. Threads need their parent.
+        const channel = ChannelStore.getChannel(target);
+        return !!channel?.parent_id && isThread(channel.type) && deleted(channel.parent_id);
+    };
+    if (affected(active)) close();
+    if (affected(previous)) previous = "";
+    if (affected(savedChannel)) remember("");
+}
+
+function suspend() {
+    setSidebarChat?.(null);
+    select("", false, false);
+    previous = "";
+}
+
+function recheck() {
+    // A pane can be suspended when a membership or permission update
+    // arrives. Revoke a denied target even before the next mount.
+    const target = active || savedChannel;
+    if (target) {
+        const allowed = canView(ChannelStore.getChannel(target));
+        if (allowed === false) forget({ id: target });
+        else if (active && allowed === undefined) suspend();
+        else if (!active && allowed) restore();
+    }
+    if (previous && canView(ChannelStore.getChannel(previous)) === false) previous = "";
+}
+
+function reopen() {
+    if (!active) return restore();
+    recheck();
+    if (active) open(active, mainChannel, false);
+}
+
+function syncAccount() {
+    const id = UserStore.getCurrentUser()?.id ?? "";
+    if (account !== id) {
+        if (account) mainChannel = null;
+        select("", false, false);
+        previous = "";
+        targetGuild = "";
+        account = id;
+        savedChannel = account && settings.store.persistSidebar
+            ? Storage.get<Record<string, string>>("channels", {})[account] ?? ""
+            : "";
+    }
+    if (active) recheck();
+    else restore();
+}
+
+function channelAvailable({ id }: { id: string; }) {
+    if (!active && savedChannel && (id === savedChannel || ChannelStore.getChannel(savedChannel)?.parent_id === id)) restore();
+}
+
+function guildSnapshot({ id, partial_updates }: { id: string; partial_updates?: { deleted_channel_ids?: string[]; }; }) {
+    const deleted = partial_updates?.deleted_channel_ids;
+    if (Array.isArray(deleted)) {
+        if (targetGuild === id) forgetDeleted(channelId => deleted.includes(channelId) && !ChannelStore.getChannel(channelId));
+        else if (previous && deleted.includes(previous) && !ChannelStore.getChannel(previous)) previous = "";
+    }
+    guildChanged({ guild_id: id });
+}
+
+function guildChanged({ guild_id }: { guild_id: string; }) {
+    if (ChannelStore.getChannel(active || savedChannel)?.guild_id !== guild_id) return;
+    targetGuild = guild_id;
+    recheck();
 }
 
 definePlugin({
     name: "SidebarChat",
-    description: "Open a channel or DM as a sidebar or a popout.",
+    description: "Open a channel or direct message beside the current chat.",
     tags: ["Appearance", "Chat", "Servers"],
     authors: [Devs.Joona, EquicordDevs.justjxke],
     settings,
     contextMenus: {
-        "user-context": (children, { userId }) => {
-            if (!userId || userId === UserStore.getCurrentUser()?.id) return;
-            const channelId = findDmChannelId(userId);
-            children.push([
-                {
-                    id: `${BUTTON_ID}-user`,
-                    label: "Open Sidebar Chat",
-                    onClick() {
-                        void openSidebarForUser(userId);
-                    },
-                },
-                {
-                    id: `${BUTTON_ID}-popout-user`,
-                    label: channelId && openPopoutChannelIds.has(channelId) ? "Close popout chat" : "Popout chat",
-                    onClick() {
-                        void togglePopoutForUser(userId);
-                    },
-                },
-            ]);
-        },
-        "channel-context": channelContextPatch,
-        "thread-context": channelContextPatch,
-        "gdm-context": channelContextPatch,
-    },
-
-    toolboxActions: {
-        "Open Previous Chat"() {
-            if (previousChannelId) void openSidebar(previousChannelId);
-        },
-    },
-
-    start() {
-        running = true;
-        if (settings.store.persistPopoutWindows && Array.isArray(settings.store.persistedPopoutWindowIds)) {
-            for (const id of settings.store.persistedPopoutWindowIds) {
-                if (typeof id === "string" && id) openPopoutChannelIds.add(id);
+        "user-context": (children, context) => {
+            const { userId, channelId } = context;
+            // The DM list can supply Close DM without a Profile action.
+            if (channelId && ChannelStore.getChannel(channelId)?.type === 1
+                && (!userId || ChannelStore.getDMFromUserId(userId) === channelId)) {
+                return channelMenu(children, context);
             }
-        }
-        cleanups.push(
-            addHeaderBarButton(BUTTON_ID, {
-                icon: "icons/PanelOpen.svg",
-                tooltip: "Open Sidebar Chat",
-                active: false,
-                color: "default",
-                onClick({ action, channelId }) {
-                    if (action?.startsWith("jump:")) {
-                        const messageId = action.slice(5);
-                        if (activeChannelId && sidebarMessages.some(m => m.id === messageId)) {
-                            openChannel?.(activeChannelId, ChannelStore.getChannel(activeChannelId)?.guild_id ?? null, messageId);
-                        }
-                    } else if (action === "close") closeSidebar();
-                    else if (action === "switch") {
-                        const main = SelectedChannelStore.getChannelId() ?? channelId;
-                        if (!activeChannelId || !main || main === activeChannelId || !canOpenChannel(main)) return;
-                        if (openChannel?.(activeChannelId, ChannelStore.getChannel(activeChannelId)?.guild_id ?? null)) {
-                            void openSidebar(main);
-                        }
-                    } else if ((action === "popout" || action === "open") && activeChannelId) {
-                        togglePopoutChannel(activeChannelId);
-                    } else if (activeChannelId && (!channelId || activeChannelId === channelId)) {
-                        closeSidebar();
-                    } else if (channelId) {
-                        void openSidebar(channelId);
-                    } else if (previousChannelId) {
-                        void openSidebar(previousChannelId);
-                    }
-                },
-            }),
-        );
-        if (settings.store.persistSidebar && settings.store.sidebarChannelId) void openSidebar(settings.store.sidebarChannelId);
+            if (!userId || userId === UserStore.getCurrentUser()?.id) return;
+            children.push([{
+                id: `${button}-user`,
+                label: labels.open,
+                onClick: () => void openForUser(userId),
+            }]);
+        },
+        "channel-context": channelMenu,
+        "thread-context": channelMenu,
+        "gdm-context": channelMenu,
     },
-
+    toolboxActions() {
+        return { [labels.previous]: () => open(previous), ...pinActions(settings.store) };
+    },
+    start() {
+        refreshLocale();
+        headerInstance = equicord.commands.generateId();
+        const header = { location: "sidebartoolbar" as const, label: searchLabel(), instance: headerInstance };
+        removeHeader = equicord.ui.headerBar.add(headerId, header);
+        removeLocale = equicord.userSettings.onChange(refreshLocale);
+        removeButton = addHeaderBarButton(button, {
+            icon: "icons/PanelOpen.svg",
+            tooltip: labels.open,
+            onClick({ channelId }) {
+                if (active) close();
+                else open(previous || channelId || "");
+            },
+        });
+        mainChannel = SelectedChannelStore.getChannelId() ?? null;
+        syncAccount();
+        startPin(settings.store.alwaysOnTop);
+    },
     stop() {
-        running = false;
-        pending = undefined;
-        syncPersistedPopoutWindows();
-        openPopoutChannelIds.clear();
-        activeChannelId = "";
-        previousChannelId = "";
-        sidebarMessages = [];
-        cleanups.splice(0).forEach(remove => remove());
+        request++;
+        stopPin();
+        headerInstance = undefined;
+        removeHeader?.();
+        removeHeader = undefined;
+        closeSearch();
+        if (active) setSidebarChat?.(null);
+        removeLocale?.();
+        removeLocale = undefined;
+        removeButton?.();
+        removeSwap?.();
+        removeParent?.();
+        removeButton = removeSwap = removeParent = undefined;
+        active = previous = account = savedChannel = targetGuild = "";
+        shown = false;
+        mainChannel = null;
     },
-
     gateway: {
-        CHANNEL_DELETE(channel) {
-            const id = String(channel?.id ?? "");
-            if (!id) return;
-            if (openPopoutChannelIds.delete(id)) syncPersistedPopoutWindows();
-            if (id === activeChannelId) closeSidebar();
-            if (id === previousChannelId) previousChannelId = "";
+        "equicord:sidebar-chat-search"({ channelId, sidebarMount, instance }: {
+            channelId: string;
+            sidebarMount: string;
+            instance: string;
+        }) {
+            if (instance && instance === headerInstance && sidebarMount) search(channelId, sidebarMount);
         },
-        MESSAGE_CREATE(message) {
-            if (message.channel_id !== activeChannelId) return;
-            changeMessages(messages => [...messages.filter(entry => entry.id !== message.id), message].slice(-8));
+        "equicord:sidebar-chat-unavailable"({ channelId }: { channelId: string; }) {
+            if (channelId === active) suspend();
         },
-        MESSAGE_UPDATE(message) {
-            if (message.channel_id !== activeChannelId) return;
-            changeMessages(messages => messages.map(entry => entry.id === message.id ? { ...entry, ...message } : entry));
+        "equicord:sidebar-chat-closed"({ channelId }: { channelId: string; }) {
+            if (channelId === active) select("");
         },
-        MESSAGE_DELETE(message) {
-            if (message.channel_id !== activeChannelId) return;
-            changeMessages(messages => messages.filter(entry => entry.id !== message.id));
+        "equicord:sidebar-chat-occupancy"({ channelId, occupied }: { channelId: string; occupied: boolean; }) {
+            if (channelId !== active) return;
+            // Leave the saved conversation intact while Phoenix shows a native thread.
+            if (occupied) select(channelId, false, false);
+            else if (mainChannel) reopen();
         },
-        MESSAGE_DELETE_BULK(data) {
-            if (data.channel_id !== activeChannelId || !Array.isArray(data.ids)) return;
-            const removed = new Set(data.ids.map(String));
-            changeMessages(messages => messages.filter(entry => !removed.has(String(entry.id))));
+        "equicord:channel-mounted"({ channelId }: { channelId: string; }) {
+            mainChannel = channelId;
+            reopen();
+        },
+        "equicord:channel-unmounted"({ channelId }: { channelId: string; }) {
+            if (mainChannel === channelId) mainChannel = null;
+        },
+        "equicord:channel-select": retryRestore,
+        "equicord:channel-hydrated": retryRestore,
+        "equicord:guild-hydrated"({ guildId }: { guildId: string; }) {
+            if (!active && savedChannel) guildChanged({ guild_id: guildId });
+        },
+        READY() {
+            refreshLocale();
+            syncAccount();
+        },
+        USER_UPDATE: syncAccount,
+        READY_SUPPLEMENTAL: restore,
+        CHANNEL_CREATE: channelAvailable,
+        THREAD_CREATE: channelAvailable,
+        CHANNEL_DELETE: forget,
+        THREAD_DELETE: forget,
+        THREAD_MEMBER_UPDATE: recheck,
+        THREAD_MEMBERS_UPDATE: recheck,
+        THREAD_LIST_SYNC: guildChanged,
+        CHANNEL_UPDATE: recheck,
+        THREAD_UPDATE: recheck,
+        GUILD_CREATE: guildSnapshot,
+        GUILD_UPDATE: guildSnapshot,
+        GUILD_DELETE({ id, unavailable }) {
+            if (previous && !ChannelStore.getChannel(previous)) previous = "";
+            if (targetGuild !== id) return;
+            if (!unavailable) forget({ id: active || savedChannel });
+            else if (active) suspend();
+        },
+        GUILD_MEMBERS_CHUNK({ guild_id, members }) {
+            if ((active || savedChannel) && members?.some((member: { user?: { id?: string; }; user_id?: string; }) =>
+                (member.user?.id ?? member.user_id) === account)) guildChanged({ guild_id });
+        },
+        GUILD_ROLE_CREATE: guildChanged,
+        GUILD_ROLE_UPDATE: guildChanged,
+        GUILD_ROLE_DELETE: guildChanged,
+        GUILD_MEMBER_REMOVE({ guild_id, user }) {
+            if (!account || user?.id !== account) return;
+            if (previous && ChannelStore.getChannel(previous)?.guild_id === guild_id) previous = "";
+            if (targetGuild === guild_id) forget({ id: active || savedChannel });
+        },
+        GUILD_MEMBER_UPDATE({ guild_id, user }) {
+            if (user?.id === account) guildChanged({ guild_id });
         },
     },
 });

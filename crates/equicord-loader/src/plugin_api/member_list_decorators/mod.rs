@@ -519,6 +519,12 @@ impl Registry {
                 .any(|known| matches!(known.only_in, None | Some(OnlyIn::Guilds))),
             Ordering::Release,
         );
+        DMS.store(
+            self.registrations
+                .iter()
+                .any(|known| matches!(known.only_in, None | Some(OnlyIn::Dms))),
+            Ordering::Release,
+        );
         self.publish_icons();
         let enabled = self
             .registrations
@@ -576,6 +582,7 @@ impl Registry {
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+static DMS: AtomicBool = AtomicBool::new(false);
 static MEMBERS: AtomicBool = AtomicBool::new(false);
 static CHANNELS: AtomicBool = AtomicBool::new(false);
 static LEADING_ICONS: AtomicBool = AtomicBool::new(false);

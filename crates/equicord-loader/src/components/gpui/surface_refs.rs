@@ -63,6 +63,8 @@ struct Frame {
     #[cfg(all(windows, target_arch = "x86_64"))]
     channel_rows: HashSet<usize>,
     #[cfg(all(windows, target_arch = "x86_64"))]
+    dm_previews: HashSet<u64>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
     tabs: HashMap<u8, (String, Option<&'static str>)>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     dm_order: Option<dm_order::Frame>,
@@ -194,7 +196,7 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
     #[cfg(all(windows, target_arch = "x86_64"))]
     let dm_order = dm_order::active().then(dm_order::Frame::default);
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let lists = rows::channels_active() || dm_order.is_some();
+    let lists = rows::channels_active() || rows::dms_active() || dm_order.is_some();
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let lists = false;
     let counter = focus_available && counter_enabled();
@@ -252,6 +254,26 @@ impl super::Gpui {
         CURRENT.with_borrow_mut(|current| current.as_mut().is_some_and(|frame| frame.channel_rows.insert(div)))
     }
 
+    pub(crate) fn set_dm_preview(channel: u64, shown: bool) {
+        CURRENT.with_borrow_mut(|current| {
+            if let Some(frame) = current.as_mut() {
+                if shown {
+                    frame.dm_previews.insert(channel);
+                } else {
+                    frame.dm_previews.remove(&channel);
+                }
+            }
+        });
+    }
+
+    pub(super) fn has_dm_preview(channel: u64) -> bool {
+        CURRENT.with_borrow(|current| {
+            current
+                .as_ref()
+                .is_some_and(|frame| frame.dm_previews.contains(&channel))
+        })
+    }
+
     // Keep one immutable list through layout, scrolling and row lookup.
     // Nested draws restore the outer frame and cannot invalidate its slice.
     pub(crate) fn dm_list_order(native: &[u64]) -> Option<(*const u64, usize)> {
@@ -274,6 +296,25 @@ fn repeated_layout_only_decorates_each_channel_wrapper_once_per_frame() {
         assert!(!super::Gpui::claim_channel_row(1));
         assert!(super::Gpui::claim_channel_row(2));
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn dm_previews_only_replace_subtitles_in_their_own_frame_and_channel() {
+    use super::Gpui;
+
+    let _restore = Restore(CURRENT.replace(Some(Frame::default())));
+    let channel = 123456789012345678;
+    Gpui::set_dm_preview(channel, true);
+    assert!(Gpui::has_dm_preview(channel));
+    assert!(!Gpui::has_dm_preview(channel + (1 << 32)));
+    {
+        let _nested = Restore(CURRENT.replace(Some(Frame::default())));
+        assert!(!Gpui::has_dm_preview(channel));
+    }
+    assert!(Gpui::has_dm_preview(channel));
+    Gpui::set_dm_preview(channel, false);
+    assert!(!Gpui::has_dm_preview(channel));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

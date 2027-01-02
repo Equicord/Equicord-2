@@ -449,9 +449,22 @@ pub(crate) fn channel_rows_ready() -> bool {
     DIV_LAYOUT.has_trampoline() && draw_ready() && drawing_views_available()
 }
 
+thread_local! {
+    static DM_PREVIEW_PARENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct DmParent(bool);
+
+impl Drop for DmParent {
+    fn drop(&mut self) {
+        DM_PREVIEW_PARENT.set(self.0);
+    }
+}
+
 unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *const *mut u8) -> usize {
     // Stateful Divs share this closure but skip the plain Drawable<Div> layout hook.
     // Keep their ancestry through child layout. enter deduplicates plain Divs.
+    let parent = DmParent(DM_PREVIEW_PARENT.take());
     let mut _scope = None;
     if !captures.is_null()
         && let Some(sites) = SURFACE_STYLE.get()
@@ -472,6 +485,9 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                     }
                 }
                 let inter = div.add(sites.div_field).cast::<*const u8>().read_unaligned();
+                if parent.0 && (inter.is_null() || !matches!(*inter.add(sites.id_field), 2 | 5)) {
+                    super::surface_layers::hide_dm_subtitle(div.cast());
+                }
                 if !inter.is_null() {
                     surface_reply::attach(inter.cast_mut());
                 }
@@ -492,6 +508,9 @@ unsafe extern "C-unwind" fn div_layout(window: usize, id: *const u8, captures: *
                         crate::plugin_api::message_decorations::append_reactors(div.cast(), window, app, pill);
                     }
                     with_id(inter.add(sites.id_field), |name, key| {
+                        if name == "dm" && key.is_some_and(Gpui::has_dm_preview) {
+                            DM_PREVIEW_PARENT.set(true);
+                        }
                         super::widgets::attach_welcome_menu(inter.cast_mut(), name);
                         if name == "dm-header" && super::is_ready() {
                             crate::plugin_api::header_bar::append_dm_header(div.cast(), app);

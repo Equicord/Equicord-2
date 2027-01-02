@@ -749,6 +749,25 @@ pub(super) unsafe fn hide_declutter_child(div: *mut Div, image: &Image) {
     hide_child(&mut elements[index]);
 }
 
+// The anonymous text column under a keyed DM contains one name row and
+// optionally a second row of the same native type for activity or member count.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) unsafe fn hide_dm_subtitle(div: *mut Div) {
+    let Some(field) = prepared_children() else { return };
+    // SAFETY: the parent layout owns this column before its children are laid out.
+    let Some(list) = (unsafe { children(div, field) }) else {
+        return;
+    };
+    if list.count != 2 {
+        return;
+    }
+    // SAFETY: the verified child array has exactly two initialized entries.
+    let [name, subtitle] = unsafe { &mut *list.elements.cast::<[AnyElement; 2]>() };
+    if name[2] != 0 && name[2] == subtitle[2] {
+        hide_child(subtitle);
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn hide_child(child: &mut AnyElement) {
     // Keep the whole subtree owned by GPUI. Hiding only the inner Div

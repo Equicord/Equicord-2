@@ -396,6 +396,11 @@ fn channel_row(name: &str, key: Option<u64>) -> Option<Row> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn dms_active() -> bool {
+    super::DMS.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn channels_active() -> bool {
     super::CHANNELS.load(Ordering::Acquire)
 }
@@ -468,7 +473,8 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
                 line = g.child(line, row_item(&g, channel, index, decoration));
             }
         }
-        if decorations.iter().any(|item| item.below_name) {
+        let has_preview = decorations.iter().any(|item| item.below_name);
+        if has_preview {
             let column = g.style(g.flex_col(g.flex(g.div())), |style| {
                 style.px::<1>(style.layout.min_size, 0.0);
                 style.put(style.layout.overflow, [2u8; 2]);
@@ -481,6 +487,8 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
             }
         }
         g.into_any(line, out.cast());
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Gpui::set_dm_preview(channel, has_preview);
     });
 }
 

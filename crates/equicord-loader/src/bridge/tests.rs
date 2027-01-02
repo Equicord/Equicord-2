@@ -37419,7 +37419,7 @@ fn message_peek_fetches_only_missing_unmuted_dm_previews() {
         for_row(row);
         rig.after(
             "equicord:member-decorators",
-            r#"{"rows":[{"type":"dm","guildId":"","userId":"","channelId":"77","isOwner":false}]}"#,
+            &json!({"rows":[row.request()]}).to_string(),
         );
         for_row(row)
     };
@@ -37443,7 +37443,7 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
     settings_model::set(key, true);
     let ready = json!({
         "user": {"id":"100","username":"me"},
-        "private_channels":[{"id":"77","type":1,"recipient_ids":["200"]}],
+        "private_channels":[{"id":"77","type":1,"recipient_ids":["200"]},{"id":"88","type":3,"recipient_ids":["200","300"]}],
         "user_guild_settings":{"entries":[{"guild_id":null,"channel_overrides":[{"channel_id":"77","muted":true}]}]},
         "guilds":[]
     })
@@ -37539,40 +37539,45 @@ fn message_peek_shows_the_latest_dm_below_the_name_and_honors_mutes() {
         r#"{"channel_overrides":[{"channel_id":"77","muted":true,"mute_config":{"end_time":"2000-01-01T00:00:00Z"}}]}"#,
     );
     assert_eq!(render(&mut rig).len(), 2);
-    let presence = r#"{"user":{"id":"200"},"status":"online","activities":[{"name":"Chess","type":0}]}"#;
-    crate::api::state::ingest("PRESENCE_UPDATE", presence);
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Playing Chess"));
-    let listening = r#"{"user":{"id":"200"},"status":"online","activities":[{"name":"Spotify","type":2}]}"#;
-    crate::api::state::ingest("PRESENCE_UPDATE", listening);
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Listening to Spotify"));
-    crate::api::state::ingest("VOICE_STATE_UPDATE", r#"{"user_id":"200","channel_id":"77"}"#);
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("In voice"));
+    let latest =
+        r#"{"id":"411111111111111111","channel_id":"77","author":{"id":"200","username":"alice"},"content":"hello"}"#;
+    crate::api::state::ingest("MESSAGE_CREATE", latest);
+    rig.after("MESSAGE_CREATE", latest);
+    for activity in [
+        json!({"type":4,"name":"Custom Status","state":"busy"}),
+        json!({"type":0,"name":"Chess"}),
+        json!({"type":2,"name":"Spotify"}),
+    ] {
+        crate::api::state::ingest(
+            "PRESENCE_UPDATE",
+            &json!({"user":{"id":"200"},"status":"online","activities":[activity]}).to_string(),
+        );
+        let items = render(&mut rig);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].text.as_deref(), Some("alice: hello"));
+    }
     crate::api::state::ingest(
         "VOICE_STATE_UPDATE",
         r#"{"user_id":"200","channel_id":"77","self_stream":true}"#,
     );
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Streaming"));
-    crate::api::state::ingest(
-        "GUILD_CREATE",
-        r#"{"id":"66","roles":[{"id":"66","permissions":"1024"}],
-        "members":[{"user":{"id":"100"},"roles":[]}],
-        "channels":[{"id":"68","name":"General","type":2},{"id":"69","name":"Private","type":2,"permission_overwrites":[{"id":"100","type":1,"deny":"1024","allow":"0"}]}]}"#,
-    );
-    crate::api::state::ingest(
-        "VOICE_STATE_UPDATE",
-        r#"{"guild_id":"66","user_id":"200","channel_id":"68"}"#,
-    );
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("In General"));
-    crate::api::state::ingest(
-        "VOICE_STATE_UPDATE",
-        r#"{"guild_id":"66","user_id":"200","channel_id":"69","self_stream":true}"#,
-    );
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Listening to Spotify"));
-    crate::api::state::ingest(
-        "PRESENCE_UPDATE",
-        r#"{"user":{"id":"200"},"status":"offline","activities":[]}"#,
-    );
-    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("Official Discord Message"));
+    assert_eq!(render(&mut rig)[1].text.as_deref(), Some("alice: hello"));
+    let group = Row::Dm { channel: 88 };
+    let render_group = |rig: &mut Rig| {
+        for_row(group);
+        rig.after(
+            "equicord:member-decorators",
+            &json!({"rows":[group.request()]}).to_string(),
+        );
+        for_row(group)
+    };
+    assert!(render_group(&mut rig).is_empty());
+    let group_message =
+        r#"{"id":"511111111111111111","channel_id":"88","author":{"id":"100","username":"me"},"content":"group"}"#;
+    crate::api::state::ingest("MESSAGE_CREATE", group_message);
+    rig.after("MESSAGE_CREATE", group_message);
+    let items = render_group(&mut rig);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].text.as_deref(), Some("You: group"));
     rig.disable("MessagePeek");
     settings_model::remove(key);
     crate::api::state::reset();

@@ -3,8 +3,8 @@ import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings, SettingsStore } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, PermissionStore, PresenceStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
-import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
+import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
+import { Devs, EquicordDevs } from "@utils/constants";
 import { inlineReply } from "@utils/inlineMarkdown";
 import { CUSTOM_NICKNAMES_KEY, resolveAuthorNameParts } from "@utils/nameFormat";
 import definePlugin, { OptionType } from "@utils/types";
@@ -111,38 +111,12 @@ definePlugin({
     renderMemberListDecorator({ channel, type, user }) {
         if (type !== "dm" || !channel?.id) return null;
         const channelId = String(channel.id);
-        const muted = settings.store.hideMuted && (mutedChannels.get(channelId) ?? 0) > Date.now();
-        const recent = muted ? undefined : MessageStore.getMessages(channelId, 1)[0];
-        const last = muted ? undefined : channel.last_message_id;
+        if (settings.store.hideMuted && (mutedChannels.get(channelId) ?? 0) > Date.now()) return null;
+        const recent = MessageStore.getMessages(channelId, 1)[0];
+        const last = channel.last_message_id;
         const id = last && (!recent || BigInt(last) > BigInt(recent.id)) ? last : recent?.id;
-        const timestamp = id ? timestampFromSnowflake(id) : 0;
         const items: Equicord.MemberListDecoration[] = [];
-        if (timestamp) items.push({ text: formatRelativeTime(timestamp) });
-        if (user?.id && Date.now() - timestamp > 3600000) {
-            const presence = PresenceStore.getPresence(user.id);
-            if (presence && presence.status !== "offline" && presence.status !== "invisible") {
-                const voice = VoiceStateStore.getVoiceStateForUser(user.id);
-                const target = voice?.channel_id && ChannelStore.getChannel(voice.channel_id);
-                const activity = presence.activities?.find((a: any) => a.type === 4 ? a.state || a.emoji?.name : a.name);
-                let text: string | undefined;
-                let icon: string | undefined;
-                if (target && (target.id === channelId || (target.guild_id && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, target)))) {
-                    const name = target.guild_id && target.name;
-                    text = voice?.self_stream ? (name ? `Streaming in ${name}` : "Streaming") : (name ? `In ${name}` : "In voice");
-                    icon = voice?.self_stream ? "icons/ScreenStream.svg" : "icons/VoiceNormal.svg";
-                } else if (activity?.type === 4) {
-                    text = [activity.emoji?.name, activity.state].filter(Boolean).join(" ");
-                } else if (activity) {
-                    const verb = ["Playing", "Streaming", "Listening to", "Watching", "", "Competing in"][activity.type];
-                    text = verb ? `${verb} ${activity.name}` : activity.name;
-                }
-                if (text) {
-                    items.push({ belowName: true, icon, size: 12, tooltip: text, text: truncate(text) });
-                    return items;
-                }
-            }
-        }
-        if (muted) return null;
+        if (id) items.push({ text: formatRelativeTime(timestampFromSnowflake(id)) });
         const fetched = previews.get(channelId);
         const message = id && id !== recent?.id
             ? MessageStore.getMessage(channelId, id) ?? (fetched?.id === id && fetched?.author ? fetched : undefined)
@@ -151,11 +125,7 @@ definePlugin({
             items.push({ belowName: true, text: "Official Discord Message" });
             return items;
         }
-        if (!message || message.deleted) {
-            const recipients = channel.recipient_ids ?? channel.recipients;
-            if (channel.type === 3 && recipients?.length) items.push({ belowName: true, text: (recipients.length + 1) + " Members" });
-            return items;
-        }
+        if (!message || message.deleted) return items;
 
         const author = message.author;
         const own = author?.id && author.id === UserStore.getCurrentUser()?.id;

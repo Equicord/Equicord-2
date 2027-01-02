@@ -942,7 +942,9 @@ fn classify_labels(labels: &[String]) -> Option<&'static str> {
         || has("Close DM")
         || (has("Mark As Read")
             && (has("Notification Settings") || has("Invite People") || has("Create Invite"))
-            && !has("Server Settings"))
+            && !["Server Settings", "Leave Server", "Mute Server", "Unmute Server"]
+                .into_iter()
+                .any(has))
     {
         return Some("channel-context");
     }
@@ -5816,6 +5818,17 @@ mod tests {
             classify_labels(&s(&["Server Settings", "Mute Server", "Leave Server"])),
             Some("guild-context")
         );
+        for labels in [
+            ["Mark As Read", "Mute Server", "Notification Settings", "Leave Server"],
+            [
+                "Mark As Read",
+                "Unmute Server",
+                "Notification Settings",
+                "Hide Muted Channels",
+            ],
+        ] {
+            assert_eq!(classify_labels(&s(&labels)), Some("guild-context"));
+        }
         for label in [
             "Mark Folder As Read",
             "Folder Settings",

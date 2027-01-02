@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -13,39 +13,75 @@ const GAP: f32 = 8.0;
 const ROW_HEIGHT: f32 = 32.0;
 const PADDING: f32 = 6.0;
 const MOST_ROWS: usize = 64;
-const MOST_CHILDREN: usize = 256;
 const ROW_PREFIX: &str = "button_menu\x1f";
 
-/// One id per row position. Menu rows stay in keyboard navigation after the menu is gone, so their click argument
-/// has to be static, and the row it names is looked up in the menu last drawn when it is clicked.
+/// IDs are stable focus positions. Pointer and keyboard handlers also carry
+/// the active menu's scope so a retained row cannot click another owner.
 static ROWS: Places<MOST_ROWS> = Places::new();
-static CHILD_ROWS: Places<MOST_CHILDREN> = Places::new();
 static ROWS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
+static DRAWN: Mutex<Option<(usize, Drawn)>> = Mutex::new(None);
 
 /// The menu last drawn: whose it is, and the item id of each row by position (`None` for a row with no click).
+#[derive(PartialEq, Eq)]
 struct Drawn {
     slot: String,
     target: String,
     owner: String,
     id: String,
+    session: Option<String>,
+    account: u64,
     rows: Vec<Option<String>>,
-    submenu: Option<String>,
 }
 
-fn drawn() -> std::sync::MutexGuard<'static, Option<Drawn>> {
+impl Drawn {
+    fn entry(&self) -> Option<ExtensionEntry> {
+        if self.account != crate::api::state::account_generation() {
+            return None;
+        }
+        let [mut entries] = extensions::visible_matching([self.slot.as_str()], |entry| {
+            entry.target == self.target
+                && entry.owner == self.owner
+                && entry.id == self.id
+                && entry.meta["menu"].is_array()
+                && entry.meta["menuSession"].as_str() == self.session.as_deref()
+        });
+        entries.pop()
+    }
+}
+
+fn drawn() -> std::sync::MutexGuard<'static, Option<(usize, Drawn)>> {
     DRAWN.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn record_drawn(entry: &ExtensionEntry, rows: Vec<Option<String>>) {
-    *drawn() = Some(Drawn {
+fn record_drawn(entry: &ExtensionEntry, items: &[Value]) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let next = Drawn {
         slot: entry.slot.clone(),
         target: entry.target.clone(),
         owner: entry.owner.clone(),
         id: entry.id.clone(),
-        submenu: entry.meta["submenu"].as_str().map(str::to_owned),
-        rows,
-    });
+        session: entry.meta["menuSession"].as_str().map(str::to_owned),
+        account: crate::api::state::account_generation(),
+        rows: items
+            .iter()
+            .take(MOST_ROWS)
+            .map(|item| {
+                item["id"]
+                    .as_str()
+                    .filter(|_| item["disabled"] != true)
+                    .map(str::to_owned)
+            })
+            .collect(),
+    };
+    let mut active = drawn();
+    if let Some((scope, previous)) = &*active
+        && previous == &next
+    {
+        return *scope;
+    }
+    let scope = NEXT.fetch_add(1, Ordering::Relaxed);
+    *active = Some((scope, next));
+    scope
 }
 
 fn row_id(index: usize) -> Option<&'static str> {
@@ -60,152 +96,36 @@ pub enum Placement {
     Window { at: [f32; 2], size: [f32; 2] },
 }
 
-fn item_mark(g: &Gpui, item: &Value) -> MenuMark {
-    item["checked"].as_bool().map_or_else(
-        || MenuMark::Action {
-            icon: g.valid_icon(item),
-            danger: item["danger"] == true,
-        },
-        MenuMark::Checkbox,
-    )
-}
-
 pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement) -> Div {
     let Some(items) = entry.meta["menu"].as_array().filter(|items| !items.is_empty()) else {
         return cell;
     };
     g.begin_menu_navigation();
     let mut panel = g.menu_panel(WIDTH);
-    let mut rows = Vec::with_capacity(items.len().min(MOST_ROWS));
-    for (index, item) in items.iter().enumerate() {
+    let scope = record_drawn(entry, items);
+    if items.len() > MOST_ROWS && !ROWS_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::log(&format!(
+            "button_menu: the {} menu {} has more rows than its {MOST_ROWS} places, the rest are left out",
+            entry.owner, entry.id
+        ));
+    }
+    let mut height = 2.0 * PADDING;
+    for (index, item) in items.iter().take(MOST_ROWS).enumerate() {
         let Some(item_id) = item["id"].as_str() else {
             continue;
         };
         let label = item["label"].as_str().unwrap_or(item_id);
-        let has_children = matches!(entry.slot.as_str(), "window_menu" | "user_area")
-            && item["children"].as_array().is_some_and(|children| !children.is_empty());
-        let mark = if has_children {
-            MenuMark::Submenu
-        } else {
-            item_mark(g, item)
-        };
-        let row = if item["disabled"].as_bool() == Some(true)
-            || item
-                .get("editRole")
-                .is_some_and(|target| super::context_menu::role_editor(target).is_none())
-        {
-            rows.push(None);
+        let mark = item["checked"].as_bool().map_or(MenuMark::None, MenuMark::Checkbox);
+        let row = if item["disabled"].as_bool() == Some(true) {
             g.disabled_menu_row(label, mark)
         } else if let Some(id) = row_id(index) {
-            rows.resize(index, None);
-            rows.push(Some(item_id.to_owned()));
-            let selected = has_children && entry.meta["submenu"] == item_id;
-            let row = g.menu_row(id, label, mark, selected, on_item);
-            if !has_children && entry.meta["submenu"].is_string() {
-                g.on_menu_hover(row, id, close_submenu)
-            } else {
-                row
-            }
+            g.scoped_menu_row(id, label, mark, scope, index, on_item)
         } else {
-            if !ROWS_FULL_LOGGED.swap(true, Ordering::Relaxed) {
-                crate::log(&format!(
-                    "button_menu: the {} menu {} has more rows than its {MOST_ROWS} places, the rest are left out",
-                    entry.owner, entry.id
-                ));
-            }
             break;
         };
         panel = g.child(panel, row);
+        height += ROW_HEIGHT;
     }
-    let height = rows.len() as f32 * ROW_HEIGHT + 2.0 * PADDING;
-    if matches!(entry.slot.as_str(), "window_menu" | "user_area")
-        && let Some(parent) = entry.meta["submenu"].as_str()
-        && let Some(index) = rows.iter().position(|row| row.as_deref() == Some(parent))
-        && let Some(children) = items[index]["children"]
-            .as_array()
-            .filter(|children| !children.is_empty())
-    {
-        let count = children.len().min(MOST_CHILDREN);
-        let list_height = count as f32 * ROW_HEIGHT;
-        let row = index as f32 * ROW_HEIGHT;
-        let (key, x, y, height) = if let Placement::Window { at, size } = placement {
-            let [left, top] = window_position(at, size, height);
-            let height = list_height.min((size[1] - 2.0 * (GAP + PADDING)).max(ROW_HEIGHT));
-            let x = if left + WIDTH * 2.0 + GAP <= size[0] {
-                WIDTH
-            } else {
-                (-WIDTH).max(GAP - left)
-            };
-            let y = row.min(size[1] - top - height - GAP - 2.0 * PADDING).max(GAP - top);
-            ("window-menu-children", x, y, height)
-        } else {
-            let visible = list_height.min(8.0 * ROW_HEIGHT);
-            (
-                "user-area-menu-children",
-                WIDTH,
-                row.min(height - visible - 2.0 * PADDING),
-                visible,
-            )
-        };
-        g.menu_navigation_panel(1, Some((key, height, ROW_HEIGHT)));
-        let mut list = g.stack(0.0);
-        rows.resize(MOST_ROWS, None);
-        for (i, child) in children.iter().take(count).enumerate() {
-            let Some(id) = CHILD_ROWS.get(i, || format!("{ROW_PREFIX}{}", MOST_ROWS + i)) else {
-                break;
-            };
-            let item = child["id"].as_str().unwrap_or_default();
-            let label = child["label"].as_str().unwrap_or(item);
-            let mark = item_mark(g, child);
-            let row = if child["disabled"] == true || item.is_empty() {
-                rows.push(None);
-                g.disabled_menu_row(label, mark)
-            } else {
-                rows.push(Some(item.to_owned()));
-                g.menu_row(id, label, mark, false, on_item)
-            };
-            list = g.child(list, row);
-        }
-        g.menu_navigation_panel(0, None);
-        let list = g.scroll_box(key, None, Some(height), None, false, list);
-        let submenu = g.style(g.child(g.menu_panel(WIDTH), list), |style| {
-            style.put(style.layout.position, 1u8);
-            style.px::<1>(style.layout.inset, y);
-            style.px::<1>(style.layout.inset + 24, x);
-        });
-        panel = g.child(panel, submenu);
-    }
-    if let Placement::Window { at, size } = placement
-        && let Some(item) = entry.meta["popoutItem"].as_str()
-        && let Some(index) = rows.iter().position(|row| row.as_deref() == Some(item))
-        && let Some(node) = entry.meta.get("popout").filter(|node| node.is_object())
-    {
-        let [left, top] = window_position(at, size, height);
-        let max_height = (size[1] - 2.0 * (GAP + PADDING)).clamp(ROW_HEIGHT, 360.0);
-        let x = if left + WIDTH * 2.0 + 2.0 * GAP <= size[0] {
-            WIDTH + GAP
-        } else {
-            (-WIDTH - GAP).max(GAP - left)
-        };
-        let y = ((index as f32 + 0.5) * ROW_HEIGHT - max_height / 2.0)
-            .min(size[1] - top - max_height - GAP - 2.0 * PADDING)
-            .max(GAP - top);
-        let body = crate::components::settings::tabs::plugins::render_extension_node(
-            g,
-            "window_menu",
-            &entry.owner,
-            &entry.id,
-            node,
-        );
-        let scroll = g.scroll_box("window-menu-popout", None, Some(max_height), None, false, body);
-        let popout = g.style(g.child(g.menu_panel(WIDTH), scroll), |style| {
-            style.put(style.layout.position, 1u8);
-            style.px::<1>(style.layout.inset, y);
-            style.px::<1>(style.layout.inset + 24, x);
-        });
-        panel = g.child(panel, popout);
-    }
-    record_drawn(entry, rows);
     let layer = g.style(panel, |style| {
         style.put(style.layout.position, 1u8);
         match placement {
@@ -228,68 +148,12 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
             }
         }
     });
-    g.deferred_overlay(cell, layer, Some(dismiss))
+    g.scoped_menu_overlay(cell, layer, scope, dismiss)
 }
 
 fn window_position([left, top]: [f32; 2], [width, height]: [f32; 2], menu: f32) -> [f32; 2] {
     let top = if top + menu + GAP > height { top - menu } else { top };
     [left.min(width - WIDTH - GAP).max(GAP), top.max(GAP)]
-}
-
-const GIF_MENU: &str = "gif-picker";
-
-pub(crate) fn open_gif_menu(entry: &ExtensionEntry, id: &str) -> bool {
-    use crate::api::gateway::{self, Verdict};
-    use crate::plugin_api::context_menu::PATCH_EVENT;
-
-    let Some(([x, y], ..)) = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner()) else {
-        return false;
-    };
-    let Some(item) = entry.meta["items"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["id"] == id))
-    else {
-        return false;
-    };
-    if item["folder"] == true || (entry.slot != "gif_picker" && item["kind"] != "gif") {
-        return false;
-    }
-    let channel = extensions::live_context().channel_id.to_string();
-    let payload = json!({
-        "navId": GIF_MENU, "navIds": [GIF_MENU], "children": [],
-        "channelId": channel, "gif": item, "pickerOwner": entry.owner,
-    });
-    let Some(Verdict::Replace(layout)) = gateway::local(PATCH_EVENT, payload.to_string()) else {
-        return false;
-    };
-    let Ok(layout) = serde_json::from_str::<Value>(&layout) else {
-        return false;
-    };
-    let mut menu = Vec::new();
-    for group in layout["children"].as_array().into_iter().flatten() {
-        for patch in group.as_array().into_iter().flatten() {
-            if !patch["owner"].is_string() || !patch["id"].is_string() {
-                continue;
-            }
-            let mut row = patch.clone();
-            if let Some(children) = row["children"].as_array_mut() {
-                children.retain(|child| child["id"].is_string());
-                for child in children {
-                    child["owner"] = patch["owner"].clone();
-                }
-            }
-            menu.push(row);
-        }
-    }
-    if menu.is_empty() {
-        return false;
-    }
-    let meta = json!({"x":x, "y":y, "channelId":channel, "menu":menu});
-    if extensions::register("", "window_menu", "", GIF_MENU, meta).is_err() {
-        return false;
-    }
-    card::redraw();
-    true
 }
 
 pub fn window_menu(parent: Div) -> Div {
@@ -307,94 +171,31 @@ pub fn window_menu(parent: Div) -> Div {
     attach(&Gpui, parent, &entry, Placement::Window { at, size })
 }
 
-fn close_submenu(_: &'static str) {
-    let menu = drawn();
-    if let Some(menu) = menu.as_ref().filter(|menu| menu.submenu.is_some()) {
-        extensions::update(
-            &menu.owner,
-            &menu.slot,
-            &menu.target,
-            &menu.id,
-            json!({ "submenu": null }),
-        );
-    }
-}
-
-fn on_item(row: &'static str) {
-    let Some(index) = row
-        .strip_prefix(ROW_PREFIX)
-        .and_then(|index| index.parse::<usize>().ok())
+fn on_item(scope: usize, index: usize) {
+    let Some((entry, account, drawn_item)) = drawn()
+        .as_ref()
+        .filter(|(active, _)| scope == *active)
+        .and_then(|(_, menu)| Some((menu.entry()?, menu.account, menu.rows.get(index)?.clone()?)))
     else {
         return;
     };
-    let Some((slot, target, owner, id, drawn_item, submenu)) = drawn().as_ref().and_then(|menu| {
-        Some((
-            menu.slot.clone(),
-            menu.target.clone(),
-            menu.owner.clone(),
-            menu.id.clone(),
-            menu.rows.get(index)?.clone()?,
-            menu.submenu.clone(),
-        ))
-    }) else {
-        return;
-    };
-    let Some(entry) = extensions::all_entries()
-        .into_iter()
-        .find(|entry| entry.slot == slot && entry.target == target && entry.owner == owner && entry.id == id)
-    else {
-        return;
-    };
-    let (slot, target, owner, id) = (&entry.slot, &entry.target, &entry.owner, &entry.id);
     let Some(mut items) = entry.meta["menu"].as_array().cloned() else {
         return;
     };
-    let parent = submenu.filter(|_| index >= MOST_ROWS);
-    let item = if let Some(parent) = &parent {
-        if entry.meta["submenu"] != *parent {
-            return;
-        }
-        items
-            .iter_mut()
-            .find(|item| item["id"] == *parent && item["disabled"] != true)
-            .and_then(|item| item["children"].get_mut(index - MOST_ROWS))
-    } else {
-        items.get_mut(index)
-    };
-    let Some(item) = item.filter(|item| item["disabled"] != true) else {
+    let Some(item) = items
+        .get_mut(index)
+        .filter(|item| item["disabled"].as_bool() != Some(true))
+    else {
         return;
     };
     let Some(item_id) = item["id"].as_str().map(str::to_owned) else {
         return;
     };
     if item_id != drawn_item {
+        let (owner, id) = (&entry.owner, &entry.id);
         return crate::log(&format!(
             "button_menu: row {index} of the {owner} menu {id} changed from {drawn_item} to {item_id} since it was drawn, the click is left alone"
         ));
-    }
-    if matches!(slot.as_str(), "window_menu" | "user_area")
-        && parent.is_none()
-        && item["children"].as_array().is_some_and(|rows| !rows.is_empty())
-    {
-        extensions::update(owner, slot, target, id, json!({ "submenu": item_id, "popout": null }));
-        return;
-    }
-    if slot == "window_menu"
-        && let Some(role) = item.get("editRole")
-    {
-        if let Some(edit) = super::context_menu::role_editor(role) {
-            extensions::update(owner, slot, target, id, json!({"menu":null,"submenu":null}));
-            edit();
-        }
-        return;
-    }
-    if slot == "window_menu" && owner.is_empty() && id == GIF_MENU {
-        let mut event = json!({
-            "target": GIF_MENU, "owner": item["owner"], "id": item_id, "channelId": entry.meta["channelId"],
-        });
-        extensions::add_click_modifiers(&mut event);
-        extensions::update(owner, slot, target, id, json!({"menu":null,"submenu":null}));
-        return crate::bridge::dispatch_event("equicord:context-menu-click", event);
     }
     let open = match item["checked"].as_bool() {
         Some(checked) => {
@@ -403,32 +204,36 @@ fn on_item(row: &'static str) {
         }
         None => item["dontCloseOnAction"].as_bool() == Some(true),
     };
-    let patch = if open {
-        json!({"menu":items})
-    } else {
-        json!({"menu":null,"submenu":null})
-    };
-    extensions::update(owner, slot, target, id, patch);
-    let mut event = json!({ "slot": slot, "target": target, "owner": owner, "id": id, "item": item_id, "open": open });
-    if let Some(parent) = parent {
-        event["parent"] = json!(parent);
-    }
-    crate::bridge::dispatch_event("equicord:extension-menu", event);
+    let menu = if open { Value::Array(items) } else { Value::Null };
+    apply(&entry, account, Some(item_id), menu);
 }
 
-fn dismiss(app: *mut c_void) {
-    *drawn() = None;
-    for entry in extensions::all_entries() {
-        if entry.meta["menu"].is_array() {
-            extensions::update(
-                &entry.owner,
-                &entry.slot,
-                &entry.target,
-                &entry.id,
-                json!({ "menu": null, "submenu": null }),
-            );
-        }
+fn apply(entry: &ExtensionEntry, account: u64, item: Option<String>, menu: Value) {
+    let open = menu.is_array();
+    if account != crate::api::state::account_generation() || !extensions::update_menu(entry, menu) {
+        return;
     }
+    crate::bridge::dispatch_account_event(
+        "equicord:extension-menu",
+        json!({
+            "slot": entry.slot, "target": entry.target, "owner": entry.owner, "id": entry.id,
+            "menuSession": entry.meta["menuSession"], "item": item, "open": open,
+        }),
+        account,
+    );
+}
+
+fn dismiss_drawn(scope: usize) {
+    let menu = drawn().take_if(|(active, _)| *active == scope);
+    if let Some((_, menu)) = menu
+        && let Some(entry) = menu.entry()
+    {
+        apply(&entry, menu.account, None, Value::Null);
+    }
+}
+
+fn dismiss(scope: usize, app: *mut c_void) {
+    dismiss_drawn(scope);
     Gpui::notify_current_view(app);
 }
 
@@ -450,18 +255,12 @@ mod tests {
         ])
     }
 
-    fn draw(owner: &str) {
+    fn draw(owner: &str) -> usize {
         let entry = extensions::all_entries()
             .into_iter()
             .find(|entry| entry.owner == owner)
             .unwrap();
-        let rows = entry.meta["menu"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["id"].as_str().map(str::to_owned))
-            .collect();
-        record_drawn(&entry, rows);
+        record_drawn(&entry, entry.meta["menu"].as_array().unwrap())
     }
 
     fn menu_of(owner: &str) -> serde_json::Value {
@@ -494,8 +293,14 @@ mod tests {
         let (drawn, other) = ("nobody-drawn-menu", "nobody-other-menu");
         extensions::register(drawn, "user_area", "", "button", json!({ "menu": spotify_menu() })).unwrap();
         extensions::register(other, "chat_button", "", "button", json!({ "menu": spotify_menu() })).unwrap();
-        draw(drawn);
-        on_item(row_id(1).unwrap());
+        let old = draw(other);
+        let scope = draw(drawn);
+        assert_eq!(scope, draw(drawn));
+        assert_ne!(old, scope);
+        on_item(old, 1);
+        super::dismiss_drawn(old);
+        assert_eq!(menu_of(drawn), spotify_menu());
+        on_item(scope, 1);
         let (drawn_menu, other_menu) = (menu_of(drawn), menu_of(other));
         extensions::clear_owner(drawn);
         extensions::clear_owner(other);
@@ -505,101 +310,42 @@ mod tests {
     }
 
     #[test]
-    fn user_area_submenus_stay_open_until_a_duration_is_chosen() {
+    fn button_menu_dismissal_only_closes_the_visible_drawn_session() {
+        let _home = crate::api::settings_model::tests::Home::new("button-menu-lifetime");
         let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
-        let owner = "activity-duration";
-        let menu = json!([{"id":"pause","children":[{"id":"hour"}]}]);
-        extensions::register(owner, "user_area", "", "activity", json!({"menu":menu})).unwrap();
-        draw(owner);
-        on_item(row_id(0).unwrap());
-        let entry = extensions::all_entries()
-            .into_iter()
-            .find(|e| e.owner == owner)
-            .unwrap();
-        assert_eq!(entry.meta["submenu"], "pause");
-        assert_eq!(entry.meta["menu"], menu);
-        let mut rows = vec![None; MOST_ROWS];
-        rows.push(Some("hour".into()));
-        record_drawn(&entry, rows);
-        let id = super::CHILD_ROWS
-            .get(0, || format!("{}{MOST_ROWS}", super::ROW_PREFIX))
-            .unwrap();
-        on_item(id);
-        assert!(menu_of(owner).is_null());
-        extensions::clear_owner(owner);
-    }
-
-    #[test]
-    fn gif_menu_uses_the_selected_tile_and_routes_submenus_to_the_parent_plugin() {
-        use crate::api::gateway::{self, Verdict};
-        use crate::plugin_api::context_menu::PATCH_EVENT;
-
-        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
-        let handler = gateway::before(gateway::Owner::new(), PATCH_EVENT, |_, data| {
-            let data: serde_json::Value = serde_json::from_str(data).unwrap();
-            if data["navId"] != "gif-picker"
-                || data["pickerOwner"] != "TestProvider"
-                || data["gif"]["video"] != "https://example.org/b.mp4"
-            {
-                return Verdict::Pass;
-            }
-            Verdict::Replace(
-                json!({"children":[[
-                    {"owner":"TestCollections","id":"add","children":[{"type":"separator"},{"id":"album"}]},
-                    {"owner":"TestEditor","id":"make-gif"}
-                ]]})
-                .to_string(),
+        let (owner, other) = ("FirstRailOwner", "SecondRailOwner");
+        let slot = "server_list";
+        let show = |owner, session| {
+            extensions::register(
+                owner,
+                slot,
+                "",
+                "button",
+                json!({ "menu": spotify_menu(), "menuSession": session }),
             )
-        });
-        let entry = extensions::ExtensionEntry {
-            slot: "gif_picker".into(),
-            target: String::new(),
-            id: "results".into(),
-            owner: "TestProvider".into(),
-            hidden: false,
-            meta: json!({"items":[{"id":"a","src":"https://example.org/a.gif"},{"id":"b","video":"https://example.org/b.mp4"}]}),
+            .unwrap();
         };
-        let previous = super::gpui::LAST_PRESS.lock().unwrap().replace(([40.0, 80.0], 1, 2));
-        assert!(!super::open_gif_menu(&entry, "missing"));
-        assert!(!super::open_gif_menu(&entry, "a"));
-        assert!(super::open_gif_menu(&entry, "b"));
-        *super::gpui::LAST_PRESS.lock().unwrap() = previous;
-        gateway::remove(handler);
-        let rows = menu_of("");
-        assert_eq!(rows[0]["children"], json!([{"id":"album","owner":"TestCollections"}]));
-        assert_eq!(rows[1]["owner"], "TestEditor");
-        draw("");
-        on_item(row_id(1).unwrap());
-        assert!(menu_of("").is_null());
-        extensions::unregister("", "window_menu", "", super::GIF_MENU);
-    }
-
-    #[test]
-    fn window_submenus_reject_stale_children_and_apply_the_drawn_choice() {
-        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
-        let owner = "nested-role-menu";
-        let menu = json!([{"id":"roles","children":[{"id":"writer","checked":false}]}]);
-        extensions::register(owner, "window_menu", "", "role", json!({"menu":menu})).unwrap();
-        draw(owner);
-        on_item(row_id(0).unwrap());
-        let entry = extensions::all_entries()
-            .into_iter()
-            .find(|e| e.owner == owner)
-            .unwrap();
-        assert_eq!(entry.meta["submenu"], "roles");
-        let mut rows = vec![None; MOST_ROWS];
-        rows.push(Some("writer".into()));
-        record_drawn(&entry, rows);
-        let id = super::CHILD_ROWS
-            .get(0, || format!("{}{MOST_ROWS}", super::ROW_PREFIX))
-            .unwrap();
-        let reordered = json!([{"id":"roles","children":[{"id":"reader","checked":false}]}]);
-        extensions::update(owner, "window_menu", "", "role", json!({"menu":reordered}));
-        on_item(id);
-        assert_eq!(menu_of(owner), reordered);
-        extensions::update(owner, "window_menu", "", "role", json!({"menu":menu}));
-        on_item(id);
-        assert_eq!(menu_of(owner)[0]["children"][0]["checked"], true);
+        show(owner, "old");
+        show(other, "other");
+        let scope = draw(owner);
+        let stale = super::drawn().as_ref().unwrap().1.entry().unwrap();
+        show(owner, "new");
+        assert!(!extensions::update_menu(&stale, serde_json::Value::Null));
+        on_item(scope, 1);
+        super::dismiss_drawn(scope);
+        assert_eq!(menu_of(owner), spotify_menu());
+        let scope = draw(owner);
+        extensions::set_hidden(slot, owner, "button", true);
+        on_item(scope, 1);
+        super::dismiss_drawn(scope);
+        assert_eq!(menu_of(owner), spotify_menu());
+        extensions::set_hidden(slot, owner, "button", false);
+        super::dismiss_drawn(draw(owner));
+        assert!(menu_of(owner).is_null());
+        assert_eq!(menu_of(other), spotify_menu());
+        let scope = draw(other);
+        extensions::clear_owner(other);
+        super::dismiss_drawn(scope);
         extensions::clear_owner(owner);
     }
 
@@ -608,10 +354,10 @@ mod tests {
         let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
         let owner = "nobody-reordered-menu";
         extensions::register(owner, "user_area", "", "button", json!({ "menu": spotify_menu() })).unwrap();
-        draw(owner);
+        let scope = draw(owner);
         let reordered = json!([spotify_menu()[1], spotify_menu()[0]]);
         extensions::update(owner, "user_area", "", "button", json!({ "menu": reordered }));
-        on_item(row_id(1).unwrap());
+        on_item(scope, 1);
         let menu = menu_of(owner);
         extensions::clear_owner(owner);
         assert_eq!(menu, reordered);

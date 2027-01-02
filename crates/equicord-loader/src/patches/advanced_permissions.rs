@@ -8,7 +8,7 @@ use iced_x86::Register;
 
 use super::clickable_roles::{AnyVtable, type_id};
 use super::leyline::{drop_node, locate_drop_slow};
-use super::locate::{OUTSIDE_DIRECT_AND_SLOT_CALLS, box_pool_click_field, box_pool_make_mut, functions_referencing};
+use super::locate::{BoxPool, OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing};
 use crate::api::{SharedString, settings_model};
 use crate::components::gpui::locate::{Base, field_load};
 use crate::components::gpui::{self, Gpui};
@@ -256,7 +256,8 @@ fn locate_adapter(image: &Image, message: &[u8]) -> Result<usize, String> {
     )
 }
 
-pub fn locate(image: &Image) -> Result<Targets, String> {
+fn locate(pool: &BoxPool<'_>) -> Result<Targets, String> {
+    let image = pool.image;
     let advanced_header = unique(functions_referencing(image, b"ch-advanced-block"), "advanced header")?;
     let simple_view_layout = unique(
         image
@@ -294,11 +295,14 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
         image,
         b"discord_desktop_channel_list_view::channel_permissions::PermsMsg",
     )?;
-    let (make_mut, callers) = box_pool_make_mut(image).ok_or("AdvancedPermissions: no box_pool.rs make_mut")?;
-    let click = box_pool_click_field(image, make_mut, &callers)
+    let resolved = pool.click().ok_or("AdvancedPermissions: no box_pool.rs make_mut")?;
+    let make_mut = resolved.make_mut;
+    let click = resolved
+        .field
+        .as_ref()
         .ok()
-        .map(|field| (make_mut, field))
-        .or_else(|| locate_click(image, make_mut, &callers).ok());
+        .map(|&field| (make_mut, field))
+        .or_else(|| locate_click(image, make_mut, &resolved.callers).ok());
     let drop_slow = locate_drop_slow(image, make_mut)?;
 
     let svl_calls = image.callees(simple_view_layout, OUTSIDE_DIRECT_AND_SLOT_CALLS);
@@ -562,8 +566,9 @@ fn hookable(image: &Image, targets: &Targets) -> Result<(), String> {
         .map_err(|refusal| refusal.describe("AdvancedPermissions: hook target"))
 }
 
-pub fn install(image: &Image) -> String {
-    let targets = match locate(image) {
+pub fn install(pool: &BoxPool<'_>) -> String {
+    let image = pool.image;
+    let targets = match locate(pool) {
         Ok(targets) => targets,
         Err(err) => return err,
     };
@@ -814,7 +819,7 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            let targets = locate(&image).unwrap();
+            let targets = locate(&BoxPool::new(&image)).unwrap();
             if !image.arm64 {
                 forwards(&image, targets.state_mut, 1)
                     .and(forwards(&image, targets.advanced_page, 4))

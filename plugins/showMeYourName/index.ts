@@ -10,6 +10,7 @@ import definePlugin, { OptionType } from "@utils/types";
 
 const ROLE_COLOR_PATTERN = /^role((?:\+|-)\d{0,4})?$/iu;
 let running = false;
+let refreshTimer: number | undefined;
 let customNicknames: Record<string, string> = {};
 
 function isValidColor(color: string): boolean {
@@ -95,6 +96,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: true,
         description: "Append discriminators to usernames for bots. Discriminators were deprecated for users, but are still used for bots. By default, a bot's username is equivalent to a user's global name, therefore multiple bots can have the same username. Appending discriminators makes them unique again.",
+        onChange: scheduleRefresh,
     },
     hideDefaultAtSign: {
         type: OptionType.BOOLEAN,
@@ -105,11 +107,13 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         default: true,
         description: "Truncate all names, not just usernames, while in Streamer Mode.",
+        onChange: scheduleRefresh,
     },
     removeDuplicates: {
         type: OptionType.BOOLEAN,
         default: true,
         description: "If any of the names are equivalent, remove them, leaving only the unique names.",
+        onChange: scheduleRefresh,
     },
     ignoreFonts: {
         type: OptionType.BOOLEAN,
@@ -141,22 +145,26 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "The separator to use between names. The default is a single space.",
         default: " ",
+        onChange: scheduleRefresh,
     },
     friendNameOnlyInDirectMessages: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Only display friend names when in DMs, and not in servers.",
+        onChange: scheduleRefresh,
     },
     customNameOnlyInDirectMessages: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Only display custom names when in DMs, and not in servers.",
+        onChange: scheduleRefresh,
     },
     includedNames: {
         type: OptionType.STRING,
         description: "The order to display usernames, display names, nicknames, friend names, and custom names. Use the following placeholders: {user}, {display}, {nick}, {friend}, {custom}. You can provide multiple name options to use as fallbacks if one is unavailable by separating them with commas as such: {custom, friend, nick}. You can have up to three prefixes and three suffixes per name.",
         default: "{custom, friend, nick} [{display}] (@{user})",
         isValid: isValidTemplate,
+        onChange: scheduleRefresh,
     },
     customNameColor: {
         type: OptionType.STRING,
@@ -247,8 +255,8 @@ function rewriteMessageNames(msg: Record<string, any>) {
     const inGuild = Boolean(msg.guild_id || msg.member);
     const id = msg.id;
     if (settings.store.messages && rewriteName(id + ":author", msg.author, msg.member, inGuild, Boolean(msg.webhook_id && !msg.interaction))) {
+        patch.author = msg.author;
         if (msg.member) patch.member = msg.member;
-        else patch.author = msg.author;
     }
     const ref = msg.referenced_message;
     if (settings.store.replies && ref?.author && rewriteName(id + ":reply", ref.author, ref.member, Boolean(ref.guild_id || inGuild || ref.member), Boolean(ref.webhook_id && !ref.interaction))) {
@@ -262,13 +270,19 @@ function rewriteMessageNames(msg: Record<string, any>) {
     return Object.keys(patch).length ? patch : undefined;
 }
 
-function refreshNames(channelId = SelectedChannelStore.getChannelId()) {
+function refreshNames(channelId = SelectedChannelStore.getChannelId(), limit = 256) {
     if (!channelId) return;
-    for (const message of MessageStore.getMessages(channelId, 256)) {
+    for (const message of MessageStore.getMessages(channelId, limit)) {
         if (!message?.id) continue;
         const patch = rewriteMessageNames(message);
         if (patch) updateMessage(channelId, message.id, patch);
     }
+}
+
+function scheduleRefresh() {
+    if (!running) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refreshNames(undefined, 64), 500);
 }
 
 async function saveCustomNickname(userId: string, nickname: string): Promise<void> {
@@ -357,6 +371,7 @@ definePlugin({
 
     stop() {
         running = false;
+        clearTimeout(refreshTimer);
         renderedNames.clear();
         customNicknames = {};
     },

@@ -78,9 +78,15 @@ function fetchReply(channelId: string, messageId: string, parentChannelId?: stri
         });
 }
 
+function replyMissing(msg: Record<string, any>): boolean {
+    return Boolean(msg?.message_reference?.message_id)
+        && msg.message_reference.type !== 1
+        && msg.referenced_message === undefined
+        && (msg.type === undefined || msg.type === 19);
+}
+
 function hydrateReply(msg: Record<string, any>, fetchMissing = false): boolean {
-    if (!msg?.message_reference?.message_id || msg.referenced_message) return false;
-    if (msg.message_reference.type === 1) return false;
+    if (!replyMissing(msg)) return false;
     const chId = String(msg.message_reference.channel_id ?? msg.channel_id ?? "");
     const refId = String(msg.message_reference.message_id);
     if (!/^\d{17,20}$/.test(chId) || !/^\d{17,20}$/.test(refId)) return false;
@@ -112,8 +118,8 @@ definePlugin({
 
     start() {
         addMessageAccessory("ValidReply", ({ message, channelId, messageId }) => {
+            if (!replyMissing(message)) return null;
             const ref = message.message_reference;
-            if (!ref?.message_id || ref.type === 1 || message.referenced_message) return null;
             const target = ref.channel_id ?? channelId;
             if (!/^\d{17,20}$/.test(target) || !/^\d{17,20}$/.test(ref.message_id)) return null;
             if (deletedReplies.has(`${target}:${ref.message_id}`)) {

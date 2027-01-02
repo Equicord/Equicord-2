@@ -235,6 +235,10 @@ let removeBtn: (() => void) | null = null;
 let lastKnownSelfChannelId: string | null = null;
 const userChannelMap = new Map<string, string>();
 
+function trackVoiceStates() {
+    for (const { user_id, channel_id } of VoiceStateStore.getVoiceStates()) userChannelMap.set(user_id, channel_id);
+}
+
 function parseAllowedServers(raw: string): Set<string> | null {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return null;
@@ -356,6 +360,7 @@ definePlugin({
     settings,
 
     start() {
+        trackVoiceStates();
         removeBtn = addUserAreaButton("random-voice", {
             icon: "icons/Dice.svg",
             tooltip: "Random Voice",
@@ -464,6 +469,7 @@ definePlugin({
                 }
             }
         },
+        READY_SUPPLEMENTAL: trackVoiceStates,
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             const meId = String(UserStore.getCurrentUser()?.id ?? "");
             const userId = String(vs?.user_id ?? "");

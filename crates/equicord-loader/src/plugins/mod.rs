@@ -12,7 +12,9 @@ pub mod devtools;
 mod download_all_attachments;
 #[cfg(windows)]
 pub mod equicord_toolbox;
+pub(crate) mod icon_viewer;
 pub(crate) mod message_logger;
+pub(crate) mod more_commands;
 pub mod natives;
 pub mod notrack;
 pub mod settings;

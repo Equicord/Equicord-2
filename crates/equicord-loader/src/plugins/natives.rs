@@ -425,7 +425,7 @@ fn spawn_mpv(args: &Value) -> Result<Value, String> {
     Err(error)
 }
 
-pub(super) fn sanitize_download_filename(raw: &str) -> String {
+pub(crate) fn sanitize_download_filename(raw: &str) -> String {
     let base = raw.split(['/', '\\']).next_back().unwrap_or(raw);
     let clean: String = base
         .chars()
@@ -743,6 +743,7 @@ try {
         Ok(Value::Null)
     });
     register("openExternal", open_external);
+    register("searchIconSource", super::icon_viewer::search);
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
     register("messageLoggerFiles", super::message_logger::request);
@@ -752,11 +753,17 @@ try {
     );
     register("downloadAttachments", super::download_all_attachments::download);
     register("transcribeVoiceMessage", super::voice_message_transcriber::start);
+    register("cancelVoiceTranscription", super::voice_message_transcriber::cancel);
     register("voiceModelCache", super::voice_message_transcriber::model_cache);
+    register("voiceRecording", |args| {
+        let id = args[0].as_u64().ok_or("Missing dialog")?;
+        Ok(crate::components::plugin_modal::voice_recording(id).unwrap_or(Value::Null))
+    });
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
+    register("setUwuLabels", super::more_commands::set_labels);
     register("relaunch", relaunch);
     register("listPluginSettings", list_plugin_settings);
     register("openSettingsFolder", |_| {
@@ -778,8 +785,17 @@ try {
     register("resolveTimeZone", resolve_time_zone);
     register("listTimeZones", list_time_zones);
     register("getSpotifyState", get_spotify_state);
+    #[cfg(target_os = "macos")]
+    register("setSpotifyVolume", crate::plugin_api::user_area::set_spotify_volume);
+    #[cfg(target_os = "macos")]
+    register("seekSpotify", |args| {
+        let track = args[0].as_str().ok_or("Missing Spotify track")?;
+        let fraction = args[1].as_f64().ok_or("Missing track position")?;
+        Ok(crate::plugin_api::user_area::seek_spotify(Some(track), fraction).into())
+    });
     register("setContentWarnings", crate::plugin_api::content_warning::set);
     register("setUserAvatars", crate::plugin_api::user_avatars::set);
+    register("setEditUserImages", crate::patches::decor::set_edited_images);
     register("cacheMentionUser", crate::api::state::cache_mention_user);
     register("setLocalActivity", crate::plugin_api::local_activity::set);
     register("isLocalActivity", crate::plugin_api::local_activity::contains);

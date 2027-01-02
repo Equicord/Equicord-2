@@ -55,12 +55,16 @@ pub struct Layer {
 
 pub enum Job {
     Decode(Vec<u8>),
+    Icon(String, u32, String),
+    Video(Vec<u8>, u32, u32),
     Thumbnail(Vec<u8>, u32),
     Canvas(u32, u32, Vec<Layer>),
     Text {
         text: String,
         width: u32,
         font: usize,
+        font_data: Option<Vec<u8>>,
+        italic: bool,
         px: f32,
         padding: u32,
         color: u32,
@@ -106,8 +110,15 @@ impl Job {
     ) -> rquickjs::Result<(Slot, Self)> {
         let invalid = |message: &str| Exception::throw_range(ctx, message);
         let slot = Slot::acquire().map_err(invalid)?;
+        if op == "icon" {
+            return Ok((slot, Self::Icon(args.get(0)?, args.get(1)?, args.get(2)?)));
+        }
         if op == "decode" {
             return Ok((slot, Self::Decode(copy(ctx, args.get(0)?, 8 << 20)?)));
+        }
+        if op == "video" {
+            size(width, height).map_err(invalid)?;
+            return Ok((slot, Self::Video(copy(ctx, args.get(0)?, 8 << 20)?, width, height)));
         }
         if op == "thumbnail" {
             return Ok((slot, Self::Thumbnail(copy(ctx, args.get(0)?, 8 << 20)?, width)));
@@ -138,6 +149,11 @@ impl Job {
                     text,
                     width,
                     font,
+                    italic: options.get::<_, Option<bool>>("italic")?.unwrap_or(false),
+                    font_data: options
+                        .get::<_, Option<TypedArray<u8>>>("fontData")?
+                        .map(|data| copy(ctx, data, 4 << 20))
+                        .transpose()?,
                     px,
                     padding,
                     color: options.get("color")?,
@@ -228,6 +244,9 @@ impl Job {
     pub fn run(self) -> Result<Output, Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         match self {
+            Self::Icon(path, color, format) => {
+                bytes = crate::plugins::icon_viewer::encode(&path, color, &format)?;
+            }
             Self::Thumbnail(data, side) => {
                 if !(1..=512).contains(&side) {
                     return Err("Thumbnail size must be between 1 and 512 pixels.".into());
@@ -240,6 +259,123 @@ impl Job {
                 }
                 DynamicImage::ImageRgba8(image.into_rgba8())
                     .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)?;
+            }
+            Self::Video(data, max_width, max_height) => {
+                use crate::utils::process::{run, temporary_file};
+                use std::io::Write;
+                use std::process::Command;
+
+                size(max_width, max_height)?;
+                let container = if data.get(4..8) == Some(b"ftyp") {
+                    "mov"
+                } else if data.starts_with(b"\x1a\x45\xdf\xa3") {
+                    "matroska"
+                } else {
+                    return Err("Choose an MP4, MOV or WebM video.".into());
+                };
+                let ffmpeg = crate::utils::find_ffmpeg().ok_or("Add FFmpeg to PATH and restart Phoenix.")?;
+                let probe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+                if !probe.is_file() {
+                    return Err("Install FFprobe alongside FFmpeg.".into());
+                }
+                let mut input = temporary_file()?;
+                input.write_all(&data)?;
+                drop(data);
+                let args = [
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "fd,pipe",
+                    "-max_pixels",
+                    "16777216",
+                    "-threads",
+                    "2",
+                    "-f",
+                    container,
+                    "-i",
+                    "fd:",
+                ];
+                let mut probe = Command::new(probe);
+                probe.args(args).args([
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "format=duration:stream=width,height,duration:stream_side_data=rotation",
+                    "-of",
+                    "json",
+                ]);
+                let info: serde_json::Value = serde_json::from_reader(
+                    run(&mut probe, input.try_clone()?, 10)
+                        .map_err(|_| "FFprobe could not read this video.")?
+                        .take(65536),
+                )?;
+                let stream = &info["streams"][0];
+                let duration = [&stream["duration"], &info["format"]["duration"]]
+                    .into_iter()
+                    .filter_map(|v| v.as_str()?.parse::<f64>().ok())
+                    .find(|&s| s.is_finite() && s > 0.0)
+                    .ok_or("Video duration is unavailable.")?;
+                if duration > 600.0 {
+                    return Err("Choose a video of ten minutes or less.".into());
+                }
+                let mut width = stream["width"].as_u64().unwrap_or_default() as u32;
+                let mut height = stream["height"].as_u64().unwrap_or_default() as u32;
+                let pixels = size(width, height)?;
+                if stream["side_data_list"].as_array().is_some_and(|list| {
+                    list.iter().any(|item| {
+                        item["rotation"]
+                            .as_i64()
+                            .is_some_and(|angle| angle.rem_euclid(180) == 90)
+                    })
+                }) {
+                    std::mem::swap(&mut width, &mut height);
+                }
+                let count = ((duration * 30.0).round() as usize).clamp(1, FRAMES);
+                #[cfg(feature = "quickjs")]
+                let budget = PIXELS;
+                #[cfg(not(feature = "quickjs"))]
+                let budget = stardust::BYTES / 4;
+                let scale = 1.0_f64
+                    .min(max_width as f64 / width as f64)
+                    .min(max_height as f64 / height as f64)
+                    .min((budget as f64 / (count * pixels) as f64).sqrt());
+                let w = ((width as f64 * scale) as u32).max(1);
+                let h = ((height as f64 * scale) as u32).max(1);
+                let frame_bytes = size(w, h)? * 4;
+                let mut decoder = Command::new(ffmpeg);
+                let rate = count as f64 / duration;
+                decoder.args(args).args([
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    &format!("setpts=PTS-STARTPTS,fps={rate}:round=up,scale={w}:{h}"),
+                    "-frames:v",
+                    &count.to_string(),
+                    "-threads",
+                    "1",
+                    "-pix_fmt",
+                    "rgba",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ]);
+                let mut output = run(&mut decoder, input, 30).map_err(|_| "FFmpeg could not decode this video.")?;
+                let len = output.metadata()?.len() as usize;
+                if len == 0 || len > frame_bytes * count || !len.is_multiple_of(frame_bytes) {
+                    return Err("The video has no complete frames.".into());
+                }
+                let count = len / frame_bytes;
+                let mut frames = Vec::with_capacity(count);
+                let mut elapsed = 0;
+                for i in 1..=count {
+                    let mut image = RgbaImage::new(w, h);
+                    output.read_exact(&mut image)?;
+                    let end = (duration * 100.0 * i as f64 / count as f64).round() as u32;
+                    let delay = image::Delay::from_numer_denom_ms((end - elapsed).max(1) * 10, 1);
+                    frames.push(Frame::from_parts(image, 0, 0, delay));
+                    elapsed = end;
+                }
+                return Ok(Output::Frames(frames));
             }
             Self::Decode(data) => {
                 let limits = decode_limits();
@@ -281,36 +417,45 @@ impl Job {
                 text,
                 width,
                 font,
+                font_data,
+                italic,
                 px,
                 padding,
                 color,
                 background,
             } => {
-                #[cfg(windows)]
-                let path = std::path::PathBuf::from(std::env::var_os("WINDIR").ok_or("Missing Windows directory.")?)
-                    .join("Fonts")
-                    .join(["arial.ttf", "times.ttf", "cour.ttf"][font]);
-                #[cfg(target_os = "macos")]
-                let path = std::path::Path::new("/System/Library/Fonts/Supplemental")
-                    .join(["Arial.ttf", "Times New Roman.ttf", "Courier New.ttf"][font]);
-                #[cfg(target_os = "linux")]
-                let path = [
-                    "/usr/share/fonts/truetype/dejavu",
-                    "/usr/share/fonts/dejavu",
-                    "/usr/share/fonts/dejavu-sans-fonts",
-                ]
-                .iter()
-                .map(|dir| {
-                    std::path::Path::new(dir).join(["DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf"][font])
-                })
-                .find(|path| path.is_file())
-                .ok_or("DejaVu font unavailable.")?;
-                let mut data = Vec::new();
-                std::fs::File::open(path)
-                    .map_err(|_| "System font unavailable.")?
-                    .take(4 << 20)
-                    .read_to_end(&mut data)?;
-                let face = FontVec::try_from_vec(data)?;
+                let data = if let Some(data) = font_data {
+                    data
+                } else {
+                    #[cfg(windows)]
+                    let path =
+                        std::path::PathBuf::from(std::env::var_os("WINDIR").ok_or("Missing Windows directory.")?)
+                            .join("Fonts")
+                            .join(["arial.ttf", "times.ttf", "cour.ttf"][font]);
+                    #[cfg(target_os = "macos")]
+                    let path = std::path::Path::new("/System/Library/Fonts/Supplemental")
+                        .join(["Arial.ttf", "Times New Roman.ttf", "Courier New.ttf"][font]);
+                    #[cfg(target_os = "linux")]
+                    let path = [
+                        "/usr/share/fonts/truetype/dejavu",
+                        "/usr/share/fonts/dejavu",
+                        "/usr/share/fonts/dejavu-sans-fonts",
+                    ]
+                    .iter()
+                    .map(|dir| {
+                        std::path::Path::new(dir)
+                            .join(["DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf"][font])
+                    })
+                    .find(|path| path.is_file())
+                    .ok_or("DejaVu font unavailable.")?;
+                    let mut data = Vec::new();
+                    std::fs::File::open(path)
+                        .map_err(|_| "System font unavailable.")?
+                        .take(4 << 20)
+                        .read_to_end(&mut data)?;
+                    data
+                };
+                let face = FontVec::try_from_vec(data).map_err(|_| "Invalid font file.")?;
                 let font =
                     face.as_scaled(px * face.height_unscaled() / face.units_per_em().ok_or("Missing font metrics.")?);
                 let spacing = font.h_advance(font.glyph_id(' '));
@@ -363,6 +508,7 @@ impl Job {
                             (width as f32 - advance) / 2.0,
                             padding as f32 + i as f32 * step + font.ascent(),
                         );
+                        let center = glyph.position.y - px * 0.35;
                         let Some(outline) = font.outline_glyph(glyph) else {
                             continue;
                         };
@@ -371,8 +517,14 @@ impl Job {
                             .checked_sub(bounds.width() as usize * bounds.height() as usize)
                             .ok_or("Too many text pixels.")?;
                         outline.draw(|x, y, coverage| {
-                            let x = (bounds.min.x as i32 + x as i32) as u32;
-                            let y = (bounds.min.y as i32 + y as i32) as u32;
+                            let y = bounds.min.y as i32 + y as i32;
+                            let slant = if italic {
+                                ((center - y as f32) * 0.2).round() as i32
+                            } else {
+                                0
+                            };
+                            let x = (bounds.min.x as i32 + x as i32 + slant) as u32;
+                            let y = y as u32;
                             if let Some(pixel) = image.get_pixel_mut_checked(x, y) {
                                 let mut ink = color.to_be_bytes();
                                 ink[3] = (ink[3] as f32 * coverage).round() as u8;
@@ -441,6 +593,48 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_frames_fit_the_requested_box_and_keep_the_full_duration() {
+        let Some(ffmpeg) = crate::utils::find_ffmpeg() else {
+            return;
+        };
+        if !ffmpeg
+            .with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })
+            .is_file()
+        {
+            return;
+        }
+        let mut command = std::process::Command::new(ffmpeg);
+        command.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=30:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+        let mut clip = Vec::new();
+        crate::utils::process::run(&mut command, crate::utils::process::temporary_file().unwrap(), 10)
+            .unwrap()
+            .read_to_end(&mut clip)
+            .unwrap();
+        let Output::Frames(frames) = Job::Video(clip, 32, 50).run().unwrap() else {
+            panic!()
+        };
+        assert_eq!(frames.len(), 30);
+        assert!(frames.iter().all(|f| f.buffer().dimensions() == (32, 18)));
+        assert_ne!(frames[0].buffer(), frames[29].buffer());
+        assert_eq!(frames.iter().map(|f| f.delay().numer_denom_ms().0).sum::<u32>(), 1000);
+        assert!(Job::Video(b"not a video".to_vec(), 32, 50).run().is_err());
+    }
 
     #[test]
     fn thumbnails_preserve_aspect_ratio_without_enlarging_small_images() {

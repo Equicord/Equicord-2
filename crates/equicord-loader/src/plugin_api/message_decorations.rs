@@ -39,7 +39,6 @@ mod native_accessories;
 #[path = "message_header.rs"]
 mod header;
 
-pub(crate) use native_accessories::runtime::append_icon;
 #[cfg(any(
     all(target_arch = "x86_64", any(windows, target_os = "linux")),
     all(target_os = "macos", target_arch = "aarch64")
@@ -48,6 +47,7 @@ pub(crate) use native_accessories::runtime::append_nickname_icons;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) use native_accessories::runtime::profile_tabs_box;
 pub(crate) use native_accessories::runtime::typing_bar_box;
+pub(crate) use native_accessories::runtime::{append_call_actions, append_friends_toolbar, append_icon, inbox_frame};
 #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use native_accessories::runtime::{append_file_copy, hosts_views};
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -87,6 +87,7 @@ fn reaction_identity(pill: &str) -> Option<(u64, &str, bool)> {
 }
 
 /// The caller owns the live native reaction Div during its layout callback.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) unsafe fn append_reactors(div: *mut Div, window: usize, app: usize, pill: &str) {
     let Some((message, emoji, burst)) = reaction_identity(pill) else {
         return;
@@ -1726,14 +1727,18 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         return;
     }
     let accessories: Vec<_> = accessory_children.into_iter().flatten().collect();
+    let track_hover = !popovers.is_empty()
+        || accessory_warning.is_some()
+        || (crate::api::settings_model::get_or("plugins.MiddleClickTweaks.enabled", false)
+            && crate::api::settings_model::value("plugins.MiddleClickTweaks.openScope")
+                .is_some_and(|scope| matches!(scope.as_str(), Some("media" | "links"))));
     if decorations.is_empty()
         && theme.is_none()
         && nickname_icons.is_empty()
         && accessories.is_empty()
         && leading.is_empty()
         && trailing.is_empty()
-        && accessory_warning.is_none()
-        && popovers.is_empty()
+        && !track_hover
         && !has_visual_override
         && !clicks
         && !hovered_warning
@@ -1777,11 +1782,11 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     if let Display::Hovered(key) = warning {
         outer = content_warning::hover(&g, outer, key);
     }
-    if (!popovers.is_empty() || accessory_warning.is_some()) && row_msg_id != 0 {
+    if track_hover && row_msg_id != 0 {
         outer = g.attach_hover_id(outer, row_msg_id, &HOVERED_ROW_MSG_ID, on_row_hover_change);
     }
     if clicks {
-        outer = g.attach_message_click(outer, [row_msg_id, row_ch_id]);
+        outer = g.attach_row_click(outer, [row_msg_id, row_ch_id], |ids, _, _, _| on_message_click(ids));
     }
 
     for entry in &leading {

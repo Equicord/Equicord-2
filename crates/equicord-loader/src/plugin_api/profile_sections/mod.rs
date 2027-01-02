@@ -21,9 +21,10 @@ use crate::utils::ops::{Mem, Op, Reg};
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod leyline;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod picture;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod themes;
 
 static POPOUT_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -57,9 +58,17 @@ static ACTIVITY_STACK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static PROFILE_PALETTE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct ProfileArt {
+    user: u64,
+    side_bar: bool,
+    height: f32,
+    background: Option<&'static str>,
+}
+
 thread_local! {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    static ART: std::cell::Cell<Option<(&'static str, u64, f32)>> = const { std::cell::Cell::new(None) };
+    static ART: std::cell::Cell<Option<ProfileArt>> = const { std::cell::Cell::new(None) };
     pub(crate) static COLLECTION_COLORS: std::cell::Cell<[Option<[f32; 4]>; 2]> = const { std::cell::Cell::new([None; 2]) };
 }
 
@@ -924,16 +933,20 @@ fn visible_profile_sections() -> Vec<crate::plugin_api::extensions::ExtensionEnt
         .collect()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 static THEME_FIELDS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 static PROFILE_LIGHT: AtomicUsize = AtomicUsize::new(2);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     use crate::utils::ops::{Operand, Target};
-    let roles = function_using(image, b"pb-roles-last-{}-{}").ok()?;
+    let peer = if image.arm64 {
+        function_using(image, b"profile-banner-host")
+    } else {
+        function_using(image, b"pb-roles-last-{}-{}")
+    }
+    .ok()?;
     let mut common = None::<BTreeSet<_>>;
-    for start in [roles, body] {
+    for start in [peer, body] {
         let (_, end) = image.function_bounds(start)?;
         let mut candidates = BTreeSet::new();
         let mut modes = HashMap::new();
@@ -952,7 +965,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
                         modes.entry(offset).or_insert_with(BTreeSet::new).insert(value);
                     }
                 }
-                Op::Call(Target::Direct(target)) => {
+                Op::Call(Target::Direct(target) | Target::Slot(target)) => {
                     if let Value::Loaded {
                         from: flow::Holder::Argument(1),
                         offset,
@@ -978,7 +991,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     (fields.len() == 1).then_some((rgb, mode))
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(any(test, target_arch = "x86_64"))]
 fn profile_contrast(mode: u8, rgb: u32) -> usize {
     match mode {
         0 => 1,
@@ -1001,7 +1014,6 @@ fn light_profile(user: u64, guild: u64) -> bool {
         1 => return true,
         _ => {}
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
     if crate::api::state::hide_profile_theme(user) {
         return crate::api::styles::host_light_mode();
     }
@@ -1074,9 +1086,11 @@ extern "C-unwind" fn append_role_control(mut list: usize, add_role: usize) -> us
             "userId": user_id, "guildId": guild,
         });
         let button = Decoration {
+            inline: Vec::new(),
             below_name: false,
             activity_user: None,
             color_dm_name: false,
+            theme_color: None,
             icon: Some(Icon::Native(icon.to_owned())),
             text: None,
             tooltip: Some(short_label(entry, 32)),
@@ -1433,14 +1447,14 @@ fn banner_call(image: &Image, bodies: &ProfileBodies) -> Result<(usize, usize, u
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn art_call(image: &Image, banner: usize) -> Result<(usize, usize), String> {
+fn art_call(image: &Image, banner: usize, name: &[u8]) -> Result<(usize, usize), String> {
     let (_, end) = image.function_bounds(banner).ok_or("profile banner has no bounds")?;
     let mut calls = BTreeSet::new();
     flow::walk::<()>(image, banner, end, |insn, state| {
         if let Op::Call(crate::utils::ops::Target::Direct(target)) = insn.op
             && let Value::Address(id) = state.argument(1)
-            && state.argument(2) == Value::Constant(18)
-            && image.read(id, 18) == Some(b"profile-banner-art")
+            && state.argument(2) == Value::Constant(name.len() as u64)
+            && image.read(id, name.len()) == Some(name)
             && matches!(state.argument(0), Value::Stack(_))
             && matches!(state.argument(3), Value::Stack(_))
         {
@@ -1449,7 +1463,7 @@ fn art_call(image: &Image, banner: usize) -> Result<(usize, usize), String> {
         ControlFlow::Continue(())
     });
     let [(site, target)] = calls.into_iter().collect::<Vec<_>>()[..] else {
-        return Err("profile banner art call is not unique".into());
+        return Err(format!("{} call is not unique", String::from_utf8_lossy(name)));
     };
     crate::utils::arguments::forwards(image, target, 4).map_err(|err| err.describe("profile banner art"))?;
     let (_, end) = image.function_bounds(target).ok_or("profile art has no bounds")?;
@@ -1478,15 +1492,47 @@ extern "C-unwind" fn banner_art(out: *mut u8, id: usize, len: usize, element: *m
     unsafe {
         let original: extern "C-unwind" fn(*mut u8, usize, usize, *mut [u64; 4]) -> *mut u8 =
             core::mem::transmute(BANNER_ART.load(Ordering::Acquire));
-        if let Some((asset, user, height)) = ART.take() {
+        if let Some(art) = ART.take() {
             let g = Gpui;
-            let image = g.animated_cover_fill_width(asset, height, 0., user);
-            let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-            let hidden = g.push_any(hidden, element.read_unaligned());
-            g.into_any(g.child(image, hidden), element.cast());
+            if let Some(asset) = art.background {
+                let image = g.animated_cover_fill_width(asset, art.height, 0., art.user);
+                let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+                let hidden = g.push_any(hidden, element.read_unaligned());
+                g.into_any(g.child(image, hidden), element.cast());
+            } else if let Some(action) = view_icon_action(art.user, art.side_bar, "banner") {
+                let frame = g.style(g.div(), |style| {
+                    style.put(style.layout.size, [(u64::from(1.0f32.to_bits()) << 32) | 2; 2]);
+                    style.put(style.layout.mouse_cursor, 5u8);
+                });
+                let frame = g.attach_left_click_owned(frame, &action, |action, _| {
+                    crate::components::settings::tabs::plugins::dispatch_ext_action(
+                        "profile_section",
+                        "ViewIcons",
+                        "ViewIcons",
+                        action,
+                        None,
+                    );
+                });
+                g.into_any(g.push_any(frame, element.read_unaligned()), element.cast());
+            }
         }
         original(out, id, len, element)
     }
+}
+
+#[cfg(any(all(test, feature = "quickjs"), all(windows, target_arch = "x86_64")))]
+pub(crate) fn view_icon_action(user: u64, side_bar: bool, button: &str) -> Option<String> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    let profile = registry.profiles.get(&(user, View::Card(side_bar)))?;
+    let (_, rendered) = profile
+        .nodes
+        .iter()
+        .find(|(key, _)| key.owner == "ViewIcons" && key.kind == Kind::Section)?;
+    let node = rendered.node["children"]
+        .as_array()?
+        .iter()
+        .find(|node| node["type"] == "button" && node["id"] == button)?;
+    node["action"].as_str().map(str::to_owned)
 }
 
 #[cfg(any(all(test, feature = "quickjs"), all(windows, target_arch = "x86_64")))]
@@ -1517,18 +1563,22 @@ extern "C-unwind" fn banner(out: *mut u8, card: usize, a: usize, b: usize, cx: u
     };
     // SAFETY: The banner builder reads this float from its live profile props.
     let height = unsafe { ((a + BANNER_HEIGHT.load(Ordering::Relaxed)) as *const f32).read_unaligned() };
-    let result = if BANNER_ART.load(Ordering::Acquire) != 0
-        && (24.0..=1024.0).contains(&height)
-        && let Some(url) = usrbg_source(user, side_bar)
-        && let Some((asset, _)) = super::notifications::loaded_image(&url)
-    {
-        struct Restore(Option<(&'static str, u64, f32)>);
+    let result = if BANNER_ART.load(Ordering::Acquire) != 0 && (24.0..=1024.0).contains(&height) {
+        struct Restore(Option<ProfileArt>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                ART.set(self.0);
+                ART.set(self.0.take());
             }
         }
-        let _restore = Restore(ART.replace(Some((asset, user, height))));
+        let background = usrbg_source(user, side_bar)
+            .and_then(|url| super::notifications::loaded_image(&url))
+            .map(|(asset, _)| asset);
+        let _restore = Restore(ART.replace(Some(ProfileArt {
+            user,
+            side_bar,
+            height,
+            background,
+        })));
         gpui::render_with_app(app, || original(out, card, a, b, cx))
     } else {
         original(out, card, a, b, cx)
@@ -1889,6 +1939,7 @@ pub fn install(image: &Image) -> String {
     };
     CARD_USER.store(hooks.card_user, Ordering::Relaxed);
     CARD_MODE.store(hooks.card_mode, Ordering::Relaxed);
+    themes::install(image, &hooks);
     if let Err(err) = crate::patches::better_blocked_users::install_popout(image, hooks.card_user) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }
@@ -1945,7 +1996,6 @@ pub fn install(image: &Image) -> String {
 #[cfg(target_arch = "x86_64")]
 type Body = extern "C-unwind" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
 
-#[cfg(target_arch = "x86_64")]
 fn card_user(card: usize) -> u64 {
     match CARD_USER.load(Ordering::Relaxed) {
         // SAFETY: `card` is the card Phoenix is rendering, and the offset was located in its footer.
@@ -1962,7 +2012,6 @@ extern "C-unwind" fn popout_detour(out: *mut u8, card: usize, a: usize, b: usize
     // SAFETY: `card` is the card Phoenix is rendering, and the mode offset was located in this body.
     let side_bar = card >= 0x10000 && unsafe { ((card + CARD_MODE.load(Ordering::Relaxed)) as *const u8).read() } == 2;
     SCOPE_SIDE_BAR.store(side_bar, Ordering::Relaxed);
-    #[cfg(windows)]
     if let Some(&(rgb, mode)) = THEME_FIELDS.get()
         && a >= 0x10000
     {
@@ -2079,13 +2128,7 @@ pub fn install(image: &Image) -> String {
     if let Err(err) = crate::patches::better_blocked_users::install_popout(image, bodies.card_user) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }
-    #[cfg(windows)]
-    if let Some(fields) = theme_fields(image, bodies.popout_any) {
-        let _ = THEME_FIELDS.set(fields);
-        if let Err(err) = themes::install(image, bodies.card_user, fields) {
-            crate::log(&format!("NoProfileThemes: {err}"));
-        }
-    }
+    themes::install(image, &bodies);
     #[cfg(windows)]
     let activity = activity_call(image, bodies.popout_any);
     // SAFETY: every target starts a builder found by its strings, returns its element in the sret it takes
@@ -2127,13 +2170,17 @@ pub fn install(image: &Image) -> String {
                 crate::log(&format!("profile_sections: {err}"));
             }
             #[cfg(windows)]
+            if let Err(err) = picture::install(image, bodies.card_user) {
+                crate::log(&format!("profile_sections: {err}"));
+            }
+            #[cfg(windows)]
             if let Err(err) = banner_call(image, &bodies).and_then(|(site, target, height)| {
                 crate::utils::hook::replace_direct_call(image, site, target, banner as *const () as usize, || {
                     BANNER_HEIGHT.store(height, Ordering::Relaxed);
                     BANNER.store(target, Ordering::Release);
                     Ok(())
                 })?;
-                let (site, art) = art_call(image, target)?;
+                let (site, art) = art_call(image, target, b"profile-banner-art")?;
                 crate::utils::hook::replace_direct_call(image, site, art, banner_art as *const () as usize, || {
                     BANNER_ART.store(art, Ordering::Release);
                     Ok(())
@@ -2252,9 +2299,14 @@ mod tests {
         assert!(palette);
         activity_stack_call(&image, bodies.popout_any).unwrap();
         let (_, banner, _) = banner_call(&image, &bodies).unwrap();
-        let (site, art) = art_call(&image, banner).unwrap();
+        let (site, art) = art_call(&image, banner, b"profile-banner-art").unwrap();
         pins.address("banner_art_site", site);
         pins.address("banner_art", art);
+        let (avatar, face) = art_call(&image, banner, b"profile-avatar-face").unwrap();
+        assert_eq!(face, art);
+        assert_ne!(avatar, site);
+        pins.address("avatar_face_site", avatar);
+        assert!(art_call(&image, banner, b"profile-avatar-host").is_err());
         role_section_calls(&image, bodies.popout_any).unwrap();
     }
 

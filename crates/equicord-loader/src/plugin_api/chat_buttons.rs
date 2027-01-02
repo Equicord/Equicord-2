@@ -297,6 +297,50 @@ fn render_actions(g: &Gpui, row: Div, entries: &[ExtensionEntry]) -> Div {
     add_buttons(g, wrapper, std::slice::from_ref(restore))
 }
 
+fn dismiss_panels(_: *mut c_void) {
+    for panel in extensions::visible_for_slot("chat_panel") {
+        crate::bridge::dispatch_event(
+            "equicord:extension-action",
+            json!({"slot":"chat_panel","owner":panel.owner,"id":panel.id,"action":"dismiss"}),
+        );
+    }
+}
+
+fn finish_row(g: &Gpui, row: Div, wrappers: &[ExtensionEntry]) -> Div {
+    let row = add_buttons(g, row, wrappers);
+    let channel = COMPOSER_CHANNEL.load(Ordering::Relaxed);
+    let [panels] = extensions::visible_matching(["chat_panel"], |entry| {
+        entry.meta["channelId"].as_str().and_then(|id| id.parse().ok()) == Some(channel)
+            && entry.meta["node"].is_object()
+    });
+    if panels.is_empty() {
+        return row;
+    }
+    let mut layer = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.put(style.layout.position, 1u8);
+        style.px::<1>(style.layout.inset + 8, 0.0);
+        style.px::<1>(style.layout.inset + 16, 44.0);
+        style.px::<4>(style.layout.padding, 6.0);
+        style.px::<4>(style.layout.corner_radii, 8.0);
+        style.background(if crate::api::styles::host_light_mode() {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            [0.65, 0.05, 0.13, 1.0]
+        });
+    });
+    for panel in panels {
+        let node = crate::components::settings::tabs::plugins::render_extension_node(
+            g,
+            "chat_panel",
+            &panel.owner,
+            &panel.id,
+            &panel.meta["node"],
+        );
+        layer = g.child(layer, node);
+    }
+    g.deferred_overlay(row, layer, Some(dismiss_panels))
+}
+
 fn composer_entries() -> Vec<ExtensionEntry> {
     let main_channel = MAIN_CHANNEL.load(Ordering::Relaxed);
     let main = main_channel == 0 || COMPOSER_CHANNEL.load(Ordering::Relaxed) == main_channel;
@@ -1238,6 +1282,9 @@ extern "C-unwind" fn compose(
     let previous = native::ELEMENTS.replace((0, 0));
     COMPOSER_CHANNEL.store(channel, Ordering::Relaxed);
     let previous_cx = COMPOSER_CX.swap(cx, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    // SAFETY: the arm64 composer lends its pane in x0 and Context in x4 until compose returns.
+    let _counter = unsafe { crate::patches::character_counter::begin(pane, cx) };
     let args = [pane, channel as usize, a, b, cx, d, e, f];
     // SAFETY: arm64_fields verifies register-only arguments and the output pointer in x8.
     let built = unsafe { arm64::call_sret(COMPOSER_TRAMP.load(Ordering::Acquire), out, args) };
@@ -1305,7 +1352,7 @@ unsafe extern "C-unwind" fn send_row(input: *mut Div, state: *const *const u8) -
         }
         Some(buttons) => g.child(render_actions(&g, g.flex(g.div()), &buttons), row),
     };
-    add_buttons(&g, row, &wrappers)
+    finish_row(&g, row, &wrappers)
 }
 
 type Append = unsafe extern "C-unwind" fn(*mut Div, *const [usize; 3]) -> Div;
@@ -1333,7 +1380,7 @@ unsafe extern "C-unwind" fn append(parent: *mut Div, list: *const [usize; 3]) ->
         let mut hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
         // SAFETY: the native append moves out of `hidden`, so the initialized parent is still ours to move.
         let row = unsafe { g.child(parent.read(), original(&mut hidden, list)) };
-        return add_buttons(&g, row, &wrappers);
+        return finish_row(&g, row, &wrappers);
     };
     let collapse = cfg!(windows)
         && buttons
@@ -1351,7 +1398,7 @@ unsafe extern "C-unwind" fn append(parent: *mut Div, list: *const [usize; 3]) ->
     } else {
         row
     };
-    add_buttons(&g, row, &wrappers)
+    finish_row(&g, row, &wrappers)
 }
 
 pub fn install(image: &Image) -> String {
@@ -1402,8 +1449,13 @@ pub fn install(image: &Image) -> String {
     if let Some(fields) = fields {
         let _ = super::composer::FIELDS.set(fields);
     }
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    if let Err(err) = crate::patches::character_counter::install(image, row.render) {
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    if (!image.arm64 || super::composer::FIELDS.get().is_some())
+        && let Err(err) = crate::patches::character_counter::install(image, row.render)
+    {
         crate::log(&format!("CharacterCounter: {err}"));
     }
     if let Err(err) = crate::patches::better_upload_button::install_menu(image, row.render) {
@@ -1516,9 +1568,13 @@ mod tests {
             pins.address("attach_row", attach);
             pins.address("action_row", row.site);
             pins.address("append", row.append);
-            #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-            if !image.arm64 && matches!(variable, "EQUICORD_TEST_PE" | "EQUICORD_TEST_ELF") {
+            #[cfg(any(
+                all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            {
                 let counter = crate::patches::character_counter::locate(&image, row.render).unwrap();
+                assert!(crate::patches::character_counter::locate(&image, row.append).is_err());
                 pins.address("counter", counter.render.0);
                 pins.address("counter_measure", counter.measure.0);
             }

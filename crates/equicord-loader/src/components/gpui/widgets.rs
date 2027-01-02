@@ -124,7 +124,9 @@ static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..LEFT_CLICK_CALLBACK
 };
-static MESSAGE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<true> as *const c_void);
+type RowClick = fn([u64; 2], [f32; 4], *mut c_void, *mut c_void) -> u8;
+
+static ROW_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<true> as *const c_void);
 static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<false> as *const c_void);
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
@@ -325,6 +327,46 @@ unsafe extern "C-unwind" fn on_release(
     release(app);
 }
 
+const WELCOME_CONTEXT: &str = "equicord:welcome-context";
+
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(super) unsafe fn attach_welcome_menu(inter: *mut u8, name: &str) {
+    static WELCOME: CallbackVtable = CallbackVtable::new(on_button_event::<3, true> as *const c_void);
+    let Some(message) = name.strip_prefix("welcome-cta-").and_then(|id| id.parse().ok()) else {
+        return;
+    };
+    if !crate::api::gateway::has_after(WELCOME_CONTEXT) {
+        return;
+    }
+    let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message) else {
+        return;
+    };
+    let Some(controls) = CONTROLS.get() else { return };
+    #[cfg(windows)]
+    let Some(sites) = super::surface_hooks::surface_input::POINTER.get() else {
+        return;
+    };
+    #[cfg(not(windows))]
+    let Some(sites) = super::surface_native_input::sites().map(|sites| &sites.listeners) else {
+        return;
+    };
+    let capture = [0, message as usize, channel as usize];
+    // SAFETY: layout owns the live Div and the pointer locator verified its listener vector.
+    unsafe {
+        super::surface_pointer::append(
+            sites.grow,
+            inter,
+            sites.down,
+            capture,
+            &WELCOME,
+            controls.builders.allocate,
+        )
+    };
+}
+
 unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
@@ -374,6 +416,11 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU
                 .control
                 .apply(_window as usize, app as usize, PREVENT_DEFAULT | STOP_PROPAGATION)
         };
+    }
+    if CONTEXT_MENU && let [0, message, channel] = unsafe { *listener } {
+        let data = serde_json::json!({"channelId":channel.to_string(),"messageId":message.to_string()});
+        crate::api::gateway::emit(WELCOME_CONTEXT, &data.to_string());
+        return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
     // handler that takes a `&'static str` only gets one from `RIGHT_CLICK_CALLBACK` or `MIDDLE_CLICK_CALLBACK`.
@@ -477,7 +524,7 @@ unsafe extern "C-unwind" fn on_left_click_event(
     handler(arg, app);
 }
 
-unsafe extern "C-unwind" fn on_id_click_event<const MESSAGE: bool>(
+unsafe extern "C-unwind" fn on_id_click_event<const ROW: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -494,8 +541,11 @@ unsafe extern "C-unwind" fn on_id_click_event<const MESSAGE: bool>(
     }
     // SAFETY: `listener` holds `[handler_fn, first_id, second_id]`.
     let [handler, first, second] = unsafe { *listener };
-    if MESSAGE {
-        let flags = crate::plugin_api::message_decorations::on_message_click([first as u64, second as u64]);
+    if ROW {
+        // SAFETY: attach_row_click stores a RowClick and GPUI lends the hitbox bounds at +8.
+        let handler = unsafe { transmute::<usize, RowClick>(handler) };
+        let bounds = unsafe { hitbox.add(8).cast::<[f32; 4]>().read_unaligned() };
+        let flags = handler([first as u64, second as u64], bounds, _window, app);
         #[cfg(all(windows, target_arch = "x86_64"))]
         let layout = super::surface_hooks::surface_input::POINTER
             .get()
@@ -1603,8 +1653,12 @@ impl Gpui {
         self.attach_listener(div, up, [handler as usize, arg, len], &OWNED_LEFT_CLICK_CALLBACK)
     }
 
-    pub fn attach_message_click(&self, div: Div, ids: [u64; 2]) -> Div {
-        self.attach_mouse_up(div, || [0, ids[0] as usize, ids[1] as usize], &MESSAGE_CLICK_CALLBACK)
+    pub(crate) fn attach_row_click(&self, div: Div, ids: [u64; 2], handler: RowClick) -> Div {
+        self.attach_mouse_up(
+            div,
+            || [handler as usize, ids[0] as usize, ids[1] as usize],
+            &ROW_CLICK_CALLBACK,
+        )
     }
 
     /// Attach a left-click listener that hands `handler` two ids.
@@ -2314,6 +2368,29 @@ mod tests {
     }
 
     #[test]
+    fn welcome_button_builds_its_id_with_the_wave_label() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let labels: BTreeSet<_> = image
+                .find(b"WELCOME_CTA_LABEL")
+                .into_iter()
+                .flat_map(|name| image.lea_refs(name))
+                .filter_map(|site| image.function_start(site))
+                .collect();
+            let buttons: BTreeSet<_> = image
+                .find(b"welcome-cta-")
+                .into_iter()
+                .flat_map(|name| image.lea_refs(name - 1))
+                .filter_map(|site| image.function_start(site))
+                .filter(|start| labels.contains(start))
+                .collect();
+            assert_eq!(buttons.len(), 1, "{variable}");
+        }
+    }
+
+    #[test]
     fn owned_left_click_hands_its_copy_to_the_handler_and_frees_it() {
         let arg = String::from("message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3");
         let [text, len] = leaked_text::leak(&arg);
@@ -2371,6 +2448,34 @@ mod tests {
             assert!(!hits(&[10.0, 10.0], hitbox.as_ptr()));
             assert!(hits(&[10.0, 18.0], hitbox.as_ptr()));
         }
+    }
+
+    #[test]
+    fn row_click_passes_both_ids_and_the_visible_target_bounds() {
+        static CLICKS: AtomicUsize = AtomicUsize::new(0);
+        let handler: RowClick = |ids, bounds, _, _| {
+            assert_eq!(ids, [1_000_000_000_000_000_003, 1_000_000_000_000_000_007]);
+            assert_eq!(bounds, [4.0, 6.0, 16.0, 16.0]);
+            CLICKS.fetch_add(1, Ordering::Relaxed);
+            0
+        };
+        let listener = [handler as usize, 1_000_000_000_000_000_003, 1_000_000_000_000_000_007];
+        let hitbox = [0.0f32, 0.0, 4.0, 6.0, 16.0, 16.0, 4.0, 6.0, 10.0, 16.0];
+        for (x, phase) in [(9.0, 1), (19.0, 0), (9.0, 0)] {
+            let event = [x, 10.0f32, 0.0, 0.0, f32::from_bits(2), 0.0];
+            // SAFETY: the listener, left press and clipped hitbox live through this dispatch.
+            unsafe {
+                on_id_click_event::<true>(
+                    &listener,
+                    event.as_ptr().cast(),
+                    phase,
+                    hitbox.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        assert_eq!(CLICKS.swap(0, Ordering::Relaxed), 1);
     }
 
     #[test]

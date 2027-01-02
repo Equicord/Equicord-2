@@ -135,7 +135,7 @@ pub fn apply_section_location() {
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
 const FIRST_PAGE: u8 = 31;
-const PAGE_LABELS: [(&str, &str, &str); 11] = [
+const PAGE_LABELS: [(&str, &str, &str); 12] = [
     ("Equicord", "DESKTOP_EQUICORD", "icons/Settings.svg"),
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
     ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintPalette.svg"),
@@ -163,12 +163,28 @@ const PAGE_LABELS: [(&str, &str, &str); 11] = [
         "DESKTOP_EQUICORD_IMPLICIT_RELATIONSHIPS",
         "icons/Friends.svg",
     ),
+    ("I Remember You", "DESKTOP_EQUICORD_I_REMEMBER_YOU", "icons/Eye.svg"),
 ];
 const END_PAGE: u8 = FIRST_PAGE + PAGE_LABELS.len() as u8;
 
-const TAB_OWNERS: [&str; 4] = ["StartupTimings", "IconViewer", "ThemeLibrary", "ImplicitRelationships"];
+const TAB_OWNERS: [&str; 5] = [
+    "StartupTimings",
+    "IconViewer",
+    "ThemeLibrary",
+    "ImplicitRelationships",
+    "IRememberYou",
+];
 const CORE_PAGES: usize = PAGE_LABELS.len() - TAB_OWNERS.len();
 static ACTIVE_TABS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static FOCUSED_TAB: core::cell::Cell<Option<(&'static str, u64)>> = const { core::cell::Cell::new(None) };
+}
+
+fn take_tab_focus(owner: &'static str, view: u64) -> bool {
+    let tab = Some((owner, view));
+    FOCUSED_TAB.replace(tab) != tab
+}
+
 static PAGE_IDS: [[u8; PAGE_LABELS.len()]; 1 << TAB_OWNERS.len()] = {
     let mut lists = [[0; PAGE_LABELS.len()]; 1 << TAB_OWNERS.len()];
     let mut mask = 0;
@@ -388,6 +404,11 @@ extern "C-unwind" fn eq_nav_detour(view: *mut u8, context: usize) {
         let original: extern "C-unwind" fn(*mut u8, usize) = transmute(NAV_TRAMP.load(Ordering::Relaxed));
         let active = view.add(PAGE_AT.load(Ordering::Relaxed));
         let page = *active;
+        if let Some((owner, _)) = FOCUSED_TAB.get()
+            && TAB_OWNERS.get(page.wrapping_sub(FIRST_PAGE + CORE_PAGES as u8) as usize) != Some(&owner)
+        {
+            FOCUSED_TAB.set(None);
+        }
         if !(FIRST_PAGE..END_PAGE).contains(&page) {
             return original(view, context);
         }
@@ -1217,10 +1238,11 @@ mod tests {
 
     #[test]
     fn hiding_a_tab_preserves_the_other_page_ids() {
-        assert_eq!(PAGE_IDS[0], [31, 32, 33, 34, 35, 36, 37, 0, 0, 0, 0]);
-        assert_eq!(PAGE_IDS[5], [31, 32, 33, 34, 35, 36, 37, 38, 40, 0, 0]);
-        assert_eq!(PAGE_IDS[8], [31, 32, 33, 34, 35, 36, 37, 41, 0, 0, 0]);
-        assert_eq!(PAGE_IDS[15], [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]);
+        assert_eq!(PAGE_IDS[0], [31, 32, 33, 34, 35, 36, 37, 0, 0, 0, 0, 0]);
+        assert_eq!(PAGE_IDS[5], [31, 32, 33, 34, 35, 36, 37, 38, 40, 0, 0, 0]);
+        assert_eq!(PAGE_IDS[8], [31, 32, 33, 34, 35, 36, 37, 41, 0, 0, 0, 0]);
+        assert_eq!(PAGE_IDS[16], [31, 32, 33, 34, 35, 36, 37, 42, 0, 0, 0, 0]);
+        assert_eq!(PAGE_IDS[31], [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]);
     }
 
     #[test]
@@ -1624,6 +1646,9 @@ mod tests {
         PAGE_AT.store(0x61f, Ordering::Relaxed);
         let mut view = [0; 0x620];
         for page in 0..=END_PAGE {
+            FOCUSED_TAB.set(None);
+            assert!(take_tab_focus("IconViewer", 1));
+            assert!(!take_tab_focus("IconViewer", 1));
             view[0x61f] = page;
             eq_nav_detour(view.as_mut_ptr(), 0x1234);
             let native_page = if (FIRST_PAGE..END_PAGE).contains(&page) {
@@ -1633,7 +1658,13 @@ mod tests {
             };
             assert_eq!(SEEN.load(Ordering::Relaxed), (usize::from(native_page) << 32) | 0x1234);
             assert_eq!(view[0x61f], page);
+            assert_eq!(
+                take_tab_focus("IconViewer", 1),
+                page != FIRST_PAGE + CORE_PAGES as u8 + 1
+            );
+            assert!(take_tab_focus("IconViewer", 2));
         }
+        FOCUSED_TAB.set(None);
     }
 
     #[cfg(target_arch = "x86_64")]

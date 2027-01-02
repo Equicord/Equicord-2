@@ -54,10 +54,21 @@ unsafe extern "C-unwind" fn render_detour(
     };
     let _restore = Restore(FOLDER.replace(id));
     // SAFETY: the trampoline takes the same seven arguments and returns the renderer's AnyElement.
-    unsafe {
+    let mut tile = unsafe {
         let original: Render = std::mem::transmute(RENDER.load(Ordering::Acquire));
         original(rail, index, item, a, b, c, cx)
+    };
+    if id != 0 && tile.0[0] != 0 && gpui::is_ready() {
+        let [hidden] = crate::plugin_api::extensions::visible_matching(["server_list"], |entry| {
+            entry.meta["position"] == "folder"
+                && entry.meta["hideFolder"] == true
+                && entry.target.parse::<u64>() == Ok(id)
+        });
+        if !hidden.is_empty() {
+            crate::plugin_api::server_list::hide_tile(&mut tile.0);
+        }
     }
+    tile
 }
 
 fn folder_background(id: u64, solid: bool) -> Option<[f32; 4]> {
@@ -295,10 +306,9 @@ mod tests {
             &json!({"guild_folders":[{"id":"42","color":0}]}),
         );
         assert_eq!(folder_background(42, true), Some([0.0, 0.0, 0.0, 1.0]));
-        user_settings::update_setting(
+        user_settings::update_group(
             "guildFolders",
-            "folders",
-            &json!([{"id":{"value":"-4"},"color":{"value":"255"}}]),
+            &json!({"folders":[{"id":{"value":"-4"},"color":{"value":"255"}}]}),
         );
         assert_eq!(folder_background(42, false), None);
         assert_eq!(

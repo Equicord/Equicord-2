@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -323,37 +324,38 @@ fn change(key: &str, value: impl FnOnce(&Setting) -> Option<Value>) {
     else {
         return;
     };
-    if let Some(value) = value(setting).filter(|value| setting.accepts(value)) {
-        let current = setting.value();
-        let unchanged = match (current.as_f64(), value.as_f64()) {
-            (Some(a), Some(b)) => a == b,
-            _ => current == value,
-        };
-        let error = key
-            .strip_prefix("plugins.")
-            .and_then(|rest| rest.split_once('.'))
-            .filter(|_| !unchanged)
-            .and_then(|(plugin, short)| bridge::setting_error(plugin, short, &value));
-        let rejected = error.is_some();
-        let mut errors = ERRORS.lock().unwrap_or_else(|err| err.into_inner());
-        let redraw = match error.filter(|error| !error.is_empty()) {
-            Some(error) => errors.insert(key.to_owned(), error.clone()) != Some(error),
-            None => errors.remove(key).is_some(),
-        };
-        drop(errors);
-        if redraw && let Err(refusal) = redraw_view() {
-            crate::log(&format!(
-                "plugins: the settings were not redrawn: {}",
-                refusal.describe()
-            ));
-        }
-        if rejected || unchanged {
-            return;
-        }
-        settings_model::put(key, value);
-        if setting.restart_needed {
-            RESTART.store(true, Ordering::Relaxed);
-        }
+    let Some(value) = value(setting).filter(|value| setting.accepts(value)) else {
+        return;
+    };
+    let current = setting.value();
+    let unchanged = match (current.as_f64(), value.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => current == value,
+    };
+    let error = key
+        .strip_prefix("plugins.")
+        .and_then(|rest| rest.split_once('.'))
+        .filter(|_| !unchanged)
+        .and_then(|(plugin, short)| bridge::setting_error(plugin, short, &value));
+    let rejected = error.is_some();
+    let mut errors = ERRORS.lock().unwrap_or_else(|err| err.into_inner());
+    let redraw = match error.filter(|error| !error.is_empty()) {
+        Some(error) => errors.insert(key.to_owned(), error.clone()) != Some(error),
+        None => errors.remove(key).is_some(),
+    };
+    drop(errors);
+    if redraw && let Err(refusal) = redraw_view() {
+        crate::log(&format!(
+            "plugins: the settings were not redrawn: {}",
+            refusal.describe()
+        ));
+    }
+    if rejected || unchanged {
+        return;
+    }
+    settings_model::put(key, value);
+    if setting.restart_needed {
+        RESTART.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1049,7 +1051,7 @@ fn maybe_mark_component_restart(plugin: &str, key: &str) {
     }
 }
 
-fn component_button(token: &'static str) {
+fn component_button(token: &str) {
     mask_component_input();
     let mut parts = token.split('\x1f');
     if let (Some(plugin), Some(key), Some(action)) = (parts.next(), parts.next(), parts.next()) {
@@ -1401,6 +1403,12 @@ pub(crate) fn render_message_accessory_node(
     )
 }
 
+fn row_hover_id(slot: &str, owner: &str, id: &str, target: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (slot, owner, id, target).hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
 fn box_action(next: NextPlace, slot: &str, owner: &str, id: &str, node: &Value) -> Option<String> {
     let action = node["action"].as_str().filter(|s| !s.is_empty())?;
     if slot == "profile_tab" {
@@ -1433,6 +1441,7 @@ fn square_image<'a>(slot: &str, node: &'a Value) -> Option<(&'a str, f32, f32)> 
 pub(crate) struct NodeContext {
     pub depth: usize,
     pub light: bool,
+    pub hover_color: Option<[f32; 4]>,
 }
 
 impl NodeContext {
@@ -1448,10 +1457,14 @@ impl NodeContext {
         Self {
             depth: self.depth + 1,
             light,
+            hover_color: None,
         }
     }
 
     fn foreground(self, color: Option<&str>) -> Option<[f32; 4]> {
+        if self.hover_color.is_some() {
+            return self.hover_color;
+        }
         if !self.light {
             return None;
         }
@@ -1473,12 +1486,21 @@ fn extension_text_color(color: Option<&str>) -> [f32; 4] {
     }
 }
 
+fn image_animation(next: NextPlace, node: &Value, asset: &str) -> Option<u64> {
+    if node["animated"] != true {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    (next()?, asset).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 fn extension_tooltip(g: &Gpui, next: NextPlace, node: &Value, content: Div) -> Div {
     let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty()) else {
         return content;
     };
     let Some(place) = next() else { return content };
-    g.child(content, g.cover_button_owned(place, "", tooltip, 0, |_| {}))
+    g.with_tooltip(content, place, tooltip)
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -1595,6 +1617,12 @@ fn render_extension_tree(
             collection = g.child(collection, tiles);
             g.attach_left_click_owned(collection, &token, |token, _| ext_node_button(token))
         }
+        "scroll" => {
+            let Some(place) = next() else { return g.div() };
+            crate::components::plugin_modal::render_scroll(g, place, node, |child| {
+                render_extension_tree(g, next, (slot, true), owner, id, child, context.child(None))
+            })
+        }
         "stack" | "row" => {
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut container = if kind == "stack" {
@@ -1609,7 +1637,10 @@ fn render_extension_tree(
                 row(g, gap, justify)
             };
             let mut background = None;
-            if matches!(slot, "profile_tab" | "member_list" | "message_accessory") {
+            if matches!(
+                slot,
+                "profile_tab" | "member_list" | "message_accessory" | "server_list"
+            ) {
                 (container, background) = crate::components::plugin_modal::apply_box_style(g, container, node);
                 if full_width && node["background"] == "theme:deleted" {
                     let mut color = g.theme_color("text-danger").unwrap_or(RED);
@@ -1620,7 +1651,7 @@ fn render_extension_tree(
                     container = g.style(container, |style| style.put(style.layout.align_items, START));
                 }
             }
-            if !matches!(slot, "profile_tab" | "member_list")
+            if !matches!(slot, "profile_tab" | "member_list" | "server_list")
                 && !full_width
                 && kind == "row"
                 && let Some(width) = node["width"].as_f64()
@@ -1634,11 +1665,39 @@ fn render_extension_tree(
             if kind == "row" && node["wrap"] == true {
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
-            let child_context = context.child(background);
+            let mut child_context = context.child(background);
+            if kind == "row"
+                && let Some(raw) = node["hoverColor"].as_str()
+                && let Some(action) = node["action"].as_str()
+            {
+                static HOVERED_ROW: AtomicU64 = AtomicU64::new(0);
+                let key = row_hover_id(slot, owner, id, Some(action));
+                container = g.attach_hover_id(container, key, &HOVERED_ROW, |_, _, app| Gpui::notify_current_view(app));
+                if HOVERED_ROW.load(Ordering::Acquire) == key {
+                    child_context.hover_color = Some(crate::components::plugin_modal::node_text_color(
+                        g,
+                        Some(raw),
+                        extension_text_color(Some(raw)),
+                    ));
+                }
+            }
             let overlap = node["avatarOverlap"].as_f64().unwrap_or(0.).clamp(0., 10.) as f32;
             let children = node["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+            static HOVERED_AVATAR: AtomicU64 = AtomicU64::new(0);
+            let mut animation = None;
+            if node["animateAvatarOnHover"] == true && node["children"][0]["type"] == "avatar" {
+                let key = row_hover_id(slot, owner, id, node["children"][0]["userId"].as_str());
+                container = g.attach_hover_id(container, key, &HOVERED_AVATAR, |_, _, app| {
+                    Gpui::notify_current_view(app)
+                });
+                animation = (HOVERED_AVATAR.load(Ordering::Acquire) == key).then_some(key);
+            }
             for (index, child) in children.iter().enumerate() {
-                let mut rendered = render_extension_tree(g, next, placement, owner, id, child, child_context);
+                let mut rendered = if index == 0 && animation.is_some() {
+                    crate::components::plugin_modal::render_avatar(g, child, animation)
+                } else {
+                    render_extension_tree(g, next, placement, owner, id, child, child_context)
+                };
                 if overlap > 0. && index + 1 < children.len() && child["children"][0]["type"] == "avatar" {
                     let size = child["children"][0]["size"].as_f64().unwrap_or(20.) as f32;
                     let holder = g.style(g.div(), |style| {
@@ -1687,7 +1746,7 @@ fn render_extension_tree(
             }
             extension_tooltip(g, next, node, container)
         }
-        "dot" | "markdown" => crate::components::plugin_modal::render_node(g, node, depth),
+        "dot" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "image" if slot == "message_accessory" && node["size"].is_null() && node["height"].is_null() => {
             let src = node["src"].as_str().unwrap_or_default();
             if !src.starts_with("https://cdn.discordapp.com/attachments/")
@@ -1700,7 +1759,17 @@ fn render_extension_tree(
             };
             let width = node["width"].as_f64().unwrap_or(240.0).clamp(1.0, 480.0) as f32;
             let width = width.min(240.0 / ratio);
-            g.wide_image(asset, width, width * ratio)
+            match image_animation(next, node, asset) {
+                Some(key) => g.animated_cover(asset, width, width * ratio, 0.0, key),
+                None => g.wide_image(asset, width, width * ratio),
+            }
+        }
+        "image"
+            if slot == "chat_panel"
+                && node["animated"] == true
+                && node["src"].as_str().is_some_and(|src| src.starts_with("https://")) =>
+        {
+            crate::components::plugin_modal::render_node(g, node, 0)
         }
         "image" if matches!(slot, "profile_tab" | "message_decoration") => {
             let Some((src, size, radius)) = square_image(slot, node) else {
@@ -1751,7 +1820,9 @@ fn render_extension_tree(
                     Some(color) => (color, context.foreground(None).unwrap_or(color), None),
                     None => Gpui::slot_icon_colors(node),
                 };
-                let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
+                let color = context.hover_color.unwrap_or_else(|| {
+                    crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color)
+                });
                 let icon = g.hover_icon(icon_path, size, color, hover);
                 let icon = if let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty())
                     && let Some(place) = next()
@@ -1834,20 +1905,15 @@ fn render_extension_tree(
             if let Some(height) = node["height"].as_f64() {
                 return g.animated_cover_fill_width(asset, height as f32, radius, 0);
             }
-            g.rounded_image_with_radius(asset, size, radius)
+            let image = match image_animation(next, node, asset) {
+                Some(key) => g.animated_cover_image(asset, size, radius, key),
+                None => g.rounded_image_with_radius(asset, size, radius),
+            };
+            extension_tooltip(g, next, node, image)
         }
-        "avatar" => crate::components::plugin_modal::render_avatar(g, node),
+        "avatar" => crate::components::plugin_modal::render_avatar(g, node, None),
         "user_mention" => {
-            let id = node["userId"].as_str().unwrap_or_default();
-            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-            if let Ok(user) = id.parse()
-                && crate::plugin_api::extensions::is_snowflake(user)
-                && let Some(place) = next()
-                && let Some(mention) = g.user_mention(place, name, user)
-            {
-                return mention;
-            }
-            g.text(name, 14.0, 600.0, extension_text_color(None))
+            crate::components::plugin_modal::render_mention(g, node, extension_text_color(None), |_| next())
         }
         "badge" => crate::components::plugin_modal::render_badge(g, node),
         "text" => {
@@ -1967,7 +2033,17 @@ fn render_extension_tree(
             if disabled {
                 g.button_for_with(g.div(), place, label, variant, SMALL, true, ext_node_button)
             } else {
-                g.button_for_icon_owned(g.div(), place, &token, label, variant, SMALL, icon, ext_node_button)
+                g.button_for_owned(
+                    g.div(),
+                    place,
+                    &token,
+                    label,
+                    variant,
+                    SMALL,
+                    icon,
+                    node["tooltip"].as_str().filter(|s| !s.is_empty()),
+                    ext_node_button,
+                )
             }
         }
         _ => g.div(),
@@ -2001,6 +2077,19 @@ fn drag_target(g: &Gpui, div: Div, plugin: &str, key: &str, node: &Value) -> Div
     })
 }
 
+fn component_places(plugin: &'static str, key: &'static str) -> impl Fn() -> Option<&'static str> {
+    static TAB_CONTROLS: Places<16384> = Places::new();
+    let controls = Cell::new(0);
+    move || {
+        let index = controls.replace(controls.get() + 1);
+        if key == "$tab" {
+            TAB_CONTROLS.get(index, || format!("settings-tab-control-{index}"))
+        } else {
+            interned(&format!("component\x1f{plugin}\x1f{key}\x1f{index}")).ok()
+        }
+    }
+}
+
 pub(in crate::components::settings) fn render_ui_node(
     g: &Gpui,
     plugin: &'static str,
@@ -2009,16 +2098,36 @@ pub(in crate::components::settings) fn render_ui_node(
     depth: usize,
     scroll: Option<(f32, f32)>,
 ) -> Div {
+    render_component(g, plugin, key, node, depth, scroll, &component_places(plugin, key))
+}
+
+fn render_component(
+    g: &Gpui,
+    plugin: &'static str,
+    key: &'static str,
+    node: &Value,
+    depth: usize,
+    scroll: Option<(f32, f32)>,
+    next: NextPlace,
+) -> Div {
     if depth >= MAX_UI_NODE_DEPTH {
         return g.div();
     }
     let kind = node["type"].as_str().unwrap_or_default();
     match kind {
+        "scroll" => {
+            let Ok(place) = node_token(plugin, key, "scroll", node) else {
+                return g.div();
+            };
+            crate::components::plugin_modal::render_scroll(g, place, node, |child| {
+                render_component(g, plugin, key, child, depth + 1, None, next)
+            })
+        }
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
             let mut stack = g.stack(gap);
             for child in node["children"].as_array().into_iter().flatten() {
-                stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                stack = g.child(stack, render_component(g, plugin, key, child, depth + 1, scroll, next));
             }
             drag_target(g, stack, plugin, key, node)
         }
@@ -2035,7 +2144,10 @@ pub(in crate::components::settings) fn render_ui_node(
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                container = g.child(
+                    container,
+                    render_component(g, plugin, key, child, depth + 1, scroll, next),
+                );
             }
             container
         }
@@ -2048,11 +2160,14 @@ pub(in crate::components::settings) fn render_ui_node(
                 color[3] *= 0.15;
                 color
             } else {
-                SURFACE
+                crate::components::plugin_modal::parse_color(node["background"].as_str(), SURFACE)
             };
             let mut container = g.card(gap, padding, background, bordered);
             for child in node["children"].as_array().into_iter().flatten() {
-                container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
+                container = g.child(
+                    container,
+                    render_component(g, plugin, key, child, depth + 1, scroll, next),
+                );
             }
             drag_target(g, container, plugin, key, node)
         }
@@ -2065,6 +2180,7 @@ pub(in crate::components::settings) fn render_ui_node(
             }
             g.text(raw.split('~').nth(1).unwrap_or(raw), 13.0, 0.0, TEXT)
         }
+        "user_mention" => crate::components::plugin_modal::render_mention(g, node, TEXT, |_| next()),
         "avatar" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
@@ -2088,13 +2204,8 @@ pub(in crate::components::settings) fn render_ui_node(
             let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
-            let color = match node["color"].as_str() {
-                Some("muted") => MUTED,
-                Some("danger") => RED,
-                Some("link") => LINK,
-                _ => TEXT,
-            };
-            let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
+            let raw = node["color"].as_str();
+            let color = crate::components::plugin_modal::node_text_color(g, raw, extension_text_color(raw));
             let label = g.text(text, size, weight, color);
             if let Some(width) = node["width"].as_f64().filter(|&w| w > 0.0) {
                 let box_div = g.style(g.div(), |style| {
@@ -2138,7 +2249,19 @@ pub(in crate::components::settings) fn render_ui_node(
                 return (node["multiline"] == true)
                     .then(|| g.text_area(holder, token, value, placeholder, component_input))
                     .flatten()
-                    .or_else(|| g.text_input(holder, token, value, placeholder, component_input))
+                    .or_else(|| {
+                        let label =
+                            interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
+                        g.labeled_text_input(holder, token, value, placeholder, label, component_input)
+                    })
+                    .inspect(|_| {
+                        if key == "$tab"
+                            && node["autoFocus"] == true
+                            && super::super::take_tab_focus(plugin, Gpui::active_render_view_id())
+                        {
+                            g.focus_text_input(token);
+                        }
+                    })
                     .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED));
             }
             let revealed = *REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()) == Some(token);
@@ -2222,7 +2345,7 @@ pub(in crate::components::settings) fn render_ui_node(
             input["type"] = "input".into();
             let field = g.child(
                 row(g, 8.0, START),
-                render_ui_node(g, plugin, key, &input, depth + 1, scroll),
+                render_component(g, plugin, key, &input, depth + 1, scroll, next),
             );
             let action = node["action"].as_str().unwrap_or_default();
             let (false, Ok(token)) = (node["disabled"] == true, node_token(plugin, key, action, node)) else {
@@ -2320,18 +2443,22 @@ pub(in crate::components::settings) fn render_ui_node(
         }
         "button" => {
             let action = node["action"].as_str().unwrap_or_default();
-            let Ok(token) = node_token(plugin, key, action, node) else {
-                return g.div();
-            };
+
             let raw_label = node["label"].as_str().unwrap_or_default().trim();
             let icon = g.valid_icon(node);
             let disabled = node["disabled"].as_bool().unwrap_or(false);
             if let Some((image, size)) = g.button_image(node, 28.0) {
+                let Ok(token) = node_token(plugin, key, action, node) else {
+                    return g.div();
+                };
                 let tooltip = node["tooltip"].as_str().unwrap_or(raw_label);
                 let (_, _, bg) = Gpui::slot_icon_colors(node);
                 return g.slot_glyph_button(token, tooltip, image, size, 4.0, bg, component_button);
             }
             if let (Some(icon_path), true, false) = (icon, raw_label.is_empty(), disabled) {
+                let Ok(token) = node_token(plugin, key, action, node) else {
+                    return g.div();
+                };
                 let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty()).unwrap_or(action);
                 let (color, hover, bg) = Gpui::slot_icon_colors(node);
                 g.slot_icon_button(
@@ -2359,11 +2486,23 @@ pub(in crate::components::settings) fn render_ui_node(
                     Some("medium") => MEDIUM,
                     _ => SMALL,
                 };
-                if !disabled && icon.is_some() {
-                    g.button_for_icon(g.div(), token, label, variant, size, icon, component_button)
-                } else {
-                    g.button_for_with(g.div(), token, label, variant, size, disabled, component_button)
+                let Some(place) = next() else { return g.div() };
+                if disabled {
+                    return g.button_for_with(g.div(), place, label, variant, size, true, component_button);
                 }
+                let token = format!("{plugin}\x1f{key}\x1f{action}");
+                let tooltip = node["tooltip"].as_str().filter(|s| !s.is_empty());
+                g.button_for_owned(
+                    g.div(),
+                    place,
+                    &token,
+                    label,
+                    variant,
+                    size,
+                    icon,
+                    tooltip,
+                    component_button,
+                )
             }
         }
         "icon_grid" => {
@@ -3029,7 +3168,10 @@ mod tests {
         use crate::components::plugin_modal::box_background;
         use serde_json::json;
 
-        let light = NodeContext { depth: 0, light: true };
+        let light = NodeContext {
+            light: true,
+            ..Default::default()
+        };
         let row = light.child(box_background(&json!({"active":true})));
         let primary = Some([0.0, 0.0, 0.05, 1.0]);
         let muted = Some([0.0, 0.0, 0.05, 0.7]);
@@ -3050,6 +3192,27 @@ mod tests {
         let badge = card.child(box_background(&json!({"background":"#ffff00"})));
         assert_eq!(badge.foreground(None), primary);
         assert_eq!(NodeContext::default().foreground(None), None);
+    }
+
+    #[test]
+    fn row_hover_tracks_the_message_and_link() {
+        let key = |id, action| super::row_hover_id("message_accessory", "BetterForwards", id, Some(action));
+        let server = key("12", "server:14");
+        assert_ne!(server, key("13", "server:14"));
+        assert_ne!(server, key("12", "14:21:55"));
+        assert_eq!(server, key("12", "server:14"));
+    }
+
+    #[test]
+    fn row_hover_colors_stop_at_nested_rows() {
+        let color = [0.4, 0.6, 0.8, 1.0];
+        let context = super::NodeContext {
+            hover_color: Some(color),
+            ..Default::default()
+        };
+        assert_eq!(context.foreground(Some("theme:text-muted")), Some(color));
+        assert_eq!(context.foreground(None), Some(color));
+        assert_eq!(context.child(None).foreground(Some("theme:text-muted")), None);
     }
 
     #[test]
@@ -3111,6 +3274,20 @@ mod tests {
     }
 
     #[test]
+    fn settings_tabs_reuse_places_across_large_user_lists() {
+        let next = super::component_places("IRememberYou", "$tab");
+        let first = next().unwrap();
+        for _ in 1..3000 {
+            assert_ne!(next().unwrap(), first);
+        }
+        assert!(core::ptr::eq(
+            first,
+            super::component_places("IRememberYou", "$tab")().unwrap()
+        ));
+        assert_ne!(first, super::component_places("IRememberYou", "other")().unwrap());
+    }
+
+    #[test]
     fn controls_with_20000_distinct_actions_leave_the_shared_pool_alone() {
         let before = crate::components::gpui::interned_count();
         let mut tokens = Vec::new();
@@ -3135,6 +3312,19 @@ mod tests {
             assert_eq!(token, format!("profile_tab\x1fGroups\x1flist\x1f{index}"));
         }
         assert_eq!(next(), Some("profile_tab\x1fGroups\x1flist\x1f0"));
+    }
+
+    #[test]
+    fn animated_images_keep_distinct_places_across_renders() {
+        let animated = serde_json::json!({"animated":true});
+        let places = || super::entry_places("message_accessory", "Links", "1");
+        let next = places();
+        assert_eq!(super::image_animation(&next, &serde_json::json!({}), "still"), None);
+        let first = super::image_animation(&next, &animated, "wave").unwrap();
+        assert_ne!(Some(first), super::image_animation(&next, &animated, "wave"));
+        assert_eq!(Some(first), super::image_animation(&places(), &animated, "wave"));
+        assert_ne!(Some(first), super::image_animation(&places(), &animated, "other"));
+        assert_eq!(super::image_animation(&|| None, &animated, "wave"), None);
     }
 
     #[test]

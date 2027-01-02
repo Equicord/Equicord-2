@@ -1,5 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
+import { addMessageLinkTooltip, onInlineLinkHover, onReplyPreviewHover } from "@api/MessageEvents";
+import { createNativeRuleSet, type NativeRuleSet } from "@api/MessageRules";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore, RelationshipStore } from "@api/Stores";
 import { inlineReply } from "@utils/inlineMarkdown";
@@ -15,8 +17,24 @@ interface Target {
 }
 
 const targets = new Map<string, Target>();
+// Tooltips on the native inline links, keyed by source and destination message.
+let linkRules: NativeRuleSet<Equicord.MessageLinkTooltip> | undefined;
+let stopLinkHover: (() => void) | undefined;
+let stopReplyHover: (() => void) | undefined;
+
+function resetLinkRules() {
+    linkRules?.dispose();
+    linkRules = createNativeRuleSet({ owner: "MessageLinkTooltip", limit: 256, scope: "message", add: (_, rule) => addMessageLinkTooltip(rule) });
+}
+
+function refreshTooltips() {
+    if (linkRules) resetLinkRules();
+    refreshMessageAccessories();
+}
 
 function invalidate(id: string) {
+    // Phoenix retires link tooltips that describe a changed destination.
+    linkRules?.forget(rule => rule.endsWith(`:${id}`));
     const target = targets.get(id);
     if (!target) return;
     targets.delete(id);
@@ -28,13 +46,13 @@ const settings = definePluginSettings({
         description: "Show tooltip when hovering over message links",
         type: OptionType.BOOLEAN,
         default: true,
-        onChange: () => refreshMessageAccessories(),
+        onChange: refreshTooltips,
     },
     onReply: {
         description: "Show tooltip when hovering over message replies",
         type: OptionType.BOOLEAN,
         default: true,
-        onChange: () => refreshMessageAccessories(),
+        onChange: refreshTooltips,
     },
     onForward: {
         description: "Show tooltip when hovering over forwarded messages",
@@ -65,6 +83,35 @@ function previewText(msg: Record<string, any>, compact: boolean, fallback?: stri
     return tooltip.length > 500 ? tooltip.slice(0, 499) + "…" : tooltip;
 }
 
+async function fetchPreview(messageId: string) {
+    const target = targets.get(messageId);
+    if (!target || target.pending || target.preview) return;
+    target.pending = true;
+    for (const source of target.sources) refreshMessageAccessories(source);
+    try {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (targets.get(messageId) !== target || !linkedChannel(target.channelId)) return;
+            try {
+                const { body } = await RestAPI.get<any[]>({
+                    url: "/channels/" + target.channelId + "/messages",
+                    query: { limit: 1, around: messageId },
+                });
+                if (!Array.isArray(body) || !linkedChannel(target.channelId)) return;
+                target.preview = body.find(m => m?.id === messageId && m.channel_id === target.channelId);
+                return;
+            } catch (error) {
+                const status = (error as { status?: number }).status;
+                if (status && status < 500) return;
+            }
+        }
+    } finally {
+        target.pending = false;
+        if (targets.get(messageId) === target) {
+            for (const source of target.sources) refreshMessageAccessories(source);
+        }
+    }
+}
+
 definePlugin({
     name: "MessageLinkTooltip",
     description: "Adds a tooltip with a message preview when hovering over message links, replies, and forwarded messages.",
@@ -73,12 +120,30 @@ definePlugin({
     settings,
 
     start() {
+        resetLinkRules();
+        stopLinkHover = onInlineLinkHover(({ targetMessageId, entered }) => {
+            if (entered && settings.store.onLink) void fetchPreview(targetMessageId);
+        });
+        stopReplyHover = onReplyPreviewHover(({ channelId, messageId, entered }) => {
+            if (!entered || !settings.store.onReply) return;
+            // The native header identifies the enclosing row. Resolve its current
+            // reference again in case the row changed after layout.
+            const message = MessageStore.getMessage(channelId, messageId);
+            const ref = message?.message_reference;
+            if (!ref?.message_id || ref.type === 1 || message?.message_snapshots?.length || message?.referenced_message !== undefined) return;
+            const target = targets.get(ref.message_id);
+            if (!target?.sources.has(messageId) || target.channelId !== (ref.channel_id ?? channelId)) return;
+            if (!linkRules?.has(`reply:${messageId}:${ref.message_id}`)) return;
+            if (!MessageStore.getMessage(target.channelId, ref.message_id)) void fetchPreview(ref.message_id);
+        });
         addMessageAccessory("MessageLinkTooltip", ({ message, messageId, channelId }) => {
             const { onLink, onReply, onForward, display } = settings.store;
             const links = messageLinks(onLink ? message.content ?? "" : "");
             const ref = message.message_reference;
             const forward = ref?.type === 1 || !!message.message_snapshots?.length;
-            if (ref?.message_id && (forward ? onForward : onReply))
+            const showReference = ref?.message_id && (forward ? onForward : onReply);
+            const linkedReference = showReference && links.get(ref.message_id) === (ref.channel_id ?? channelId);
+            if (showReference)
                 links.set(ref.message_id, ref.channel_id ?? channelId);
             links.delete(messageId);
             const inline = !ref?.message_id && (forward ? onForward : onReply)
@@ -92,7 +157,7 @@ definePlugin({
             }
             for (const [id, channel] of links) {
                 if (channel !== channelId && !linkedChannel(channel)) continue;
-                const reference = id === ref?.message_id && channel === (ref.channel_id ?? channelId);
+                const reference = !!showReference && id === ref?.message_id && channel === (ref.channel_id ?? channelId);
                 const attached = reference && (forward ? message.message_snapshots?.[0]?.message : message.referenced_message);
                 let target = targets.get(id);
                 if (!target || target.channelId !== channel) {
@@ -104,19 +169,40 @@ definePlugin({
                 target.sources.add(messageId);
                 const msg = MessageStore.getMessage(channel, id) ?? target.preview ?? attached;
                 const tooltip = msg ? previewText(msg, compact, forward && reference ? "Forwarded message" : "Unknown User") : target.pending ? "Loading..." : "Preview message";
+                const register = (reply: boolean) => {
+                    // Phoenix owns the link or reply hit area and its click action.
+                    const rule = `${reply ? "reply:" : ""}${messageId}:${id}`;
+                    if (tooltip && !(reply && message.referenced_message === null))
+                        linkRules?.set(rule, { id: rule, channelId, messageId, targetChannelId: channel, targetMessageId: id, tooltip, reply });
+                    else linkRules?.delete(rule);
+                };
+                if (!reference || linkedReference) register(false);
+                if (!reference) continue;
+                if (!forward && message.type === 19) {
+                    register(true);
+                    continue;
+                }
                 if (!tooltip) continue;
                 children.push({
                     type: "icon", size: 15, color: "muted", tooltip,
-                    icon: reference ? "icons/Chat.svg" : "icons/Link.svg",
+                    icon: "icons/Chat.svg",
                     hoverMessageId: msg ? undefined : id,
+                    previewChannelId: channel,
+                    previewMessageId: id,
                 });
             }
             return children.length ? { type: "row", gap: 6, children } : null;
-        });
+        }, "header");
     },
 
     stop() {
         removeMessageAccessory("MessageLinkTooltip");
+        stopLinkHover?.();
+        stopLinkHover = undefined;
+        stopReplyHover?.();
+        stopReplyHover = undefined;
+        linkRules?.dispose();
+        linkRules = undefined;
         targets.clear();
     },
 
@@ -136,33 +222,8 @@ definePlugin({
         MESSAGE_DELETE_BULK(data) {
             if (Array.isArray(data.ids)) for (const id of data.ids) invalidate(id);
         },
-        async "equicord:message-link-hover"({ messageId }: { messageId: string; }) {
-            const target = targets.get(messageId);
-            if (!target || target.pending || target.preview) return;
-            target.pending = true;
-            for (const source of target.sources) refreshMessageAccessories(source);
-            try {
-                for (let attempt = 0; attempt < 3; attempt++) {
-                    if (targets.get(messageId) !== target || !linkedChannel(target.channelId)) return;
-                    try {
-                        const { body } = await RestAPI.get<any[]>({
-                            url: "/channels/" + target.channelId + "/messages",
-                            query: { limit: 1, around: messageId },
-                        });
-                        if (!Array.isArray(body) || !linkedChannel(target.channelId)) return;
-                        target.preview = body.find(m => m?.id === messageId && m.channel_id === target.channelId);
-                        return;
-                    } catch (error) {
-                        const status = (error as { status?: number }).status;
-                        if (status && status < 500) return;
-                    }
-                }
-            } finally {
-                target.pending = false;
-                if (targets.get(messageId) === target) {
-                    for (const source of target.sources) refreshMessageAccessories(source);
-                }
-            }
+        "equicord:message-link-hover"({ messageId }: { messageId: string; }) {
+            void fetchPreview(messageId);
         },
     },
 });
